@@ -1,18 +1,18 @@
-# 音视频转写 CLI
+# 音视频转写 CLI（`qwen-transcribe`）
 
 基于 `mlx-qwen3-asr` 的轻量本地转写入口，支持纯文本、带时间轴的字幕与 JSON、说话人分离、MOSS 后端以及可选 Codex 校订。
 
 ## 快速使用
 
-通过根目录 `./install.sh transcribe` 安装后，可直接使用 `qwen-transcribe` 和 `qwen-transcribe-plus`（也可直接运行 `python3 transcribe/qwen_transcribe_plus.py`）。
+通过根目录 `./install.sh transcribe` 安装后，直接使用 `qwen-transcribe` 命令（也可直接运行 `python3 transcribe/qwen_transcribe.py`）。
 
 ```bash
-# 基础转写（同目录生成同名 .txt）
-qwen-transcribe ~/Downloads/recording.mp3
-
-# 增强转写（输出到素材旁的 transcripts/：TXT / JSON / SRT / VTT / TSV）
-qwen-transcribe-plus ~/Downloads/recording.mp3 \
+# 生成 TXT / JSON / SRT / VTT / TSV（默认输出到素材旁的 transcripts/）
+qwen-transcribe ~/Downloads/recording.mp3 \
   --language Chinese --context "术语1 术语2"
+
+# 只生成纯文本与 JSON（不跑时间轴对齐）
+qwen-transcribe ~/Downloads/recording.mp3 --no-timestamps
 ```
 
 已有原始结果会自动跳过；需要重新转写时加 `--force`。首次使用时间轴功能会自动下载 `Qwen3-ForcedAligner` 模型。
@@ -20,7 +20,7 @@ qwen-transcribe-plus ~/Downloads/recording.mp3 \
 ## 说话人分离
 
 ```bash
-qwen-transcribe-plus ~/Downloads/recording.mp3 \
+qwen-transcribe ~/Downloads/recording.mp3 \
   --diarize --num-speakers 2
 ```
 
@@ -31,7 +31,7 @@ qwen-transcribe-plus ~/Downloads/recording.mp3 \
 显式添加 `--polish codex` 后，脚本会把 SRT 字幕分批交给 Codex 校订：
 
 ```bash
-qwen-transcribe-plus ~/Downloads/recording.mp3 \
+qwen-transcribe ~/Downloads/recording.mp3 \
   --language Chinese --polish codex
 ```
 
@@ -44,6 +44,6 @@ qwen-transcribe-plus ~/Downloads/recording.mp3 \
 如需对比 MOSS 与 Qwen 的识别与说话人分离效果，可另装 [mlx-MOSS-Transcribe-Diarize](https://github.com/vanch007/mlx-MOSS-Transcribe-Diarize)（提供 `mtd-subtitle` 命令），并通过 `--backend moss` 调用（默认 8-bit 模型，输出到 `transcripts/<文件名>.moss/`）：
 
 ```bash
-qwen-transcribe-plus ~/Downloads/recording.mp3 \
+qwen-transcribe ~/Downloads/recording.mp3 \
   --backend moss --context "术语1 术语2"
 ```

@@ -11,7 +11,7 @@ usage() {
   cat <<'EOF'
 用法:
   ./install.sh              交互式选择要安装的组件
-  ./install.sh transcribe   只安装音视频转写 CLI（qwen-transcribe / qwen-transcribe-plus）
+  ./install.sh transcribe   只安装音视频转写 CLI（qwen-transcribe）
   ./install.sh dictation    只安装 macOS 语音输入（QwenDictation.app）
   ./install.sh all          安装全部组件
 EOF
@@ -43,7 +43,7 @@ init_config() {
 }
 
 install_transcribe() {
-  echo "==> 安装音视频转写 CLI..."
+  echo "==> 安装音视频转写 CLI (qwen-transcribe)..."
   require_cmd uv "brew install uv"
   if ! command -v ffmpeg >/dev/null 2>&1; then
     echo "提示: 未检测到 ffmpeg，转写 mp3/mp4/m4a 等格式需要它（brew install ffmpeg）"
@@ -53,12 +53,9 @@ install_transcribe() {
     uv tool install --python 3.12 mlx-qwen3-asr
   fi
   mkdir -p "$BIN_DIR"
-  install -m 755 "$REPO_DIR/transcribe/qwen-transcribe" "$BIN_DIR/qwen-transcribe"
-  install -m 755 "$REPO_DIR/transcribe/qwen_transcribe_plus.py" "$BIN_DIR/qwen-transcribe-plus"
+  install -m 755 "$REPO_DIR/transcribe/qwen_transcribe.py" "$BIN_DIR/qwen-transcribe"
   init_config
-  echo "音视频转写已安装到:"
-  echo "  $BIN_DIR/qwen-transcribe"
-  echo "  $BIN_DIR/qwen-transcribe-plus"
+  echo "音视频转写已安装到: $BIN_DIR/qwen-transcribe"
   if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
     echo "提示: 请确保 $BIN_DIR 已加入你的 PATH。"
   fi
@@ -103,7 +100,7 @@ fi
 
 if [[ -z "$MODE" ]]; then
   echo "请选择要安装的组件："
-  echo "  1) 只装「音视频转写」（qwen-transcribe / qwen-transcribe-plus）"
+  echo "  1) 只装「音视频转写」（qwen-transcribe）"
   echo "  2) 只装「语音输入」（QwenDictation.app，仅 macOS Apple Silicon）"
   echo "  3) 两个都装（推荐，共用热词表与替换规则）"
   read -r -p "请输入 [1/2/3]: " choice
