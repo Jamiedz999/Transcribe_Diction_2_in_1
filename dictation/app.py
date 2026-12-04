@@ -1,7 +1,7 @@
 """Qwen 语音输入：按一下 Fn 开始录音，再按一下结束，识别结果粘贴到光标处。
 
 - 本地运行 Qwen3-ASR (MLX)，闲置 30 分钟自动释放模型，下次按 Fn 时自动加载。
-- 识别后自动去掉“嗯/呃/um/uh”等语气词，并套用替换规则。
+- 识别后自动去掉“嗯/呃/um/uh”等语气词，并套用替换规则；可选开启大模型后处理校对（结合热词与应用上下文，异常自动回退）。
 - 自动学习：粘贴后读回输入框，发现读音相近的修改就记为纠错；同一纠错出现 2 次即加入热词和替换规则。
 - 选中文字后按 Fn+Shift，直接加入热词。
 
@@ -9,8 +9,8 @@
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import gc
-import json
 import logging
 import os
 import queue
@@ -65,19 +65,25 @@ try:
     import core.textproc as _textproc
 except ImportError:
     import textproc as _textproc
+try:
+    import dictation.postprocess as _postprocess
+except ImportError:
+    import postprocess as _postprocess
 
 AUTO_SECTION = _textproc.AUTO_SECTION
 DEFAULT_QWEN_MODEL = _textproc.DEFAULT_QWEN_MODEL
 Learner = _textproc.Learner
 add_hotword_to_file = _textproc.add_hotword_to_file
 add_replacement_to_file = _textproc.add_replacement_to_file
-apply_replacements = _textproc.apply_replacements
-clean_fillers = _textproc.clean_fillers
 default_config_dir = _textproc.default_config_dir
 extract_corrections = _textproc.extract_corrections
 load_hotwords_file = _textproc.load_hotwords_file
 load_replacements_file = _textproc.load_replacements_file
 sanitize_hotword = _textproc.sanitize_hotword
+
+_load_settings_file = _postprocess.load_settings
+_toggle_setting = _postprocess.toggle_setting
+postprocess_utterance = _postprocess.postprocess_utterance
 
 # ---------------------------------------------------------------- 配置
 MODEL = os.environ.get("QWEN_DICTATION_MODEL", DEFAULT_QWEN_MODEL)  # 1.7B 8-bit；原版用 Qwen/Qwen3-ASR-1.7B，小模型用 Qwen/Qwen3-ASR-0.6B
@@ -86,7 +92,6 @@ HOTWORDS_FILE = CONFIG_DIR / "hotwords.txt"
 REPLACEMENTS_FILE = CONFIG_DIR / "replacements.txt"
 LEARNED_FILE = CONFIG_DIR / "learned.json"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
-DEFAULT_SETTINGS = {"echo_cancel": False}  # 回声消除+降噪
 LOG_FILE = Path.home() / "Library" / "Logs" / "QwenDictation.log"
 APP_BUNDLE = Path.home() / "Applications" / "QwenDictation.app"
 FN_KEYCODE = 63
@@ -120,15 +125,7 @@ sys.stderr = _log_fh
 
 # ---------------------------------------------------------------- 配置文件
 def load_settings() -> dict:
-    try:
-        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        data = {}
-    return {**DEFAULT_SETTINGS, **data}
-
-
-def save_settings(settings: dict) -> None:
-    SETTINGS_FILE.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
+    return _load_settings_file(SETTINGS_FILE)
 
 
 def ensure_config_files() -> None:
@@ -145,10 +142,6 @@ def ensure_config_files() -> None:
             "# 自动学习会往这里追加规则；觉得哪条不对，直接删掉那一行即可。\n",
             encoding="utf-8",
         )
-
-
-def load_hotwords() -> str:
-    return " ".join(load_hotwords_file(HOTWORDS_FILE))
 
 
 def load_replacements() -> list[tuple[str, str]]:
@@ -198,6 +191,20 @@ AX_TIMEOUT_SEC = 0.3
 def frontmost_bundle_id() -> str:
     try:
         return str(NSWorkspace.sharedWorkspace().frontmostApplication().bundleIdentifier() or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def frontmost_app_name() -> str:
+    try:
+        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        if app is None:
+            return ""
+        name = str(app.localizedName() or "").strip()
+        bundle = str(app.bundleIdentifier() or "").strip()
+        if name and bundle:
+            return f"{name} ({bundle})"
+        return name or bundle
     except Exception:  # noqa: BLE001
         return ""
 
@@ -411,6 +418,14 @@ class HUD:
 
 
 # ---------------------------------------------------------------- 主控制
+@dataclass(frozen=True)
+class _ASRJob:
+    audio: object
+    sr: int
+    app_name: str
+    llm_enabled: bool
+
+
 class Dictation:
     def __init__(self) -> None:
         self.hud = HUD()
@@ -509,8 +524,10 @@ class Dictation:
             self.hud.flash("没录到声音，请检查麦克风权限", 2.5)
             return
         self.pending += 1
+        app_name = frontmost_app_name()
+        llm_enabled = bool(self.settings.get("llm_polish"))
         self.hud.show("busy", "识别中…" if self.ready else "加载模型并识别…")
-        self.jobs.put(("asr", audio, sr))
+        self.jobs.put(_ASRJob(audio=audio, sr=sr, app_name=app_name, llm_enabled=llm_enabled))
 
     # ---- 识别（单独线程，串行执行）
     def _load_model(self, transcribe) -> bool:
@@ -550,22 +567,29 @@ class Dictation:
             except queue.Empty:
                 self._unload_model()
                 continue
-            if job[0] == "warmup":
+            if job == ("warmup",):
                 if not self.ready:
                     self._load_model(transcribe)
                 continue
-            _, audio, sr = job
+            assert isinstance(job, _ASRJob)
             text = ""
             try:
                 if not self.ready:
                     self._load_model(transcribe)
                 t = time.time()
-                result = transcribe((audio, sr), model=MODEL, context=load_hotwords())
+                hotwords_list = load_hotwords_file(HOTWORDS_FILE)
+                result = transcribe((job.audio, job.sr), model=MODEL, context=" ".join(hotwords_list))
                 raw = (result.text or "").strip()
-                text = apply_replacements(clean_fillers(raw), load_replacements())
-                log.info("识别 %.2fs 音频用时 %.2fs: %s", len(audio) / sr, time.time() - t, raw)
-                if text != raw:
-                    log.info("整理后: %s", text)
+                log.info("识别 %.2fs 音频用时 %.2fs", len(job.audio) / job.sr, time.time() - t)
+                outcome = postprocess_utterance(
+                    raw,
+                    hotwords=hotwords_list,
+                    replacements=load_replacements(),
+                    llm_enabled=job.llm_enabled,
+                    app_name=job.app_name,
+                    logger=log,
+                )
+                text = outcome.final_text
             except Exception:  # noqa: BLE001
                 log.exception("识别失败")
                 AppHelper.callAfter(self.hud.flash, "识别失败")
@@ -832,13 +856,16 @@ class MenuController(NSObject):
         NSWorkspace.sharedWorkspace().openFile_withApplication_(str(REPLACEMENTS_FILE), "TextEdit")
 
     def toggleEchoCancel_(self, sender) -> None:
-        on = not bool(DICT.settings.get("echo_cancel"))
-        DICT.settings["echo_cancel"] = on
-        save_settings(DICT.settings)
+        on = _toggle_setting(SETTINGS_FILE, DICT.settings, "echo_cancel")
         sender.setState_(1 if on else 0)
         if not on:
             release_warm_vp()
         log.info("回声消除+降噪：%s", "开" if on else "关")
+
+    def toggleLLMPolish_(self, sender) -> None:
+        on = _toggle_setting(SETTINGS_FILE, DICT.settings, "llm_polish")
+        sender.setState_(1 if on else 0)
+        log.info("大模型校对：%s", "开" if on else "关")
 
     def copyLast_(self, sender) -> None:
         if DICT.last_text:
@@ -935,6 +962,12 @@ def main() -> None:
     ec.setTarget_(controller)
     ec.setState_(1 if DICT.settings.get("echo_cancel") else 0)
     menu.addItem_(ec)
+    llm_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+        "大模型校对（可选联网）", "toggleLLMPolish:", ""
+    )
+    llm_item.setTarget_(controller)
+    llm_item.setState_(1 if DICT.settings.get("llm_polish") else 0)
+    menu.addItem_(llm_item)
     menu.addItem_(NSMenuItem.separatorItem())
     for title, action in (
         ("复制上一次识别结果", "copyLast:"),

@@ -74,8 +74,10 @@ install_dictation() {
 
   mkdir -p "$DICTATION_DIR/build"
   cp "$REPO_DIR/dictation/app.py" "$DICTATION_DIR/app.py"
+  cp "$REPO_DIR/dictation/postprocess.py" "$DICTATION_DIR/postprocess.py"
   cp "$REPO_DIR/dictation/recorder.py" "$DICTATION_DIR/recorder.py"
   cp "$REPO_DIR/core/textproc.py" "$DICTATION_DIR/textproc.py"
+  cp "$REPO_DIR/core/llm_proofread.py" "$DICTATION_DIR/llm_proofread.py"
   cp "$REPO_DIR/dictation/macos/launcher.c" "$DICTATION_DIR/build/launcher.c"
 
   if [[ ! -d "$DICTATION_DIR/.venv" ]]; then
