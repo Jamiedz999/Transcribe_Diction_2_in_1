@@ -1,0 +1,101 @@
+# Transcribe_Diction_2_in_1
+
+面向 Apple Silicon (macOS) 的本地语音工具集，基于 **Qwen3-ASR (MLX)**，在一个仓库里提供两个可**按需单独安装**的组件：
+
+1. **音视频转写 CLI（`transcribe/`）**：把本地音频/视频转成纯文本、JSON、SRT/VTT 字幕，支持 Forced Aligner 词级时间轴、可选说话人分离、可选 MOSS 8-bit 后端以及可选 Codex 校订。
+2. **系统级语音输入 App（`dictation/`）**：常驻 macOS 菜单栏，按 `Fn` 一键录音、再按结束并自动粘贴到当前光标处；支持闲置 30 分钟自动释放模型、可选系统级回声消除+降噪、`Fn+Shift` 划词加热词、自动从修改中学习纠错。
+
+---
+
+## 环境要求
+
+- macOS 14+（Apple Silicon，M 系列芯片）
+- [uv](https://docs.astral.sh/uv/)（`brew install uv`）
+- `ffmpeg`（转写 mp3/mp4/m4a 等音视频需要：`brew install ffmpeg`）
+- 安装语音输入 App 需 Xcode Command Line Tools（`xcode-select --install`，用于编译原生启动器）
+
+---
+
+## 安装（支持按需只装一个）
+
+```bash
+git clone https://github.com/Jamiedz999/Transcribe_Diction_2_in_1.git
+cd Transcribe_Diction_2_in_1
+./install.sh
+```
+
+运行后会弹出交互选项：
+- `1`：只装**音视频转写**（不创建 `.app`，不申请麦克风/辅助功能权限）
+- `2`：只装**语音输入**（`~/Applications/QwenDictation.app`）
+- `3`：两个都装
+
+也可以直接传参数跳过提问：
+
+```bash
+./install.sh transcribe   # 只装音视频转写
+./install.sh dictation    # 只装语音输入
+./install.sh all          # 两个都装
+```
+
+---
+
+## 日常使用
+
+### 1. 语音输入（`QwenDictation.app`）
+
+打开 `~/Applications/QwenDictation.app`（首次使用按系统提示开启「麦克风」「输入监控」「辅助功能」权限）：
+
+- **录音 / 结束**：按一下 `Fn` 开始录音，再按一下结束并自动粘贴到输入框（如果当前不在输入框，则自动复制到剪贴板）。
+- **划词加热词**：选中任意词语后按 `Fn + Shift`，直接加入热词表。
+- **自动释放内存**：闲置 30 分钟自动卸载模型，下次按 `Fn` 时边录音边重新加载。
+- **菜单栏开关**：可切换系统级「回声消除+降噪」、打开热词表与替换规则、复制上一次识别结果、查看日志。
+
+默认使用 `moona3k/mlx-qwen3-asr-1.7b-8bit`，可通过环境变量 `QWEN_DICTATION_MODEL` 覆盖。
+
+### 2. 音视频转写（`qwen-transcribe` / `qwen-transcribe-plus`）
+
+基础转写（同目录输出同名 `.txt`）：
+
+```bash
+qwen-transcribe ~/Downloads/recording.m4a
+```
+
+增强转写（输出到素材旁 `transcripts/`，含时间轴与可选校订）：
+
+```bash
+# 带语言提示与热词，生成 TXT / JSON / SRT / VTT / TSV
+qwen-transcribe-plus ~/Downloads/meeting.mp4 --language Chinese --context "术语1 术语2"
+
+# 使用 Codex 对 SRT 做校订（不改原文，单独生成 .reviewed.txt / .reviewed.srt / .reviewed.changes.json）
+qwen-transcribe-plus ~/Downloads/meeting.mp4 --language Chinese --polish codex
+
+# 切换 MOSS 后端（需另装 mlx-MOSS-Transcribe-Diarize / mtd-subtitle）
+qwen-transcribe-plus ~/Downloads/meeting.mp4 --backend moss --context "术语1 术语2"
+```
+
+更多转写参数见 [transcribe/README.md](transcribe/README.md)。
+
+---
+
+## 目录结构
+
+```text
+Transcribe_Diction_2_in_1/
+├── install.sh                    # 交互式 / 参数化安装脚本
+├── core/
+│   └── textproc.py               # 公共文本后处理（去语气词、替换规则、纠错提取）
+├── dictation/
+│   ├── app.py                    # 菜单栏语音输入主程序
+│   ├── recorder.py               # 原始录音与系统回声消除混合录音
+│   ├── requirements.txt          # 语音输入 Python 依赖
+│   └── macos/
+│       ├── launcher.c            # QwenDictation.app 原生启动器
+│       └── Info.plist            # App 元数据
+├── transcribe/
+│   ├── qwen_transcribe_plus.py   # 增强转写 CLI（时间轴 / 说话人 / MOSS / Codex 校订）
+│   ├── qwen-transcribe           # 基础转写 CLI
+│   └── README.md                 # 转写模块说明
+└── config/
+    ├── hotwords.example.txt      # 热词表模板（安装到 ~/.config/qwen-dictation/hotwords.txt）
+    └── replacements.example.txt  # 替换规则模板（安装到 ~/.config/qwen-dictation/replacements.txt）
+```

@@ -1,0 +1,8 @@
+mlx-qwen3-asr>=0.4.4
+numpy
+sounddevice
+pypinyin
+pyobjc-framework-Cocoa
+pyobjc-framework-Quartz
+pyobjc-framework-ApplicationServices
+pyobjc-framework-AVFoundation

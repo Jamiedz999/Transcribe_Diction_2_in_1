@@ -1,0 +1,383 @@
+"""录音方式：
+- RawRecorder：直接读麦克风，启动约 0.1 秒。
+- VoiceProcessingRecorder：macOS 系统语音处理（与 FaceTime 相同：回声消除 + 降噪），启动约 0.8 秒。
+- HybridRecorder：按下即录。先用原始录音，后台同时启动语音处理，准备好后切换过去，结束时拼成一段。
+
+接口相同：start() 开始；stop() 返回 (单声道 float32 波形, 采样率)。
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+
+import numpy as np
+
+log = logging.getLogger("qwen-dictation")
+
+# 关闭语音处理需要约 0.7 秒，放到后台做；下次启动前先等上次关闭完成，避免冲突
+_VP_LOCK = threading.Lock()
+
+
+def _in_background(fn, name: str) -> None:
+    def run() -> None:
+        try:
+            fn()
+        except Exception:  # noqa: BLE001
+            log.exception("%s 出错", name)
+
+    threading.Thread(target=run, daemon=True, name=name).start()
+
+
+# 录完后语音处理先保留一会儿：连续口述时下一句可直接使用，避免反复启动/关闭造成录音空白。
+# 保留期间麦克风仍开着（菜单栏指示灯亮），但音频在下次使用前会被丢弃。
+KEEP_WARM_SEC = 10.0
+_warm_lock = threading.Lock()
+_warm_vp: "VoiceProcessingRecorder | None" = None
+_warm_timer: threading.Timer | None = None
+
+
+def _take_warm_vp() -> "VoiceProcessingRecorder | None":
+    global _warm_vp, _warm_timer
+    with _warm_lock:
+        if _warm_timer is not None:
+            _warm_timer.cancel()
+            _warm_timer = None
+        vp, _warm_vp = _warm_vp, None
+    if vp is not None:
+        vp.chunks.take()  # 丢掉闲置期间录到的声音
+    return vp
+
+
+def _park_vp(vp: "VoiceProcessingRecorder") -> None:
+    global _warm_vp, _warm_timer
+    with _warm_lock:
+        old, _warm_vp = _warm_vp, vp
+        if _warm_timer is not None:
+            _warm_timer.cancel()
+        _warm_timer = threading.Timer(KEEP_WARM_SEC, _expire_warm_vp)
+        _warm_timer.daemon = True
+        _warm_timer.start()
+    if old is not None and old is not vp:
+        _in_background(old._stop_engine, "关闭多余的语音处理")
+
+
+def _expire_warm_vp() -> None:
+    global _warm_vp, _warm_timer
+    with _warm_lock:
+        vp, _warm_vp, _warm_timer = _warm_vp, None, None
+    if vp is not None:
+        vp._stop_engine()
+        log.info("语音处理闲置 %.0f 秒，已关闭", KEEP_WARM_SEC)
+
+
+def release_warm_vp() -> None:
+    """立即关闭保留中的语音处理（例如用户在菜单里关掉回声消除时）。"""
+    vp = _take_warm_vp()
+    if vp is not None:
+        _in_background(vp._stop_engine, "关闭语音处理")
+
+
+class _Chunks:
+    """收集音频块，记下每块到达的时间（time.monotonic 时钟）。
+
+    语音处理启动时会让原始录音中断约 0.17 秒；取出时用静音补上空白，
+    保证“第 i 个样本 = t0 + i/sr”这条时间线不被打乱，拼接时才能对齐。
+    """
+
+    GAP_FILL_MIN_SEC = 0.03
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.frames: list[tuple[float, np.ndarray]] = []
+        self.sr = 16000
+
+    def add(self, arr: np.ndarray, sr: int) -> None:
+        now = time.monotonic()
+        with self.lock:
+            self.sr = sr
+            self.frames.append((now, arr))
+
+    def take(self) -> tuple[np.ndarray, float | None]:
+        with self.lock:
+            frames, self.frames = self.frames, []
+            sr = self.sr
+        if not frames:
+            return np.zeros(0, dtype=np.float32), None
+        t0 = frames[0][0] - len(frames[0][1]) / sr
+        parts: list[np.ndarray] = []
+        filled = 0
+        pos = 0  # 已输出的样本数
+        for arrival, arr in frames:
+            start = arrival - len(arr) / sr  # 这一块第一个样本的大致时间
+            gap = start - (t0 + pos / sr)
+            if gap > self.GAP_FILL_MIN_SEC:
+                z = int(round(gap * sr))
+                parts.append(np.zeros(z, dtype=np.float32))
+                pos += z
+                filled += z
+            parts.append(arr)
+            pos += len(arr)
+        if filled:
+            log.info("录音中断 %.2fs，已用静音补齐", filled / sr)
+        return np.concatenate(parts), t0
+
+
+class RawRecorder:
+    """直接读麦克风，不做任何处理。"""
+
+    name = "原始录音"
+
+    def __init__(self) -> None:
+        self.stream = None
+        self.chunks = _Chunks()
+        self.sr = 16000
+
+    def _cb(self, indata, frames, time_info, status) -> None:
+        self.chunks.add(indata[:, 0].copy(), self.sr)
+
+    def start(self) -> None:
+        import sounddevice as sd
+
+        self.stream = sd.InputStream(channels=1, dtype="float32", callback=self._cb)
+        self.sr = int(self.stream.samplerate)
+        self.stream.start()
+
+    def _stop_stream(self) -> None:
+        try:
+            if self.stream is not None:
+                self.stream.stop()
+                self.stream.close()
+        finally:
+            self.stream = None
+
+    def stop_timed(self) -> tuple[np.ndarray, int, float | None]:
+        self._stop_stream()
+        audio, t0 = self.chunks.take()
+        return audio, self.sr, t0
+
+    def detach(self) -> tuple[np.ndarray, int, float | None]:
+        """立即取出已录的音频，关闭麦克风放到后台。"""
+        audio, t0 = self.chunks.take()
+        _in_background(self._stop_stream, "关闭原始录音")
+        return audio, self.sr, t0
+
+    def stop(self) -> tuple[np.ndarray, int]:
+        # 关麦克风放到后台：macOS 上 PortAudio 的 stream.stop() 偶尔会和音频 IO 线程死锁，
+        # 在主线程同步关闭会让整个 app 卡死（Fn 无响应）
+        audio, sr, _ = self.detach()
+        return audio, sr
+
+
+class VoiceProcessingRecorder:
+    """macOS 系统语音处理（与 FaceTime 相同）：回声消除、降噪、自动增益。"""
+
+    name = "回声消除+降噪"
+
+    def __init__(self) -> None:
+        self.engine = None
+        self.chunks = _Chunks()
+        self.sr = 16000
+        self._block = None
+
+    def start(self) -> None:
+        with _VP_LOCK:  # 等上一次的语音处理在后台关闭完成
+            pass
+        import AVFoundation as AVF
+
+        engine = AVF.AVAudioEngine.alloc().init()
+        inp = engine.inputNode()
+        ok, err = inp.setVoiceProcessingEnabled_error_(True, None)
+        if not ok:
+            raise RuntimeError(f"无法开启语音处理: {err}")
+        # 尽量少压低其他应用的音量（macOS 14+）
+        try:
+            cfg = inp.voiceProcessingOtherAudioDuckingConfiguration()
+            cfg.enableAdvancedDucking = False
+            cfg.duckingLevel = AVF.AVAudioVoiceProcessingOtherAudioDuckingLevelMin
+            inp.setVoiceProcessingOtherAudioDuckingConfiguration_(cfg)
+        except Exception as e:  # noqa: BLE001
+            log.info("设置音量压低级别失败（不影响录音）: %s", e)
+
+        fmt = inp.outputFormatForBus_(0)
+        self.sr = int(fmt.sampleRate())
+
+        def block(buf, when) -> None:
+            n = int(buf.frameLength())
+            data = buf.floatChannelData()
+            if data is None or n == 0:
+                return
+            self.chunks.add(np.frombuffer(data[0].as_buffer(n), dtype=np.float32).copy(), self.sr)
+
+        self._block = block  # 防止被回收
+        inp.installTapOnBus_bufferSize_format_block_(0, 4096, fmt, block)
+        # 注意：开启语音处理后不要访问 engine.mainMixerNode()，否则启动报 -10875
+        engine.prepare()
+        ok, err = engine.startAndReturnError_(None)
+        if not ok:
+            inp.removeTapOnBus_(0)
+            raise RuntimeError(f"录音引擎启动失败: {err}")
+        self.engine = engine
+
+    def _stop_engine(self) -> None:
+        engine, self.engine = self.engine, None
+        if engine is None:
+            return
+        with _VP_LOCK:
+            inp = engine.inputNode()
+            try:
+                inp.removeTapOnBus_(0)
+                engine.stop()
+                inp.setVoiceProcessingEnabled_error_(False, None)  # 约 0.7 秒；结束后恢复其他应用的音量
+            except Exception:  # noqa: BLE001
+                log.exception("关闭录音引擎出错")
+
+    def stop_timed(self) -> tuple[np.ndarray, int, float | None]:
+        self._stop_engine()
+        audio, t0 = self.chunks.take()
+        return audio, self.sr, t0
+
+    def detach(self) -> tuple[np.ndarray, int, float | None]:
+        """立即取出已录的音频，关闭语音处理放到后台。"""
+        audio, t0 = self.chunks.take()
+        _in_background(self._stop_engine, "关闭语音处理")
+        return audio, self.sr, t0
+
+    def stop(self) -> tuple[np.ndarray, int]:
+        audio, sr, _ = self.stop_timed()
+        return audio, sr
+
+
+class HybridRecorder:
+    """按下即录：原始录音先顶上，语音处理在后台启动，准备好后切换，结束时拼接。"""
+
+    name = "回声消除+降噪（即时启动）"
+    SETTLE_SEC = 0.3  # 语音处理开始出数据后，再等这么久才切换（让它先适应）
+    XFADE_SEC = 0.02  # 拼接处的淡入淡出
+    MATCH_SEC = 0.5  # 用切换点之后多长的重叠段来对齐音量和时间
+    MAX_LAG_SEC = 0.12  # 时间对齐最多修正多少
+
+    def __init__(self) -> None:
+        self.raw = RawRecorder()
+        self.vp: VoiceProcessingRecorder | None = None
+        self.vp_error: Exception | None = None
+        self._thread: threading.Thread | None = None
+        self.sr = 16000
+        self.last_info = ""
+        self.warm = False
+
+    def start(self) -> None:
+        warm = _take_warm_vp()
+        if warm is not None:
+            # 上一句刚用过，语音处理还开着：直接用，不需要原始录音顶替
+            self.vp, self.warm, self.sr = warm, True, warm.sr
+            return
+        self.raw.start()
+        self.sr = self.raw.sr
+
+        def bg() -> None:
+            vp = VoiceProcessingRecorder()
+            try:
+                vp.start()
+                self.vp = vp
+            except Exception as e:  # noqa: BLE001
+                self.vp_error = e
+                log.exception("回声消除启动失败，本次全程使用原始录音")
+
+        self._thread = threading.Thread(target=bg, daemon=True, name="vp-start")
+        self._thread.start()
+
+    def stop(self) -> tuple[np.ndarray, int]:
+        if self.warm and self.vp is not None:
+            audio, _ = self.vp.chunks.take()
+            _park_vp(self.vp)
+            self.last_info = "全程语音处理（沿用上一句的，无需准备）"
+            log.info("拼接录音：%s", self.last_info)
+            return audio, self.vp.sr
+        raw, raw_sr, raw_t0 = self.raw.detach()
+        vp_audio, vp_sr, vp_t0 = (np.zeros(0, np.float32), raw_sr, None)
+        if self._thread is not None and self._thread.is_alive():
+            # 很短的录音：语音处理还没启动完，这次不用它；启动完后留着给下一句用
+            starter = self._thread
+
+            def park_later() -> None:
+                starter.join(timeout=5.0)
+                if self.vp is not None:
+                    _park_vp(self.vp)
+
+            _in_background(park_later, "保留语音处理")
+        elif self.vp is not None:
+            vp_audio, vp_t0 = self.vp.chunks.take()
+            vp_sr = self.vp.sr
+            _park_vp(self.vp)
+        audio, info = stitch(raw, raw_sr, raw_t0, vp_audio, vp_sr, vp_t0,
+                             settle=self.SETTLE_SEC, xfade=self.XFADE_SEC,
+                             match=self.MATCH_SEC, max_lag=self.MAX_LAG_SEC)
+        self.last_info = info
+        log.info("拼接录音：%s", info)
+        return audio, raw_sr
+
+
+def _resample(x: np.ndarray, sr_from: int, sr_to: int) -> np.ndarray:
+    if sr_from == sr_to or len(x) == 0:
+        return x
+    n = int(round(len(x) * sr_to / sr_from))
+    return np.interp(np.linspace(0, len(x) - 1, n), np.arange(len(x)), x).astype(np.float32)
+
+
+VOICE_RMS = 2e-3  # 低于这个音量视为没有说话声
+
+
+def _rms(x: np.ndarray) -> float:
+    return float(np.sqrt(np.mean(x.astype(np.float64) ** 2))) if len(x) else 0.0
+
+
+def _best_lag(ref: np.ndarray, sig: np.ndarray, max_lag: int) -> int:
+    """在 ±max_lag 范围内找让 sig 与 ref 最吻合的偏移（sig[i+lag] ≈ ref[i]）。"""
+    if len(ref) < 2 * max_lag + 1 or _rms(ref) < VOICE_RMS:
+        return 0  # 没有说话声时不对齐（底噪会给出错误结果）
+    seg = ref[max_lag : len(ref) - max_lag]
+    best, best_score = 0, -np.inf
+    step = 8  # 粗搜，48kHz 下约 0.17ms 精度已足够
+    for lag in range(-max_lag, max_lag + 1, step):
+        s = sig[max_lag + lag : max_lag + lag + len(seg)]
+        if len(s) < len(seg):
+            continue
+        denom = np.linalg.norm(seg) * np.linalg.norm(s)
+        score = float(np.dot(seg, s) / denom) if denom > 0 else -np.inf
+        if score > best_score:
+            best, best_score = lag, score
+    return best if best_score > 0.3 else 0
+
+
+def stitch(raw, raw_sr, raw_t0, vp, vp_sr, vp_t0, *, settle, xfade, match, max_lag):
+    """前段用原始录音，从语音处理稳定后起改用语音处理的录音。返回 (音频, 说明)。"""
+    if len(vp) == 0 or vp_t0 is None or raw_t0 is None:
+        return raw, "语音处理未就绪，全程原始录音"
+    sr = raw_sr
+    vp = _resample(vp, vp_sr, sr)
+    j = int(round(settle * sr))  # 切换点在 vp 中的位置
+    k = int(round((vp_t0 + settle - raw_t0) * sr))  # 切换点在 raw 中的位置（按时钟估算）
+    if j >= len(vp) or k >= len(raw):
+        return raw, "录音在切换前就结束了，全程原始录音"
+    k = max(k, 0)
+    m = int(match * sr)
+    L = int(max_lag * sr)
+    # 时间对齐：用切换点附近的重叠段做互相关，修正两路的时钟误差
+    ref = raw[max(k - L, 0) : k + m + L]
+    sig = vp[max(j - L, 0) : j + m + L]
+    lag = _best_lag(ref, sig, L) if k >= L and j >= L else 0
+    j = min(max(j + lag, 0), len(vp) - 1)
+    # 音量对齐：语音处理带自动增益，把前段原始录音调到相近音量
+    r_rms, v_rms = _rms(raw[k : k + m]), _rms(vp[j : j + m])
+    gain = float(np.clip(v_rms / r_rms, 0.2, 5.0)) if r_rms > VOICE_RMS and v_rms > VOICE_RMS else 1.0
+    head = raw[:k] * gain
+    f = min(int(xfade * sr), len(head), len(vp) - j)
+    if f > 0:
+        fade = np.linspace(0, 1, f, dtype=np.float32)
+        mid = head[-f:] * (1 - fade) + vp[j : j + f] * fade
+        out = np.concatenate([head[:-f], mid, vp[j + f :]])
+    else:
+        out = np.concatenate([head, vp[j:]])
+    info = f"前 {k / sr:.2f}s 原始录音（音量×{gain:.2f}），之后语音处理（对齐修正 {lag / sr * 1000:+.0f}ms）"
+    return out.astype(np.float32), info

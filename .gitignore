@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# macOS
+.DS_Store
+*.app/
+*.dmg
+
+# Local models, caches & outputs
+models/
+.hf-cache/
+.uv-cache/
+output/
+transcripts/
+*.wav
+*.mp3
+*.m4a
+*.mp4
+*.mov
+*.srt
+*.vtt
+*.tsv
+*.transcript.txt
+*.transcript.json
+*.reviewed.*
+
+# Personal runtime data & logs
+learned.json
+settings.json
+*.log
+.env

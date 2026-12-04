@@ -1,0 +1,1000 @@
+"""Qwen 语音输入：按一下 Fn 开始录音，再按一下结束，识别结果粘贴到光标处。
+
+- 本地运行 Qwen3-ASR (MLX)，闲置 30 分钟自动释放模型，下次按 Fn 时自动加载。
+- 识别后自动去掉“嗯/呃/um/uh”等语气词，并套用替换规则。
+- 自动学习：粘贴后读回输入框，发现读音相近的修改就记为纠错；同一纠错出现 2 次即加入热词和替换规则。
+- 选中文字后按 Fn+Shift，直接加入热词。
+
+由 QwenDictation.app 启动，以便系统权限归属到该 App。
+"""
+from __future__ import annotations
+
+import gc
+import json
+import logging
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+os.environ.setdefault("HF_HUB_OFFLINE", "1")  # 模型已在本地缓存，不联网
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import ApplicationServices as AX
+import numpy as np
+import Quartz
+from AppKit import (
+    NSApplication,
+    NSApplicationActivationPolicyAccessory,
+    NSBackingStoreBuffered,
+    NSColor,
+    NSEvent,
+    NSFont,
+    NSFontWeightMedium,
+    NSImage,
+    NSMakeRect,
+    NSMenu,
+    NSMenuItem,
+    NSMouseInRect,
+    NSPanel,
+    NSPasteboard,
+    NSPasteboardItem,
+    NSPasteboardTypeString,
+    NSScreen,
+    NSStatusBar,
+    NSStatusWindowLevel,
+    NSTextField,
+    NSVariableStatusItemLength,
+    NSView,
+    NSWindowCollectionBehaviorCanJoinAllSpaces,
+    NSWindowCollectionBehaviorFullScreenAuxiliary,
+    NSWindowCollectionBehaviorStationary,
+    NSWindowStyleMaskBorderless,
+    NSWindowStyleMaskNonactivatingPanel,
+    NSWorkspace,
+)
+from Foundation import NSObject
+from PyObjCTools import AppHelper
+
+from recorder import HybridRecorder, RawRecorder, release_warm_vp
+try:
+    from core.textproc import apply_replacements, clean_fillers, extract_corrections, parse_replacements
+except ImportError:
+    from textproc import apply_replacements, clean_fillers, extract_corrections, parse_replacements
+
+# ---------------------------------------------------------------- 配置
+MODEL = os.environ.get("QWEN_DICTATION_MODEL", "moona3k/mlx-qwen3-asr-1.7b-8bit")  # 1.7B 8-bit；原版用 Qwen/Qwen3-ASR-1.7B，小模型用 Qwen/Qwen3-ASR-0.6B
+CONFIG_DIR = Path.home() / ".config" / "qwen-dictation"
+HOTWORDS_FILE = CONFIG_DIR / "hotwords.txt"
+REPLACEMENTS_FILE = CONFIG_DIR / "replacements.txt"
+LEARNED_FILE = CONFIG_DIR / "learned.json"
+SETTINGS_FILE = CONFIG_DIR / "settings.json"
+DEFAULT_SETTINGS = {"echo_cancel": False}  # 回声消除+降噪
+LOG_FILE = Path.home() / "Library" / "Logs" / "QwenDictation.log"
+APP_BUNDLE = Path.home() / "Applications" / "QwenDictation.app"
+FN_KEYCODE = 63
+SHIFT_KEYCODES = (56, 60)
+MIN_RECORD_SEC = 0.3
+MAX_RECORD_SEC = 600  # 忘记停止时 10 分钟自动结束
+CLIPBOARD_RESTORE_DELAY = 1.0
+IDLE_UNLOAD_SEC = 30 * 60  # 闲置多久释放模型
+LEARN_CHECK_DELAY = 120  # 粘贴后多久读回输入框（或下一次按 Fn 时，取先到者）
+PROMOTE_AT = 2  # 同一纠错出现几次后转正
+MAX_MANUAL_HOTWORD_LEN = 30
+AUTO_SECTION = "# ===== 自动学习 / Fn+Shift 添加 ====="
+READY_STATUS = "就绪（Fn 录音，选中词后 Fn+Shift 加热词）"
+
+# 从 .app 启动时 PATH 只有 /usr/bin:/bin…，找不到 Homebrew 的 ffmpeg（mlx_qwen3_asr 重采样要用）
+for _p in ("/opt/homebrew/bin", "/usr/local/bin"):
+    if _p not in os.environ.get("PATH", "").split(os.pathsep):
+        os.environ["PATH"] = _p + os.pathsep + os.environ.get("PATH", "")
+
+# ---------------------------------------------------------------- 日志
+LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+logging.basicConfig(
+    filename=str(LOG_FILE),
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+)
+log = logging.getLogger("qwen-dictation")
+_log_fh = open(LOG_FILE, "a", buffering=1)
+sys.stdout = _log_fh
+sys.stderr = _log_fh
+
+
+# ---------------------------------------------------------------- 配置文件
+def load_settings() -> dict:
+    try:
+        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    return {**DEFAULT_SETTINGS, **data}
+
+
+def save_settings(settings: dict) -> None:
+    SETTINGS_FILE.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def ensure_config_files() -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if not HOTWORDS_FILE.exists():
+        HOTWORDS_FILE.write_text(
+            "# 热词表：每行一个词，用来帮助识别人名、产品名、专业术语。\n"
+            "# 以 # 开头的行会被忽略。保存后下一次识别立即生效。\n",
+            encoding="utf-8",
+        )
+    if not REPLACEMENTS_FILE.exists():
+        REPLACEMENTS_FILE.write_text(
+            "# 替换规则：识别结果里出现左边的内容，就自动换成右边。每行一条，格式：错误 => 正确\n"
+            "# 自动学习会往这里追加规则；觉得哪条不对，直接删掉那一行即可。\n",
+            encoding="utf-8",
+        )
+
+
+def _hotword_terms() -> list[str]:
+    try:
+        lines = HOTWORDS_FILE.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    return [ln.strip() for ln in lines if ln.strip() and not ln.strip().startswith("#")]
+
+
+def load_hotwords() -> str:
+    return " ".join(_hotword_terms())
+
+
+def load_replacements() -> list[tuple[str, str]]:
+    try:
+        return parse_replacements(REPLACEMENTS_FILE.read_text(encoding="utf-8").splitlines())
+    except OSError:
+        return []
+
+
+def add_hotword(term: str) -> bool:
+    """把词加到热词表的“自动学习”段落末尾。已存在则返回 False。"""
+    term = term.strip()
+    if not term or term in _hotword_terms():
+        return False
+    text = HOTWORDS_FILE.read_text(encoding="utf-8") if HOTWORDS_FILE.exists() else ""
+    if AUTO_SECTION not in text:
+        text = text.rstrip("\n") + f"\n\n{AUTO_SECTION}\n"
+    if not text.endswith("\n"):
+        text += "\n"
+    HOTWORDS_FILE.write_text(text + term + "\n", encoding="utf-8")
+    log.info("加入热词：%s", term)
+    return True
+
+
+def add_replacement(wrong: str, right: str) -> None:
+    if (wrong, right) in load_replacements():
+        return
+    text = REPLACEMENTS_FILE.read_text(encoding="utf-8") if REPLACEMENTS_FILE.exists() else ""
+    if text and not text.endswith("\n"):
+        text += "\n"
+    REPLACEMENTS_FILE.write_text(text + f"{wrong} => {right}\n", encoding="utf-8")
+    log.info("加入替换规则：%s => %s", wrong, right)
+
+
+class Learner:
+    """记录纠错候选；同一纠错出现 PROMOTE_AT 次后加入热词和替换规则。"""
+
+    def __init__(self) -> None:
+        try:
+            self.data = json.loads(LEARNED_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.data = {"candidates": {}}
+
+    def _save(self) -> None:
+        LEARNED_FILE.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def observe(self, wrong: str, right: str) -> bool:
+        key = f"{wrong}\t{right}"
+        c = self.data["candidates"].setdefault(key, {"wrong": wrong, "right": right, "count": 0})
+        c["count"] += 1
+        c["last_seen"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        promoted = c["count"] >= PROMOTE_AT and not c.get("promoted")
+        if promoted:
+            c["promoted"] = True
+            add_hotword(right)
+            add_replacement(wrong, right)
+        self._save()
+        log.info("纠错候选 %s => %s（第 %d 次）%s", wrong, right, c["count"], "→ 已转正" if promoted else "")
+        return promoted
+
+
+# ---------------------------------------------------------------- 辅助功能接口（读输入框）
+def _ax_get(el, attr):
+    try:
+        err, val = AX.AXUIElementCopyAttributeValue(el, attr, None)
+    except Exception:  # noqa: BLE001
+        return None
+    return val if err == 0 else None
+
+
+# 终端类应用没有普通输入框，读到的是整屏内容，不参与自动学习
+NO_LEARN_APPS = {
+    "com.mitchellh.ghostty",
+    "com.apple.Terminal",
+    "com.googlecode.iterm2",
+    "dev.warp.Warp-Stable",
+    "net.kovidgoyal.kitty",
+    "org.alacritty",
+    "com.github.wez.wezterm",
+}
+AX_TIMEOUT_SEC = 0.3
+
+
+def frontmost_bundle_id() -> str:
+    try:
+        return str(NSWorkspace.sharedWorkspace().frontmostApplication().bundleIdentifier() or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def ax_focused_element():
+    system = AX.AXUIElementCreateSystemWide()
+    try:
+        AX.AXUIElementSetMessagingTimeout(system, AX_TIMEOUT_SEC)
+    except Exception:  # noqa: BLE001
+        pass
+    el = _ax_get(system, AX.kAXFocusedUIElementAttribute)
+    if el is not None:
+        try:
+            AX.AXUIElementSetMessagingTimeout(el, AX_TIMEOUT_SEC)
+        except Exception:  # noqa: BLE001
+            pass
+    return el
+
+
+def ax_text(el) -> str | None:
+    if el is None:
+        return None
+    v = _ax_get(el, AX.kAXValueAttribute)
+    return str(v) if isinstance(v, str) else None
+
+
+def ax_selected_range(el) -> tuple[int, int] | None:
+    if el is None:
+        return None
+    v = _ax_get(el, AX.kAXSelectedTextRangeAttribute)
+    if v is None:
+        return None
+    try:
+        ok, rng = AX.AXValueGetValue(v, AX.kAXValueCFRangeType, None)
+    except Exception:  # noqa: BLE001
+        return None
+    return (int(rng.location), int(rng.length)) if ok else None
+
+
+def ax_selected_text(el) -> str | None:
+    if el is None:
+        return None
+    v = _ax_get(el, AX.kAXSelectedTextAttribute)
+    return str(v) if isinstance(v, str) else None
+
+
+TEXT_ROLES = {"AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"}
+
+
+def _ax_settable(el, attr) -> bool:
+    try:
+        err, ok = AX.AXUIElementIsAttributeSettable(el, attr, None)
+    except Exception:  # noqa: BLE001
+        return False
+    return err == 0 and bool(ok)
+
+
+def input_target() -> tuple[bool, str]:
+    """判断当前焦点是不是能输入文字的地方。返回 (是否粘贴, 说明)。
+
+    判断不了时偏向“复制到剪贴板”：最坏情况只是多按一次 ⌘V，文字不会丢。
+    """
+    bundle = frontmost_bundle_id()
+    if bundle in NO_LEARN_APPS:
+        return True, f"{bundle}（终端）"
+    ax_enable_for_frontmost_app()
+    el = ax_focused_element()
+    if el is None:
+        return False, f"{bundle}：没有获得焦点的元素"
+    role = _ax_get(el, AX.kAXRoleAttribute)
+    subrole = _ax_get(el, AX.kAXSubroleAttribute)
+    desc = f"{bundle}：{role}/{subrole}"
+    if role in TEXT_ROLES or subrole in TEXT_ROLES:
+        return True, desc
+    if _ax_settable(el, AX.kAXValueAttribute) or _ax_settable(el, AX.kAXSelectedTextRangeAttribute):
+        return True, desc + "（可编辑）"
+    if _ax_get(el, "AXEditableAncestor") is not None:  # 网页里的富文本编辑区
+        return True, desc + "（网页编辑区）"
+    return False, desc + "（不是输入框）"
+
+
+_ax_enabled_pids: set[int] = set()
+
+
+def ax_enable_for_frontmost_app() -> None:
+    """让 Electron 类应用（如飞书、Slack、VS Code）开放输入框内容给辅助功能接口。"""
+    try:
+        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        pid = int(app.processIdentifier())
+    except Exception:  # noqa: BLE001
+        return
+    if pid in _ax_enabled_pids:
+        return
+    _ax_enabled_pids.add(pid)
+    try:
+        AX.AXUIElementSetAttributeValue(AX.AXUIElementCreateApplication(pid), "AXManualAccessibility", True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _utf16_slice(s: str, start: int, end: int | None = None) -> str:
+    b = s.encode("utf-16-le")
+    return b[2 * start : (None if end is None else 2 * end)].decode("utf-16-le", errors="ignore")
+
+
+# ---------------------------------------------------------------- 悬浮提示
+class HUD:
+    W, H = 220, 44
+
+    def __init__(self) -> None:
+        w, h = self.W, self.H
+        panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+            NSMakeRect(0, 0, w, h),
+            NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel,
+            NSBackingStoreBuffered,
+            False,
+        )
+        panel.setLevel_(NSStatusWindowLevel)
+        panel.setOpaque_(False)
+        panel.setBackgroundColor_(NSColor.clearColor())
+        panel.setHasShadow_(True)
+        panel.setIgnoresMouseEvents_(True)
+        panel.setHidesOnDeactivate_(False)
+        panel.setCollectionBehavior_(
+            NSWindowCollectionBehaviorCanJoinAllSpaces
+            | NSWindowCollectionBehaviorFullScreenAuxiliary
+            | NSWindowCollectionBehaviorStationary
+        )
+
+        bg = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, w, h))
+        bg.setWantsLayer_(True)
+        bg.layer().setBackgroundColor_(NSColor.colorWithCalibratedWhite_alpha_(0.1, 0.88).CGColor())
+        bg.layer().setCornerRadius_(h / 2)
+
+        self.dot = NSView.alloc().initWithFrame_(NSMakeRect(18, (h - 14) / 2, 14, 14))
+        self.dot.setWantsLayer_(True)
+        self.dot.layer().setCornerRadius_(7)
+
+        self.label = NSTextField.labelWithString_("")
+        self.label.setFont_(NSFont.systemFontOfSize_weight_(14, NSFontWeightMedium))
+        self.label.setTextColor_(NSColor.whiteColor())
+        self.label.setFrame_(NSMakeRect(42, (h - 18) / 2, w - 52, 18))
+        self.label.cell().setLineBreakMode_(4)  # 过长时末尾省略
+
+        bg.addSubview_(self.dot)
+        bg.addSubview_(self.label)
+        panel.setContentView_(bg)
+        self.panel = panel
+        self.bg = bg
+        self._token = 0
+
+    def _fit_width(self) -> None:
+        """按文字长度调整提示框宽度。"""
+        tw = float(self.label.attributedStringValue().size().width)
+        w = int(max(140, min(520, 42 + tw + 24)))
+        self.W = w
+        self.panel.setContentSize_((w, self.H))
+        self.bg.setFrame_(NSMakeRect(0, 0, w, self.H))
+        self.label.setFrame_(NSMakeRect(42, (self.H - 18) / 2, w - 52, 18))
+
+    def _place(self) -> None:
+        mouse = NSEvent.mouseLocation()
+        screen = NSScreen.mainScreen()
+        for s in NSScreen.screens():
+            if NSMouseInRect(mouse, s.frame(), False):
+                screen = s
+                break
+        vf = screen.visibleFrame()
+        x = vf.origin.x + (vf.size.width - self.W) / 2
+        y = vf.origin.y + 90
+        self.panel.setFrameOrigin_((x, y))
+
+    def show(self, mode: str, text: str) -> int:
+        self._token += 1
+        colors = {
+            "rec": NSColor.systemRedColor(),
+            "busy": NSColor.systemOrangeColor(),
+            "info": NSColor.systemGrayColor(),
+            "ok": NSColor.systemGreenColor(),
+        }
+        layer = self.dot.layer()
+        layer.removeAllAnimations()
+        layer.setBackgroundColor_(colors[mode].CGColor())
+        if mode in ("rec", "busy"):
+            anim = Quartz.CABasicAnimation.animationWithKeyPath_("opacity")
+            anim.setFromValue_(1.0)
+            anim.setToValue_(0.25)
+            anim.setDuration_(0.6 if mode == "rec" else 0.35)
+            anim.setAutoreverses_(True)
+            anim.setRepeatCount_(1e9)
+            layer.addAnimation_forKey_(anim, "pulse")
+        self.label.setStringValue_(text)
+        self._fit_width()
+        self._place()
+        self.panel.orderFrontRegardless()
+        return self._token
+
+    def hide(self) -> None:
+        self._token += 1
+        self.dot.layer().removeAllAnimations()
+        self.panel.orderOut_(None)
+
+    def flash(self, text: str, seconds: float = 1.8, mode: str = "info") -> None:
+        token = self.show(mode, text)
+
+        def _done() -> None:
+            if self._token == token:
+                self.hide()
+
+        AppHelper.callLater(seconds, _done)
+
+
+# ---------------------------------------------------------------- 主控制
+class Dictation:
+    def __init__(self) -> None:
+        self.hud = HUD()
+        self.learner = Learner()
+        self.jobs: queue.Queue = queue.Queue()
+        self.ready = False
+        self.recording = False
+        self.pending = 0  # 正在排队/识别的任务数
+        self.settings = load_settings()
+        self.recorder = None
+        self.starting = False  # 录音引擎启动中（回声消除需要约 0.8 秒）
+        self.cancel_start = False
+        self.rec_id = 0
+        self.edit_record: dict | None = None
+        self.edit_seq = 0
+        self.last_text = ""  # 最近一次识别结果，供菜单“复制上一次识别结果”使用
+        # Fn 键状态
+        self.fn_down = False
+        self.fn_combo = False
+        self.tap = None
+        self.status_menu_item = None
+
+    # ---- 录音
+    def toggle(self) -> None:
+        if self.starting:
+            self.cancel_start = True  # 准备中又按了一次 Fn：取消这次录音
+            return
+        if self.recording:
+            self.stop_recording()
+        else:
+            self._check_safely()
+            self.start_recording()
+
+    def start_recording(self) -> None:
+        # 回声消除用“即时启动”方式：先用原始录音，语音处理在后台准备好后自动切换
+        use_vp = bool(self.settings.get("echo_cancel"))
+        self.starting = True
+        self.cancel_start = False
+        self._do_start(use_vp)
+
+    def _do_start(self, use_vp: bool) -> None:
+        rec = None
+        if use_vp:
+            try:
+                rec = HybridRecorder()
+                rec.start()
+            except Exception:  # noqa: BLE001
+                log.exception("回声消除启动失败，改用原始录音")
+                rec = None
+        if rec is None:
+            try:
+                rec = RawRecorder()
+                rec.start()
+            except Exception:  # noqa: BLE001
+                log.exception("打开麦克风失败")
+                self.starting = False
+                self.hud.flash("麦克风打开失败")
+                return
+        self.starting = False
+        if self.cancel_start:
+            rec.stop()
+            self.hud.hide()
+            log.info("录音在准备阶段被取消")
+            return
+        self.recorder = rec
+        self.recording = True
+        self.rec_id += 1
+        rid = self.rec_id
+        self.hud.show("rec", "录音中")
+        log.info("开始录音（%s）sr=%s", rec.name, rec.sr)
+        if not self.ready:
+            self.jobs.put(("warmup",))  # 边录音边加载模型
+
+        def _auto_stop() -> None:
+            if self.recording and self.rec_id == rid:
+                log.info("达到最长录音时间，自动结束")
+                self.stop_recording()
+
+        AppHelper.callLater(MAX_RECORD_SEC, _auto_stop)
+
+    def stop_recording(self) -> None:
+        self.recording = False
+        rec, self.recorder = self.recorder, None
+        audio, sr = rec.stop() if rec is not None else (np.zeros(0, dtype=np.float32), 16000)
+        dur = len(audio) / sr if sr else 0
+        log.info("结束录音 %.2fs", dur)
+        if dur < MIN_RECORD_SEC:
+            self.hud.hide()
+            return
+        if float(np.max(np.abs(audio))) < 1e-4:
+            self.hud.flash("没录到声音，请检查麦克风权限", 2.5)
+            return
+        self.pending += 1
+        self.hud.show("busy", "识别中…" if self.ready else "加载模型并识别…")
+        self.jobs.put(("asr", audio, sr))
+
+    # ---- 识别（单独线程，串行执行）
+    def _load_model(self, transcribe) -> bool:
+        t0 = time.time()
+        AppHelper.callAfter(self.set_status, "模型加载中…")
+        try:
+            transcribe((np.zeros(16000, dtype=np.float32), 16000), model=MODEL)
+        except Exception:  # noqa: BLE001
+            log.exception("模型加载失败")
+            AppHelper.callAfter(self.set_status, "模型加载失败，见日志")
+            return False
+        self.ready = True
+        log.info("模型 %s 加载完成，用时 %.1fs", MODEL, time.time() - t0)
+        AppHelper.callAfter(self.set_status, READY_STATUS)
+        return True
+
+    def _unload_model(self) -> None:
+        import mlx.core as mx
+        from mlx_qwen3_asr.load_models import _ModelHolder
+
+        _ModelHolder.clear()
+        gc.collect()
+        clear = getattr(mx, "clear_cache", None) or getattr(mx.metal, "clear_cache", None)
+        if callable(clear):
+            clear()
+        self.ready = False
+        log.info("闲置 %d 分钟，已释放模型", IDLE_UNLOAD_SEC // 60)
+        AppHelper.callAfter(self.set_status, "空闲，模型已释放（按 Fn 自动加载）")
+
+    def worker(self) -> None:
+        from mlx_qwen3_asr import transcribe
+
+        self._load_model(transcribe)
+        while True:
+            try:
+                job = self.jobs.get(timeout=IDLE_UNLOAD_SEC if self.ready else None)
+            except queue.Empty:
+                self._unload_model()
+                continue
+            if job[0] == "warmup":
+                if not self.ready:
+                    self._load_model(transcribe)
+                continue
+            _, audio, sr = job
+            text = ""
+            try:
+                if not self.ready:
+                    self._load_model(transcribe)
+                t = time.time()
+                result = transcribe((audio, sr), model=MODEL, context=load_hotwords())
+                raw = (result.text or "").strip()
+                text = apply_replacements(clean_fillers(raw), load_replacements())
+                log.info("识别 %.2fs 音频用时 %.2fs: %s", len(audio) / sr, time.time() - t, raw)
+                if text != raw:
+                    log.info("整理后: %s", text)
+            except Exception:  # noqa: BLE001
+                log.exception("识别失败")
+                AppHelper.callAfter(self.hud.flash, "识别失败")
+            AppHelper.callAfter(self.on_result, text)
+
+    def on_result(self, text: str) -> None:
+        self.pending -= 1
+        if not self.recording and self.pending == 0:
+            self.hud.hide()
+        if not text:
+            if not self.recording:
+                self.hud.flash("没有识别到内容")
+            return
+        self.last_text = text
+        can_paste, why = True, "检测出错，默认粘贴"
+        try:
+            can_paste, why = input_target()
+        except Exception:  # noqa: BLE001
+            log.exception("检测输入框出错")
+        log.info("输入目标：%s", why)
+        if not can_paste:
+            copy_text(text)
+            log.info("没有输入框，已复制到剪贴板")
+            if not self.recording:
+                self.hud.flash("没找到输入框，已复制，按 ⌘V 粘贴", 3.0, mode="ok")
+            return
+        # 粘贴永远放在学习之前，学习相关的任何问题都不能影响粘贴
+        try:
+            paste_text(text)
+            log.info("已粘贴")
+        except Exception:  # noqa: BLE001
+            log.exception("粘贴失败")
+            self.hud.flash("粘贴失败，见日志")
+            return
+        AppHelper.callLater(0.4, lambda: self._track_safely(text))
+
+    # ---- 粘贴后读回输入框，记录位置，用于之后对比用户的修改
+    def _track_safely(self, text: str) -> None:
+        try:
+            self.track_paste(text)
+        except Exception:  # noqa: BLE001
+            log.exception("记录粘贴位置失败（不影响使用）")
+
+    def track_paste(self, text: str) -> None:
+        self.edit_record = None
+        bundle = frontmost_bundle_id()
+        if bundle in NO_LEARN_APPS:
+            return
+        ax_enable_for_frontmost_app()
+        el = ax_focused_element()
+        after = ax_text(el)
+        if after is None or len(after) > 200_000:
+            log.info("%s 的输入框不支持读取内容，本次不参与自动学习", bundle)
+            return
+        idx = after.rfind(text)
+        if idx < 0:
+            log.info("%s 读回的内容里找不到刚粘贴的文字，本次不参与自动学习", bundle)
+            return
+        self.edit_seq += 1
+        seq = self.edit_seq
+        self.edit_record = {
+            "id": seq,
+            "el": el,
+            "prefix": after[:idx],
+            "suffix": after[idx + len(text) :],
+            "pasted": text,
+        }
+        AppHelper.callLater(LEARN_CHECK_DELAY, lambda: self._check_safely(seq))
+
+    def _check_safely(self, only_id: int | None = None) -> None:
+        try:
+            self.check_pending_edit(only_id)
+        except Exception:  # noqa: BLE001
+            log.exception("检查修改失败（不影响使用）")
+
+    def check_pending_edit(self, only_id: int | None = None) -> None:
+        rec = self.edit_record
+        if rec is None or (only_id is not None and rec["id"] != only_id):
+            return
+        self.edit_record = None
+        now = ax_text(rec["el"])
+        if now is None:
+            return
+        p, s = rec["prefix"], rec["suffix"]
+        if not (now.startswith(p) and now.endswith(s) and len(now) >= len(p) + len(s)):
+            log.info("输入框里粘贴区域以外的内容也变了，跳过本次学习")
+            return
+        edited = now[len(p) : len(now) - len(s)]
+        if edited == rec["pasted"]:
+            return
+        corrections = extract_corrections(rec["pasted"], edited)
+        log.info("检测到修改：%r → %r；纠错候选：%s", rec["pasted"], edited, corrections or "无")
+        learned = [right for wrong, right in corrections if self.learner.observe(wrong, right)]
+        if learned and not self.recording and self.pending == 0:
+            self.hud.flash("已学会：" + "、".join(learned), 2.5, mode="ok")
+
+    # ---- Fn+Shift：选中文字加入热词
+    def add_selected_hotword(self) -> None:
+        try:
+            el = ax_focused_element()
+            sel = ax_selected_text(el)
+        except Exception:  # noqa: BLE001
+            log.exception("读取选中文字失败，改用复制")
+            sel = None
+        if sel and sel.strip():
+            self._finish_add_hotword(sel)
+        else:
+            copy_selection(self._finish_add_hotword)
+
+    def _finish_add_hotword(self, text: str | None) -> None:
+        term = (text or "").strip()
+        if not term or "\n" in term or len(term) > MAX_MANUAL_HOTWORD_LEN:
+            self.hud.flash(f"请先选中一个词（{MAX_MANUAL_HOTWORD_LEN} 字以内）", 2.2)
+            return
+        if add_hotword(term):
+            self.hud.flash(f"已加入热词：{term}", 2.0, mode="ok")
+        else:
+            self.hud.flash(f"热词已存在：{term}", 2.0)
+
+    # ---- Fn 键监听
+    def install_tap(self) -> None:
+        if self.tap is not None:
+            return
+        mask = Quartz.CGEventMaskBit(Quartz.kCGEventFlagsChanged) | Quartz.CGEventMaskBit(
+            Quartz.kCGEventKeyDown
+        )
+        tap = Quartz.CGEventTapCreate(
+            Quartz.kCGSessionEventTap,
+            Quartz.kCGHeadInsertEventTap,
+            Quartz.kCGEventTapOptionListenOnly,
+            mask,
+            _tap_callback,
+            None,
+        )
+        if tap is None:
+            log.warning("无法监听键盘，等待“输入监控”权限…")
+            self.set_status("需要“输入监控”权限")
+            AppHelper.callLater(3.0, self.install_tap)
+            return
+        src = Quartz.CFMachPortCreateRunLoopSource(None, tap, 0)
+        Quartz.CFRunLoopAddSource(Quartz.CFRunLoopGetCurrent(), src, Quartz.kCFRunLoopCommonModes)
+        Quartz.CGEventTapEnable(tap, True)
+        self.tap = tap
+        log.info("Fn 键监听已启动")
+
+    def handle_event(self, etype, event) -> None:
+        if etype in (Quartz.kCGEventTapDisabledByTimeout, Quartz.kCGEventTapDisabledByUserInput):
+            if self.tap is not None:
+                Quartz.CGEventTapEnable(self.tap, True)
+            return
+        if etype == Quartz.kCGEventKeyDown:
+            if self.fn_down:
+                self.fn_combo = True
+            return
+        if etype != Quartz.kCGEventFlagsChanged:
+            return
+        keycode = Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode)
+        flags = Quartz.CGEventGetFlags(event)
+        fn = bool(flags & Quartz.kCGEventFlagMaskSecondaryFn)
+        shift = bool(flags & Quartz.kCGEventFlagMaskShift)
+        if keycode == FN_KEYCODE:
+            if fn and not self.fn_down:
+                self.fn_down = True
+                self.fn_combo = False
+                if shift:  # 先按住 Shift 再按 Fn
+                    self.fn_combo = True
+                    AppHelper.callAfter(self.add_selected_hotword)
+            elif not fn and self.fn_down:
+                self.fn_down = False
+                if not self.fn_combo:
+                    AppHelper.callAfter(self.toggle)
+        elif self.fn_down:
+            if not self.fn_combo and shift and keycode in SHIFT_KEYCODES:  # 先按住 Fn 再按 Shift
+                AppHelper.callAfter(self.add_selected_hotword)
+            self.fn_combo = True
+
+    # ---- 菜单栏
+    def set_status(self, text: str) -> None:
+        if self.status_menu_item is not None:
+            self.status_menu_item.setTitle_(f"Qwen 语音输入：{text}")
+
+
+def _post_cmd_key(keycode: int) -> None:
+    src = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
+    for down in (True, False):
+        ev = Quartz.CGEventCreateKeyboardEvent(src, keycode, down)
+        Quartz.CGEventSetFlags(ev, Quartz.kCGEventFlagMaskCommand)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+
+
+def _save_clipboard(pb) -> list[dict]:
+    saved = []
+    for item in pb.pasteboardItems() or []:
+        d = {}
+        for t in item.types() or []:
+            data = item.dataForType_(t)
+            if data is not None:
+                d[t] = data
+        if d:
+            saved.append(d)
+    return saved
+
+
+def _restore_clipboard(pb, saved: list[dict]) -> None:
+    pb.clearContents()
+    items = []
+    for d in saved:
+        it = NSPasteboardItem.alloc().init()
+        for t, data in d.items():
+            it.setData_forType_(data, t)
+        items.append(it)
+    if items:
+        pb.writeObjects_(items)
+
+
+def paste_text(text: str) -> None:
+    pb = NSPasteboard.generalPasteboard()
+    saved = _save_clipboard(pb)
+    pb.clearContents()
+    pb.setString_forType_(text, NSPasteboardTypeString)
+    change = pb.changeCount()
+    _post_cmd_key(9)  # Cmd+V
+
+    def restore() -> None:
+        if pb.changeCount() == change and saved:
+            _restore_clipboard(pb, saved)
+
+    AppHelper.callLater(CLIPBOARD_RESTORE_DELAY, restore)
+
+
+def copy_text(text: str) -> None:
+    """放进剪贴板，不恢复原内容（用户要自己粘贴）。"""
+    pb = NSPasteboard.generalPasteboard()
+    pb.clearContents()
+    pb.setString_forType_(text, NSPasteboardTypeString)
+
+
+def copy_selection(callback) -> None:
+    """读不到选中文字时的备用方案：模拟 Cmd+C，读剪贴板后恢复原内容。"""
+    pb = NSPasteboard.generalPasteboard()
+    saved = _save_clipboard(pb)
+    before = pb.changeCount()
+    _post_cmd_key(8)  # Cmd+C
+
+    def finish() -> None:
+        text = pb.stringForType_(NSPasteboardTypeString) if pb.changeCount() != before else None
+        if pb.changeCount() != before and saved:
+            _restore_clipboard(pb, saved)
+        callback(str(text) if text else None)
+
+    AppHelper.callLater(0.25, finish)
+
+
+class MenuController(NSObject):
+    def openHotwords_(self, sender) -> None:
+        NSWorkspace.sharedWorkspace().openFile_withApplication_(str(HOTWORDS_FILE), "TextEdit")
+
+    def openReplacements_(self, sender) -> None:
+        NSWorkspace.sharedWorkspace().openFile_withApplication_(str(REPLACEMENTS_FILE), "TextEdit")
+
+    def toggleEchoCancel_(self, sender) -> None:
+        on = not bool(DICT.settings.get("echo_cancel"))
+        DICT.settings["echo_cancel"] = on
+        save_settings(DICT.settings)
+        sender.setState_(1 if on else 0)
+        if not on:
+            release_warm_vp()
+        log.info("回声消除+降噪：%s", "开" if on else "关")
+
+    def copyLast_(self, sender) -> None:
+        if DICT.last_text:
+            copy_text(DICT.last_text)
+            DICT.hud.flash("已复制上一次识别结果，按 ⌘V 粘贴", 2.5, mode="ok")
+        else:
+            DICT.hud.flash("还没有识别结果", 1.8)
+
+    def openLog_(self, sender) -> None:
+        NSWorkspace.sharedWorkspace().openFile_withApplication_(str(LOG_FILE), "Console")
+
+    def restart_(self, sender) -> None:
+        _restart_app("通过菜单重启")
+
+    def quit_(self, sender) -> None:
+        log.info("退出")
+        NSApplication.sharedApplication().terminate_(None)
+
+
+DICT: Dictation | None = None
+_KEEP = None
+
+
+def _tap_callback(proxy, etype, event, refcon):
+    try:
+        DICT.handle_event(etype, event)
+    except Exception:  # noqa: BLE001
+        log.exception("键盘事件处理出错")
+    return event
+
+
+def _restart_app(reason: str) -> None:
+    try:
+        if not APP_BUNDLE.is_dir():
+            raise FileNotFoundError(APP_BUNDLE)
+        subprocess.Popen(
+            [
+                "/bin/sh", "-c",
+                'while kill -0 "$1" 2>/dev/null; do /bin/sleep 0.1; done; '
+                'exec /usr/bin/open -n -a "$2"',
+                "qwen-dictation-restart", str(os.getpid()), str(APP_BUNDLE),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=_log_fh,
+            stderr=_log_fh,
+            start_new_session=True,
+        )
+    except OSError:
+        log.exception("无法重启 Qwen 语音输入")
+        DICT.hud.flash("重启失败，请查看日志", 2.5)
+        return
+    log.info("%s", reason)
+    # 录音驱动可能卡在关闭流程。退出进程，让系统释放麦克风。
+    os._exit(0)
+
+
+def _wait_permissions_then_restart() -> None:
+    """权限授予后键盘监听需要重启进程才生效：检测到全部授予就自动重启。"""
+    if Quartz.CGPreflightListenEventAccess() and Quartz.CGPreflightPostEventAccess():
+        _restart_app("权限已授予，自动重启")
+        return
+    AppHelper.callLater(2.0, _wait_permissions_then_restart)
+
+
+def main() -> None:
+    global DICT, _KEEP
+    ensure_config_files()
+    log.info("启动，模型 %s", MODEL)
+
+    app = NSApplication.sharedApplication()
+    app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
+
+    DICT = Dictation()
+
+    # 菜单栏图标
+    status_item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSVariableStatusItemLength)
+    img = NSImage.imageWithSystemSymbolName_accessibilityDescription_("mic", "Qwen 语音输入")
+    if img is not None:
+        img.setTemplate_(True)
+        status_item.button().setImage_(img)
+    else:
+        status_item.button().setTitle_("🎙")
+    controller = MenuController.alloc().init()
+    menu = NSMenu.alloc().init()
+    DICT.status_menu_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+        "Qwen 语音输入：模型加载中…", None, ""
+    )
+    DICT.status_menu_item.setEnabled_(False)
+    menu.addItem_(DICT.status_menu_item)
+    menu.addItem_(NSMenuItem.separatorItem())
+    ec = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+        "回声消除+降噪", "toggleEchoCancel:", ""
+    )
+    ec.setTarget_(controller)
+    ec.setState_(1 if DICT.settings.get("echo_cancel") else 0)
+    menu.addItem_(ec)
+    menu.addItem_(NSMenuItem.separatorItem())
+    for title, action in (
+        ("复制上一次识别结果", "copyLast:"),
+        ("编辑热词…", "openHotwords:"),
+        ("编辑替换规则…", "openReplacements:"),
+        ("查看日志", "openLog:"),
+    ):
+        mi = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, action, "")
+        mi.setTarget_(controller)
+        menu.addItem_(mi)
+    menu.addItem_(NSMenuItem.separatorItem())
+    for title, action in (("重启 Qwen 语音输入", "restart:"), ("退出", "quit:")):
+        mi = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, action, "")
+        mi.setTarget_(controller)
+        menu.addItem_(mi)
+    status_item.setMenu_(menu)
+    _KEEP = (status_item, controller, menu)  # 防止被回收
+
+    # 权限：输入监控（监听 Fn）、辅助功能（模拟粘贴、读输入框）
+    if not Quartz.CGPreflightListenEventAccess():
+        Quartz.CGRequestListenEventAccess()
+    if not Quartz.CGPreflightPostEventAccess():
+        Quartz.CGRequestPostEventAccess()
+    log.info(
+        "权限：输入监控=%s 辅助功能=%s 读输入框=%s",
+        Quartz.CGPreflightListenEventAccess(),
+        Quartz.CGPreflightPostEventAccess(),
+        bool(AX.AXIsProcessTrusted()),
+    )
+
+    DICT.install_tap()
+    threading.Thread(target=DICT.worker, daemon=True, name="asr").start()
+    if not (Quartz.CGPreflightListenEventAccess() and Quartz.CGPreflightPostEventAccess()):
+        DICT.set_status("请在系统设置里授予权限")
+        AppHelper.callLater(2.0, _wait_permissions_then_restart)
+    AppHelper.runEventLoop()
+
+
+if __name__ == "__main__":
+    main()
