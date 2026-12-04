@@ -54,6 +54,7 @@ install_transcribe() {
   fi
   mkdir -p "$BIN_DIR" "$DICTATION_DIR"
   cp "$REPO_DIR/core/textproc.py" "$DICTATION_DIR/textproc.py"
+  cp "$REPO_DIR/core/llm_proofread.py" "$DICTATION_DIR/llm_proofread.py"
   install -m 755 "$REPO_DIR/transcribe/qwen_transcribe.py" "$BIN_DIR/qwen-transcribe"
   init_config
   echo "音视频转写已安装到: $BIN_DIR/qwen-transcribe"

@@ -1,0 +1,420 @@
+"""Tests for core.llm_proofread public proofreading interface."""
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+import urllib.error
+
+from core.llm_proofread import (
+    LLMConfig,
+    OpenAICompatibleClient,
+    PermanentProofreadError,
+    ProofreadItem,
+    TransientProofreadError,
+    checked_corrections,
+    load_llm_config,
+    proofread_batches,
+    proofread_with_api,
+    split_plain_text,
+)
+
+
+class TestLLMConfig(unittest.TestCase):
+    def test_precedence_cli_over_env_over_config_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "llm.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "base_url": "https://file.example.com/v1/",
+                        "api_key": "file-key",
+                        "model": "file-model",
+                        "timeout": 45,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 1. File-only fallback
+            cfg = load_llm_config(config_path=cfg_file, env={})
+            self.assertEqual(
+                cfg,
+                LLMConfig(
+                    base_url="https://file.example.com/v1",
+                    api_key="file-key",
+                    model="file-model",
+                    timeout=45.0,
+                ),
+            )
+
+            # 2. Env overrides file
+            cfg_env = load_llm_config(
+                config_path=cfg_file,
+                env={
+                    "LLM_API_BASE_URL": "https://generativelanguage.googleapis.com/v1beta/openai/",
+                    "LLM_API_KEY": "env-key",
+                    "LLM_MODEL": "gemini-2.5-flash-lite",
+                },
+            )
+            self.assertEqual(
+                cfg_env.base_url,
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+            )
+            self.assertEqual(cfg_env.api_key, "env-key")
+            self.assertEqual(cfg_env.model, "gemini-2.5-flash-lite")
+
+            # 3. Explicit args override env and normalize trailing /chat/completions
+            cfg_cli = load_llm_config(
+                base_url="https://api.deepseek.com/v1/chat/completions",
+                api_key="cli-key",
+                model="deepseek-chat",
+                config_path=cfg_file,
+                env={
+                    "LLM_API_BASE_URL": "https://ignored.example.com/v1",
+                    "LLM_API_KEY": "env-key",
+                    "LLM_MODEL": "env-model",
+                },
+            )
+            self.assertEqual(cfg_cli.base_url, "https://api.deepseek.com/v1")
+            self.assertEqual(cfg_cli.api_key, "cli-key")
+            self.assertEqual(cfg_cli.model, "deepseek-chat")
+
+    def test_falls_back_to_openai_env_vars_and_errors_when_incomplete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_file = Path(tmp) / "missing.json"
+            cfg = load_llm_config(
+                config_path=missing_file,
+                env={
+                    "OPENAI_BASE_URL": "https://api.openai.com/v1",
+                    "OPENAI_API_KEY": "sk-test",
+                    "OPENAI_MODEL": "gpt-4.1-mini",
+                },
+            )
+            self.assertEqual(cfg.base_url, "https://api.openai.com/v1")
+            self.assertEqual(cfg.api_key, "sk-test")
+            self.assertEqual(cfg.model, "gpt-4.1-mini")
+
+            with self.assertRaises(ValueError):
+                load_llm_config(config_path=missing_file, env={"OPENAI_API_KEY": "sk-only"})
+
+            zero_timeout_file = Path(tmp) / "zero_timeout.json"
+            zero_timeout_file.write_text(
+                json.dumps({"base_url": "https://api.example.com/v1", "api_key": "k", "model": "m", "timeout": 0}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_llm_config(config_path=zero_timeout_file, env={})
+
+
+class TestCheckedCorrections(unittest.TestCase):
+    def test_accepts_multiline_cues_and_normalizes_line_endings(self) -> None:
+        items = [
+            ProofreadItem(1, "第一行\n第二行"),
+            ProofreadItem(2, "单行字幕"),
+            ProofreadItem(3, "甲\n乙"),
+        ]
+        payload = {
+            "corrections": [
+                {"id": 1, "text": "第一行修正\n第二行修正"},
+                {"id": 2, "text": "单行字幕修正"},
+                {"id": 3, "text": "甲行\r\n\r\n乙行"},
+            ]
+        }
+        result = checked_corrections(payload, items)
+        self.assertEqual(
+            result,
+            ["第一行修正\n第二行修正", "单行字幕修正", "甲行\n乙行"],
+        )
+
+    def test_rejects_empty_text_and_id_mismatches(self) -> None:
+        items = [ProofreadItem(1, "原文A"), ProofreadItem(2, "原文B")]
+        with self.assertRaises(ValueError):
+            checked_corrections({"corrections": [{"id": 1, "text": " \n "}, {"id": 2, "text": "好"}]}, items)
+        with self.assertRaises(ValueError):
+            checked_corrections({"corrections": [{"id": 2, "text": "好"}, {"id": 1, "text": "好"}]}, items)
+        with self.assertRaises(ValueError):
+            checked_corrections({"corrections": [{"id": 1, "text": "好"}]}, items)
+
+
+class TestProofreadBatches(unittest.TestCase):
+    def test_passes_trailing_readonly_overlap_and_runs_concurrently_in_order(self) -> None:
+        items = [ProofreadItem(i, f"第{i}句") for i in range(1, 10)]
+        observed_contexts: dict[int, list[int]] = {}
+        lock = threading.Lock()
+        barrier = threading.Barrier(3, timeout=3.0)
+
+        def fake_run_batch(batch: list[ProofreadItem], context: list[ProofreadItem]) -> list[str]:
+            # Proves all 3 batches run concurrently when max_workers=3.
+            barrier.wait()
+            with lock:
+                observed_contexts[batch[0].id] = [c.id for c in context]
+            return [f"已校:{item.text}" for item in batch]
+
+        result = proofread_batches(
+            items,
+            fake_run_batch,
+            batch_size=3,
+            overlap=2,
+            max_workers=3,
+        )
+
+        self.assertEqual(result, [f"已校:第{i}句" for i in range(1, 10)])
+        self.assertEqual(
+            observed_contexts,
+            {
+                1: [],
+                4: [2, 3],
+                7: [5, 6],
+            },
+        )
+
+    def test_retries_transient_errors_and_fails_fast_on_permanent_error(self) -> None:
+        items = [ProofreadItem(1, "第一句"), ProofreadItem(2, "第二句")]
+        attempts = 0
+        sleeps: list[float] = []
+
+        def flaky_batch(batch: list[ProofreadItem], _ctx: list[ProofreadItem]) -> list[str]:
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise TransientProofreadError("429 rate limit")
+            return [f"OK:{item.text}" for item in batch]
+
+        result = proofread_batches(
+            items,
+            flaky_batch,
+            batch_size=2,
+            max_retries=3,
+            retry_delay=0.25,
+            sleep_fn=sleeps.append,
+        )
+        self.assertEqual(result, ["OK:第一句", "OK:第二句"])
+        self.assertEqual(attempts, 3)
+        self.assertEqual(sleeps, [0.25, 0.5])
+
+        perm_attempts = 0
+
+        def perm_fail(_batch: list[ProofreadItem], _ctx: list[ProofreadItem]) -> list[str]:
+            nonlocal perm_attempts
+            perm_attempts += 1
+            raise PermanentProofreadError("401 unauthorized")
+
+        with self.assertRaises(PermanentProofreadError):
+            proofread_batches(items, perm_fail, batch_size=2, max_retries=3, sleep_fn=lambda _: None)
+        self.assertEqual(perm_attempts, 1)
+
+    def test_concurrent_permanent_error_aborts_queued_batches_fast(self) -> None:
+        items = [ProofreadItem(i, f"句{i}") for i in range(1, 13)]
+        started: list[int] = []
+        lock = threading.Lock()
+        first_failed = threading.Event()
+
+        def fail_fast_batch(batch: list[ProofreadItem], _ctx: list[ProofreadItem]) -> list[str]:
+            with lock:
+                started.append(batch[0].id)
+            if batch[0].id == 1:
+                first_failed.set()
+                raise PermanentProofreadError("401 invalid api key")
+            first_failed.wait(timeout=1.0)
+            raise PermanentProofreadError("401 invalid api key")
+
+        with self.assertRaises(PermanentProofreadError):
+            proofread_batches(items, fail_fast_batch, batch_size=2, max_workers=2, max_retries=3)
+
+        # With 6 total batches and 2 workers, queued batches must be cancelled instead of running all 6.
+        self.assertLess(len(started), 6)
+
+    def test_checkpoints_incrementally_and_resumes_from_failed_batch(self) -> None:
+        items = [ProofreadItem(i, f"句{i}") for i in range(1, 7)]
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "proofread.cache.json"
+            called_first_run: list[int] = []
+
+            def fail_on_second_batch(batch: list[ProofreadItem], _ctx: list[ProofreadItem]) -> list[str]:
+                called_first_run.append(batch[0].id)
+                if batch[0].id == 3:
+                    raise TransientProofreadError("temporary outage")
+                return [f"v1:{item.text}" for item in batch]
+
+            with self.assertRaises(TransientProofreadError):
+                proofread_batches(
+                    items,
+                    fail_on_second_batch,
+                    batch_size=2,
+                    max_workers=2,
+                    max_retries=2,
+                    sleep_fn=lambda _: None,
+                    checkpoint_path=ckpt,
+                )
+
+            # Batch 0 (id=1..2) and batch 2 (id=5..6) succeeded and must be cached on disk.
+            self.assertTrue(ckpt.is_file())
+            cached = json.loads(ckpt.read_text(encoding="utf-8"))
+            self.assertIn("0", cached["batches"])
+            self.assertIn("2", cached["batches"])
+            self.assertNotIn("1", cached["batches"])
+
+            # Re-running resumes ONLY batch 1 (id=3..4).
+            called_second_run: list[int] = []
+
+            def succeed_all(batch: list[ProofreadItem], _ctx: list[ProofreadItem]) -> list[str]:
+                called_second_run.append(batch[0].id)
+                return [f"v2:{item.text}" for item in batch]
+
+            resumed = proofread_batches(
+                items,
+                succeed_all,
+                batch_size=2,
+                max_workers=2,
+                checkpoint_path=ckpt,
+            )
+            self.assertEqual(called_second_run, [3])
+            self.assertEqual(
+                resumed,
+                ["v1:句1", "v1:句2", "v2:句3", "v2:句4", "v1:句5", "v1:句6"],
+            )
+            # Checkpoint is cleaned up after full completion.
+            self.assertFalse(ckpt.exists())
+
+    def test_ignores_stale_checkpoint_when_input_changes(self) -> None:
+        items_a = [ProofreadItem(1, "旧原文一"), ProofreadItem(2, "旧原文二")]
+        items_b = [ProofreadItem(1, "新原文一"), ProofreadItem(2, "新原文二")]
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "stale.cache.json"
+            with self.assertRaises(TransientProofreadError):
+                proofread_batches(
+                    items_a,
+                    lambda batch, _ctx: (
+                        (_ for _ in ()).throw(TransientProofreadError("boom"))
+                        if batch[0].id == 2
+                        else ["旧校对一"]
+                    ),
+                    batch_size=1,
+                    max_retries=1,
+                    checkpoint_path=ckpt,
+                )
+            self.assertTrue(ckpt.is_file())
+
+            seen: list[str] = []
+
+            def run_new(batch: list[ProofreadItem], _ctx: list[ProofreadItem]) -> list[str]:
+                seen.append(batch[0].text)
+                return [f"已校:{batch[0].text}"]
+
+            out = proofread_batches(items_b, run_new, batch_size=1, checkpoint_path=ckpt)
+            self.assertEqual(seen, ["新原文一", "新原文二"])
+            self.assertEqual(out, ["已校:新原文一", "已校:新原文二"])
+
+
+class TestOpenAICompatibleClientAndAPI(unittest.TestCase):
+    def test_proofread_with_api_sends_openai_request_with_hotwords_and_overlap_and_parses_fenced_json(self) -> None:
+        cfg = LLMConfig(
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+            api_key="test-key",
+            model="gemini-2.5-flash-lite",
+            timeout=15.0,
+        )
+        recorded_requests: list[tuple[str, dict[str, str], dict[str, object], float]] = []
+
+        def fake_post(url: str, headers: dict[str, str], body: dict[str, object], timeout: float) -> dict[str, object]:
+            recorded_requests.append((url, headers, body, timeout))
+            user_msg = body["messages"][1]["content"]
+            assert isinstance(user_msg, str)
+            # Extract last JSON line (the batch payload)
+            batch = json.loads(user_msg.splitlines()[-1])
+            corrections = [{"id": item["id"], "text": item["text"].replace("克劳德", "Claude")} for item in batch]
+            # Wrap in markdown fence to verify resilient JSON extraction.
+            fenced = "```json\n" + json.dumps({"corrections": corrections}, ensure_ascii=False) + "\n```"
+            return {"choices": [{"message": {"content": fenced}}]}
+
+        client = OpenAICompatibleClient(cfg, http_post=fake_post)
+        items = [
+            ProofreadItem(1, "先聊克劳德"),
+            ProofreadItem(2, "第一行\n第二行用克劳德"),
+            ProofreadItem(3, "继续克劳德"),
+        ]
+        out = proofread_with_api(
+            items,
+            client,
+            hotwords=["Claude", "Qwen"],
+            batch_size=2,
+            overlap=1,
+            max_workers=1,
+        )
+
+        self.assertEqual(out, ["先聊Claude", "第一行\n第二行用Claude", "继续Claude"])
+        self.assertEqual(len(recorded_requests), 2)
+
+        url0, headers0, body0, timeout0 = recorded_requests[0]
+        self.assertEqual(url0, "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
+        self.assertEqual(headers0["Authorization"], "Bearer test-key")
+        self.assertEqual(body0["model"], "gemini-2.5-flash-lite")
+        self.assertEqual(timeout0, 15.0)
+        self.assertIn("Claude, Qwen", body0["messages"][1]["content"])
+
+        # Second batch must carry trailing item 2 as read-only context.
+        user_msg_1 = recorded_requests[1][2]["messages"][1]["content"]
+        self.assertIn("仅供上下文对照", user_msg_1)
+        self.assertIn("第一行\\n第二行用克劳德", user_msg_1)
+
+    def test_classifies_http_errors_into_transient_and_permanent(self) -> None:
+        cfg = LLMConfig(base_url="https://api.example.com/v1", api_key="k", model="m")
+
+        def raise_429(url: str, _h: dict[str, str], _b: dict[str, object], _t: float) -> dict[str, object]:
+            raise urllib.error.HTTPError(url, 429, "Too Many Requests", {}, io.BytesIO(b"rate limit"))
+
+        def raise_401(url: str, _h: dict[str, str], _b: dict[str, object], _t: float) -> dict[str, object]:
+            raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, io.BytesIO(b"bad key"))
+
+        with self.assertRaises(TransientProofreadError):
+            OpenAICompatibleClient(cfg, http_post=raise_429).complete_json("sys", "usr")
+
+        with self.assertRaises(PermanentProofreadError):
+            OpenAICompatibleClient(cfg, http_post=raise_401).complete_json("sys", "usr")
+
+
+class TestPlainTextSegmentation(unittest.TestCase):
+    def test_splits_chinese_and_english_paragraphs_into_ordered_items_and_renders_cleanly(self) -> None:
+        raw = "今天聊克劳德。它能写代码！\n\nHello world. Second sentence here?\n"
+        doc = split_plain_text(raw)
+        self.assertEqual(
+            [(item.id, item.text) for item in doc.items],
+            [
+                (1, "今天聊克劳德。"),
+                (2, "它能写代码！"),
+                (3, "Hello world."),
+                (4, "Second sentence here?"),
+            ],
+        )
+        rendered = doc.render([
+            "今天聊Claude。",
+            "它能写代码！",
+            "Hello world.",
+            "Second sentence here?",
+        ])
+        self.assertEqual(rendered, "今天聊Claude。它能写代码！\n\nHello world. Second sentence here?\n")
+
+    def test_splits_unpunctuated_long_text_into_bounded_chunks(self) -> None:
+        raw = "这是一段完全没有标点符号的长语音转写内容" * 10
+        doc = split_plain_text(raw, max_chars=40)
+        self.assertGreater(len(doc.items), 2)
+        self.assertTrue(all(len(item.text) <= 40 for item in doc.items))
+        self.assertEqual(doc.render([item.text for item in doc.items]), raw + "\n")
+
+    def test_preserves_spaces_after_clause_split_and_keeps_chinese_ellipsis_intact(self) -> None:
+        raw_en = "alpha, beta, gamma, delta"
+        doc_en = split_plain_text(raw_en, max_chars=12)
+        self.assertEqual(doc_en.render([item.text for item in doc_en.items]), raw_en + "\n")
+
+        raw_zh = "等一下……我们继续下一句。"
+        doc_zh = split_plain_text(raw_zh)
+        self.assertEqual([item.text for item in doc_zh.items], ["等一下……", "我们继续下一句。"])
+        self.assertEqual(doc_zh.render([item.text for item in doc_zh.items]), raw_zh + "\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

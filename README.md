@@ -2,7 +2,7 @@
 
 面向 Apple Silicon (macOS) 的本地语音工具集，基于 **Qwen3-ASR (MLX)**，在一个仓库里提供两个可**按需单独安装**的组件：
 
-1. **音视频转写 CLI（`qwen-transcribe`）**：把本地音频/视频转成纯文本、JSON、SRT/VTT 字幕，支持 Forced Aligner 词级时间轴、可选说话人分离、可选 MOSS 8-bit 后端以及可选 Codex 校订。
+1. **音视频转写 CLI（`qwen-transcribe`）**：把本地音频/视频转成纯文本、JSON、SRT/VTT 字幕，支持 Forced Aligner 词级时间轴、可选说话人分离、可选 MOSS 8-bit 后端以及可选大模型校订（Codex 或 OpenAI 兼容 API 并发校订）。
 2. **系统级语音输入 App（`QwenDictation.app`）**：常驻 macOS 菜单栏，按 `Fn` 一键录音、再按结束并自动粘贴到当前光标处；支持闲置 30 分钟自动释放模型、可选系统级回声消除+降噪、`Fn+Shift` 划词加热词、自动从修改中学习纠错。
 
 ---
@@ -66,7 +66,15 @@ qwen-transcribe ~/Downloads/recording.m4a --no-timestamps
 # 如需忽略全局热词或跳过替换规则以保留原始模型文本
 qwen-transcribe ~/Downloads/recording.m4a --no-global-hotwords --no-replacements
 
-# 使用 Codex 对 SRT 做校订（不改原文，单独生成 .reviewed.txt / .reviewed.srt / .reviewed.changes.json）
+# 使用 OpenAI 兼容 API（如 Gemini / DeepSeek / OpenAI）并发校订，支持断点续传与纯文本模式
+qwen-transcribe ~/Downloads/meeting.mp4 --language Chinese --polish api \
+  --api-base-url "https://generativelanguage.googleapis.com/v1beta/openai" \
+  --api-key "$LLM_API_KEY" --api-model "gemini-2.5-flash-lite"
+
+# 纯文本转写也支持校订（不跑时间轴，保留原稿并输出 .reviewed.txt / .reviewed.changes.json）
+qwen-transcribe ~/Downloads/recording.m4a --no-timestamps --polish api
+
+# 使用 Codex 校订（不改原文，单独生成 .reviewed.txt / .reviewed.srt / .reviewed.changes.json）
 qwen-transcribe ~/Downloads/meeting.mp4 --language Chinese --polish codex
 
 # 切换 MOSS 后端（需另装 mlx-MOSS-Transcribe-Diarize / mtd-subtitle）
@@ -83,7 +91,8 @@ qwen-transcribe ~/Downloads/meeting.mp4 --backend moss --context "术语1 术语
 Transcribe_Diction_2_in_1/
 ├── install.sh                    # 交互式 / 参数化安装脚本
 ├── core/
-│   └── textproc.py               # 公共文本后处理（去语气词、替换规则、纠错提取）
+│   ├── textproc.py               # 公共文本后处理（去语气词、替换规则、纠错提取）
+│   └── llm_proofread.py          # 公共大模型校订模块（OpenAI 兼容 API、并发、重叠、断点续传）
 ├── dictation/
 │   ├── app.py                    # 菜单栏语音输入主程序
 │   ├── recorder.py               # 原始录音与系统回声消除混合录音
@@ -92,9 +101,10 @@ Transcribe_Diction_2_in_1/
 │       ├── launcher.c            # QwenDictation.app 原生启动器
 │       └── Info.plist            # App 元数据
 ├── transcribe/
-│   ├── qwen_transcribe.py        # 音视频转写 CLI（时间轴 / 说话人 / MOSS / Codex 校订）
+│   ├── qwen_transcribe.py        # 音视频转写 CLI（时间轴 / 说话人 / MOSS / API & Codex 校订）
 │   └── README.md                 # 转写模块说明
 └── config/
     ├── hotwords.example.txt      # 热词表模板（安装到 ~/.config/qwen-dictation/hotwords.txt）
-    └── replacements.example.txt  # 替换规则模板（安装到 ~/.config/qwen-dictation/replacements.txt）
+    ├── replacements.example.txt  # 替换规则模板（安装到 ~/.config/qwen-dictation/replacements.txt）
+    └── llm.example.json          # 可选 LLM API 配置模板（按需复制到 ~/.config/qwen-dictation/llm.json）
 ```
