@@ -10,9 +10,10 @@ import re
 import time
 import unicodedata
 
-from pypinyin import lazy_pinyin
-
 log = logging.getLogger("qwen-dictation")
+
+DEFAULT_QWEN_MODEL = "moona3k/mlx-qwen3-asr-1.7b-8bit"
+_CONTEXT_DELIM = re.compile(r"[,，;；、\n\r]+")
 
 _CJK = "一-鿿"
 _ZH_PUNCT = "，。？！；：、"
@@ -104,6 +105,72 @@ def parse_hotwords(lines: list[str]) -> list[str]:
         if s and not s.startswith("#"):
             terms.append(s)
     return terms
+
+
+def default_config_dir() -> Path:
+    return Path.home() / ".config" / "qwen-dictation"
+
+
+def load_hotwords_file(path: Path | None = None) -> list[str]:
+    target = Path(path) if path is not None else default_config_dir() / "hotwords.txt"
+    try:
+        lines = target.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    return parse_hotwords(lines)
+
+
+def load_replacements_file(path: Path | None = None) -> list[tuple[str, str]]:
+    target = Path(path) if path is not None else default_config_dir() / "replacements.txt"
+    try:
+        lines = target.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    return parse_replacements(lines)
+
+
+def merge_hotwords(global_terms: list[str], extra_context: str | None = None) -> list[str]:
+    """合并全局热词与单次上下文提示，清理首尾标点并忽略大小写去重。"""
+    merged: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_term: str) -> None:
+        cleaned = sanitize_hotword(raw_term)
+        if not cleaned:
+            return
+        key = cleaned.casefold()
+        if key not in seen:
+            seen.add(key)
+            merged.append(cleaned)
+
+    for term in global_terms:
+        _add(term)
+
+    if extra_context and extra_context.strip():
+        raw_ctx = extra_context.strip()
+        if _CONTEXT_DELIM.search(raw_ctx):
+            parts = _CONTEXT_DELIM.split(raw_ctx)
+        else:
+            # Strip already-known multi-word terms before whitespace splitting so e.g.
+            # "--context 'Claude Code MCP'" doesn't split "Claude Code" into duplicates.
+            remainder = raw_ctx
+            multiword_terms = sorted((t for t in merged if " " in t), key=len, reverse=True)
+            for phrase in multiword_terms:
+                remainder = re.sub(
+                    rf"(?<!\S){re.escape(phrase)}(?!\S)",
+                    " ",
+                    remainder,
+                    flags=re.IGNORECASE,
+                )
+            parts = remainder.split()
+        for part in parts:
+            _add(part)
+
+    return merged
+
+
+def format_hotwords(terms: list[str]) -> str:
+    return ", ".join(terms)
 
 
 def has_hotword(term: str, existing: list[str]) -> bool:
@@ -206,6 +273,8 @@ def _is_cjk(tok: str) -> bool:
 
 
 def sound_key(s: str) -> str:
+    from pypinyin import lazy_pinyin
+
     return re.sub(r"[^a-z0-9]", "", "".join(lazy_pinyin(s)).lower())
 
 

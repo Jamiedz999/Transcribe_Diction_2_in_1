@@ -6,16 +6,23 @@
 
 通过根目录 `./install.sh transcribe` 安装后，直接使用 `qwen-transcribe` 命令（也可直接运行 `python3 transcribe/qwen_transcribe.py`）。
 
+默认使用 `moona3k/mlx-qwen3-asr-1.7b-8bit`（与语音输入 App 共用同一 8-bit 轻量模型，可通过 `--model` 覆盖），并自动共用 `~/.config/qwen-dictation/` 下的全局热词表与替换规则：
+
 ```bash
-# 生成 TXT / JSON / SRT / VTT / TSV（默认输出到素材旁的 transcripts/）
+# 自动加载全局热词与替换规则，生成 TXT / JSON / SRT / VTT / TSV（默认输出到素材旁的 transcripts/）
 qwen-transcribe ~/Downloads/recording.mp3 \
   --language Chinese --context "术语1 术语2"
 
 # 只生成纯文本与 JSON（不跑时间轴对齐）
 qwen-transcribe ~/Downloads/recording.mp3 --no-timestamps
+
+# 忽略全局热词表 / 跳过全局替换规则（保留原始模型文本）
+qwen-transcribe ~/Downloads/recording.mp3 --no-global-hotwords --no-replacements
 ```
 
-已有原始结果会自动跳过；需要重新转写时加 `--force`。首次使用时间轴功能会自动下载 `Qwen3-ForcedAligner` 模型。
+- **热词合并**：每次转写会自动读取 `hotwords.txt`，并与命令行 `--context` 去重合并后同时传入语音识别和 `--polish codex` 校订；传入 `--no-global-hotwords` 可忽略全局热词表。
+- **自动替换**：转写完成后会自动对文本和字幕（`.txt` / `.srt` / `.vtt` / `.tsv` 及校订结果）套用 `replacements.txt` 中的替换规则，`.json` 保持模型原始数据不动；传入 `--no-replacements` 可跳过替换。
+- 已有原始结果会自动跳过；需要重新转写时加 `--force`。首次使用时间轴功能会自动下载 `Qwen3-ForcedAligner` 模型。
 
 ## 说话人分离
 

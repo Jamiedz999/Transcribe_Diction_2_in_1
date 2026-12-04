@@ -52,7 +52,8 @@ install_transcribe() {
     echo "正在通过 uv 安装 mlx-qwen3-asr..."
     uv tool install --python 3.12 mlx-qwen3-asr
   fi
-  mkdir -p "$BIN_DIR"
+  mkdir -p "$BIN_DIR" "$DICTATION_DIR"
+  cp "$REPO_DIR/core/textproc.py" "$DICTATION_DIR/textproc.py"
   install -m 755 "$REPO_DIR/transcribe/qwen_transcribe.py" "$BIN_DIR/qwen-transcribe"
   init_config
   echo "音视频转写已安装到: $BIN_DIR/qwen-transcribe"
