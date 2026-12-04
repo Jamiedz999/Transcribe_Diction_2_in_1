@@ -33,18 +33,34 @@ qwen-transcribe ~/Downloads/recording.mp3 \
 
 该选项调用 `mlx-qwen3-asr` 的 pyannote 路径，需要另装 `mlx-qwen3-asr[diarize]` 并配置 Hugging Face 访问令牌；可运行 `mlx-qwen3-asr --doctor` 检查环境。
 
-## 可选 Codex 字幕校订
+## 可选大模型校订（API 并发 / Codex）
 
-显式添加 `--polish codex` 后，脚本会把 SRT 字幕分批交给 Codex 校订：
+默认不开启校订；显式添加 `--polish api` 或 `--polish codex` 后启用：
 
 ```bash
+# 方式 1：直连 OpenAI 兼容 API（支持 Gemini AI Studio / DeepSeek / OpenAI / 本地模型）
 qwen-transcribe ~/Downloads/recording.mp3 \
-  --language Chinese --polish codex
+  --language Chinese --polish api \
+  --api-base-url "https://generativelanguage.googleapis.com/v1beta/openai" \
+  --api-key "$LLM_API_KEY" \
+  --api-model "gemini-2.5-flash-lite"
+
+# 纯文本模式（不跑时间轴）同样支持校订
+qwen-transcribe ~/Downloads/recording.mp3 --no-timestamps --polish api
+
+# 方式 2：保留原有 Codex 校订
+qwen-transcribe ~/Downloads/recording.mp3 --language Chinese --polish codex
 ```
 
-- 原始转写文件不会被修改；
-- 校订结果单独输出为 `.reviewed.txt`、`.reviewed.srt` 和 `.reviewed.changes.json`；
-- 仅修改文字，不改动编号与时间戳。默认不开启。
+API 配置按 **命令行参数 > 环境变量 > 共享配置文件** 的优先级读取：
+- 环境变量：`LLM_API_BASE_URL`（兼容 `OPENAI_BASE_URL`）、`LLM_API_KEY`（兼容 `OPENAI_API_KEY`）、`LLM_MODEL`（兼容 `OPENAI_MODEL`）、`LLM_TIMEOUT`
+- 配置文件：`~/.config/qwen-dictation/llm.json`（模板见 `config/llm.example.json`）
+
+校订特性说明：
+- **并发与跨批一致**：API 模式默认 4 路并发（`--polish-workers` 可调），每批自动附带上一批末尾 3 条只读前文（`--polish-overlap` 可调）以保持人名与术语跨批一致；
+- **断点续传与重试**：每完成一批立即写入 `.polish-cache.json`，遇到限流或网络抖动自动重试；若中途失败，再次运行会直接从失败批次继续，全部完成后自动清理缓存；
+- **多行字幕安全**：正常保留 SRT 中的多行字幕换行结构，不改动编号与时间戳；
+- **不覆盖原稿**：原始 `.txt` / `.srt` / `.json` 保持不变，校订结果单独输出为 `.reviewed.txt`、`.reviewed.srt`（带时间轴时）和 `.reviewed.changes.json`。
 
 ## 可选 MOSS 后端
 

@@ -1,6 +1,7 @@
 """End-to-end CLI tests for transcribe.qwen_transcribe shared config, hotwords, replacements, and 8-bit default."""
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import urllib.error
 
 from core.textproc import (
     DEFAULT_QWEN_MODEL,
@@ -486,6 +488,7 @@ class TestProofreadingAndCrossComponentSharing(unittest.TestCase):
             shutil.copy2(repo_root / "transcribe" / "qwen_transcribe.py", installed_cli)
             installed_cli.chmod(installed_cli.stat().st_mode | stat.S_IXUSR)
             shutil.copy2(repo_root / "core" / "textproc.py", share_dir / "textproc.py")
+            shutil.copy2(repo_root / "core" / "llm_proofread.py", share_dir / "llm_proofread.py")
             _write_executable(bin_dir / "mlx-qwen3-asr", FAKE_MLX_QWEN)
 
             (cfg_dir / "hotwords.txt").write_text("Claude\n", encoding="utf-8")
@@ -514,6 +517,366 @@ class TestProofreadingAndCrossComponentSharing(unittest.TestCase):
             self.assertEqual(recorded[recorded.index("--model") + 1], DEFAULT_QWEN_MODEL)
             self.assertEqual(recorded[recorded.index("--context") + 1], "Claude")
             self.assertIn("今天用Claude", (out_dir / "clip.txt").read_text(encoding="utf-8"))
+
+
+class _FakeHTTPResponse:
+    def __init__(self, payload: dict[str, object]) -> None:
+        self._data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._data
+
+    def __enter__(self) -> "_FakeHTTPResponse":
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        return None
+
+
+def _make_fake_urlopen(
+    transform,
+    *,
+    on_request=None,
+):
+    def _urlopen(req, timeout=None):  # noqa: ANN001
+        body = json.loads(req.data.decode("utf-8"))
+        user_msg = body["messages"][1]["content"]
+        batch = json.loads(user_msg.splitlines()[-1])
+        if on_request is not None:
+            on_request(req, body, user_msg, batch)
+        corrections = [{"id": item["id"], "text": transform(item)} for item in batch]
+        return _FakeHTTPResponse(
+            {"choices": [{"message": {"content": json.dumps({"corrections": corrections}, ensure_ascii=False)}}]}
+        )
+
+    return _urlopen
+
+
+FAKE_MULTILINE_MLX_QWEN = r"""
+import json
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+source = Path(args[0])
+out_dir = Path(args[args.index("-o") + 1])
+fmt = args[args.index("-f") + 1]
+stem = source.stem
+
+raw_text = "今天聊克劳德。它支持很多工具！还有人问 agented reg 怎么用？"
+(out_dir / f"{stem}.json").write_text(
+    json.dumps({"text": raw_text, "language": "Chinese"}, ensure_ascii=False) + "\n",
+    encoding="utf-8",
+)
+if fmt == "all":
+    (out_dir / f"{stem}.txt").write_text(raw_text + "\n", encoding="utf-8")
+    (out_dir / f"{stem}.srt").write_text(
+        "1\n00:00:00,000 --> 00:00:02,000\n第一行聊克劳德\n第二行讲工具\n\n"
+        "2\n00:00:02,000 --> 00:00:04,000\n第三句提到克劳德\n\n"
+        "3\n00:00:04,000 --> 00:00:06,000\n第四句演示agented reg\n\n"
+        "4\n00:00:06,000 --> 00:00:08,000\n第五句收尾\n\n",
+        encoding="utf-8",
+    )
+    (out_dir / f"{stem}.vtt").write_text("WEBVTT\n\n", encoding="utf-8")
+    (out_dir / f"{stem}.tsv").write_text("start\tend\ttext\n", encoding="utf-8")
+"""
+
+
+class TestPolishApiMultilineResumeAndPlainText(unittest.TestCase):
+    def _setup_env(self, root: Path) -> tuple[Path, Path, dict[str, str]]:
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        _write_executable(bin_dir / "mlx-qwen3-asr", FAKE_MULTILINE_MLX_QWEN)
+        _write_executable(bin_dir / "codex", FAKE_CODEX)
+
+        cfg_dir = root / "home" / ".config" / "qwen-dictation"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "hotwords.txt").write_text("Claude\nAgentic RAG\n", encoding="utf-8")
+
+        audio = root / "long_talk.mp3"
+        audio.write_bytes(b"fake-audio")
+        out_dir = root / "out"
+        env = {
+            **os.environ,
+            "HOME": str(root / "home"),
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "FAKE_CODEX_PROMPT": str(root / "codex_prompt.txt"),
+        }
+        return audio, out_dir, env
+
+    def test_polish_api_supports_multiline_cues_overlap_and_resume_after_partial_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio, out_dir, env = self._setup_env(root)
+
+            seen_batches_run1: list[list[int]] = []
+            seen_prompts_run1: list[str] = []
+
+            def _fix_terms(item: dict[str, object]) -> str:
+                return str(item["text"]).replace("克劳德", "Claude").replace("agented reg", "Agentic RAG")
+
+            def _on_run1(req, _body, user_msg, batch):  # noqa: ANN001
+                seen_prompts_run1.append(user_msg)
+                ids = [item["id"] for item in batch]
+                seen_batches_run1.append(ids)
+                if 3 in ids:
+                    raise urllib.error.HTTPError(
+                        req.full_url, 503, "Service Unavailable", {}, io.BytesIO(b"busy")
+                    )
+
+            fake_urlopen_fail_batch2 = _make_fake_urlopen(_fix_terms, on_request=_on_run1)
+
+            cli_args = [
+                str(audio),
+                "--output-dir",
+                str(out_dir),
+                "--no-replacements",
+                "--polish",
+                "api",
+                "--api-base-url",
+                "https://api.example.com/v1",
+                "--api-key",
+                "secret-key",
+                "--api-model",
+                "fast-model",
+                "--polish-batch-size",
+                "2",
+                "--polish-overlap",
+                "1",
+                "--polish-workers",
+                "2",
+            ]
+
+            with mock.patch.dict(os.environ, env, clear=True):
+                with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen_fail_batch2):
+                    with mock.patch("time.sleep", return_value=None):
+                        with self.assertRaises(RuntimeError):
+                            qwen_transcribe.main(cli_args)
+
+            # Batch 1 (ids 1..2) succeeded and is cached; raw SRT stays untouched.
+            cache_file = out_dir / "long_talk.polish-cache.json"
+            self.assertTrue(cache_file.is_file())
+            self.assertIn("第一行聊克劳德\n第二行讲工具", (out_dir / "long_talk.srt").read_text(encoding="utf-8"))
+            self.assertTrue(any("仅供上下文对照" in p and "第三句提到克劳德" in p for p in seen_prompts_run1))
+
+            # Second run resumes ONLY batch 2 (ids 3..4) and writes final reviewed files.
+            seen_batches_run2: list[list[int]] = []
+            fake_urlopen_succeed = _make_fake_urlopen(
+                _fix_terms,
+                on_request=lambda _r, _b, _u, batch: seen_batches_run2.append([item["id"] for item in batch]),
+            )
+
+            with mock.patch.dict(os.environ, env, clear=True):
+                with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen_succeed):
+                    rc = qwen_transcribe.main(cli_args)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen_batches_run2, [[3, 4]])
+            self.assertFalse(cache_file.exists())
+
+            reviewed_srt = (out_dir / "long_talk.reviewed.srt").read_text(encoding="utf-8")
+            self.assertIn("第一行聊Claude\n第二行讲工具", reviewed_srt)
+            self.assertIn("第四句演示Agentic RAG", reviewed_srt)
+
+            changes = json.loads((out_dir / "long_talk.reviewed.changes.json").read_text(encoding="utf-8"))
+            self.assertEqual([c["id"] for c in changes], [1, 2, 3])
+            # Raw SRT still untouched.
+            self.assertIn("第一行聊克劳德\n第二行讲工具", (out_dir / "long_talk.srt").read_text(encoding="utf-8"))
+
+    def test_plain_text_proofreading_works_with_no_timestamps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio, out_dir, env = self._setup_env(root)
+
+            fake_urlopen = _make_fake_urlopen(
+                lambda item: str(item["text"]).replace("克劳德", "Claude").replace("agented reg", "Agentic RAG")
+            )
+
+            with mock.patch.dict(os.environ, env, clear=True):
+                with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                    rc = qwen_transcribe.main([
+                        str(audio),
+                        "--output-dir",
+                        str(out_dir),
+                        "--no-timestamps",
+                        "--no-replacements",
+                        "--polish",
+                        "api",
+                        "--api-base-url",
+                        "https://api.example.com/v1",
+                        "--api-key",
+                        "k",
+                        "--api-model",
+                        "m",
+                    ])
+
+            self.assertEqual(rc, 0)
+            # Raw txt & json remain untouched.
+            self.assertEqual(
+                (out_dir / "long_talk.txt").read_text(encoding="utf-8"),
+                "今天聊克劳德。它支持很多工具！还有人问 agented reg 怎么用？\n",
+            )
+            self.assertFalse((out_dir / "long_talk.reviewed.srt").exists())
+            self.assertEqual(
+                (out_dir / "long_talk.reviewed.txt").read_text(encoding="utf-8"),
+                "今天聊Claude。它支持很多工具！还有人问 Agentic RAG 怎么用？\n",
+            )
+            changes = json.loads((out_dir / "long_talk.reviewed.changes.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(changes), 2)
+            self.assertEqual(changes[0]["before"], "今天聊克劳德。")
+            self.assertEqual(changes[0]["after"], "今天聊Claude。")
+
+    def test_codex_mode_also_handles_multiline_cues_and_no_timestamps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio, out_dir, env = self._setup_env(root)
+
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc_srt = qwen_transcribe.main([
+                    str(audio),
+                    "--output-dir",
+                    str(out_dir),
+                    "--no-replacements",
+                    "--polish",
+                    "codex",
+                ])
+            self.assertEqual(rc_srt, 0)
+            self.assertIn("第一行聊克劳德\n第二行讲工具", (out_dir / "long_talk.reviewed.srt").read_text(encoding="utf-8"))
+
+            out_plain = root / "out_plain"
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc_plain = qwen_transcribe.main([
+                    str(audio),
+                    "--output-dir",
+                    str(out_plain),
+                    "--no-timestamps",
+                    "--no-replacements",
+                    "--polish",
+                    "codex",
+                ])
+            self.assertEqual(rc_plain, 0)
+            self.assertTrue((out_plain / "long_talk.reviewed.txt").is_file())
+            self.assertTrue((out_plain / "long_talk.reviewed.changes.json").is_file())
+            self.assertFalse((out_plain / "long_talk.reviewed.srt").exists())
+
+    def test_polish_api_reads_shared_llm_json_and_protects_moss_speaker_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            _write_executable(bin_dir / "mtd-subtitle", FAKE_MTD_SUBTITLE)
+
+            cfg_dir = root / "home" / ".config" / "qwen-dictation"
+            cfg_dir.mkdir(parents=True)
+            (cfg_dir / "llm.json").write_text(
+                json.dumps(
+                    {
+                        "base_url": "https://api.example.com/v1",
+                        "api_key": "from-file-key",
+                        "model": "from-file-model",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            audio = root / "panel.mp3"
+            audio.write_bytes(b"fake-audio")
+            out_dir = root / "out"
+            env = {
+                **os.environ,
+                "HOME": str(root / "home"),
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "FAKE_MOSS_LOG": str(root / "moss_call.json"),
+            }
+
+            def _check_file_cfg(req, body, _u, _b):  # noqa: ANN001
+                self.assertEqual(req.headers.get("Authorization"), "Bearer from-file-key")
+                self.assertEqual(body["model"], "from-file-model")
+
+            fake_urlopen = _make_fake_urlopen(
+                lambda item: str(item["text"]).replace("克劳德", "Claude"),
+                on_request=_check_file_cfg,
+            )
+
+            with mock.patch.dict(os.environ, env, clear=True):
+                with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                    rc = qwen_transcribe.main([
+                        str(audio),
+                        "--backend",
+                        "moss",
+                        "--output-dir",
+                        str(out_dir),
+                        "--polish",
+                        "api",
+                    ])
+
+            self.assertEqual(rc, 0)
+            reviewed_srt = (out_dir / "panel.moss" / "subtitle.reviewed.srt").read_text(encoding="utf-8")
+            self.assertIn("S1: 今天用Claude做演示。", reviewed_srt)
+
+    def test_moss_speaker_label_rejection_does_not_poison_checkpoint_on_rerun(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            _write_executable(bin_dir / "mtd-subtitle", FAKE_MTD_SUBTITLE)
+
+            cfg_dir = root / "home" / ".config" / "qwen-dictation"
+            cfg_dir.mkdir(parents=True)
+            (cfg_dir / "llm.json").write_text(
+                json.dumps({"base_url": "https://api.example.com/v1", "api_key": "k", "model": "m"}),
+                encoding="utf-8",
+            )
+
+            audio = root / "panel.mp3"
+            audio.write_bytes(b"fake-audio")
+            out_dir = root / "out"
+            env = {
+                **os.environ,
+                "HOME": str(root / "home"),
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "FAKE_MOSS_LOG": str(root / "moss_call.json"),
+            }
+
+            bad_speaker_urlopen = _make_fake_urlopen(
+                lambda item: str(item["text"]).replace("S2: ", "") if item["id"] == 2 else str(item["text"])
+            )
+
+            cli_args = [
+                str(audio),
+                "--backend",
+                "moss",
+                "--output-dir",
+                str(out_dir),
+                "--polish",
+                "api",
+                "--polish-batch-size",
+                "1",
+                "--polish-workers",
+                "1",
+            ]
+
+            with mock.patch.dict(os.environ, env, clear=True):
+                with mock.patch("urllib.request.urlopen", side_effect=bad_speaker_urlopen):
+                    with mock.patch("time.sleep", return_value=None):
+                        with self.assertRaises(RuntimeError):
+                            qwen_transcribe.main(cli_args)
+
+            # Re-run with fixed response must succeed (bad batch 2 was NOT poisoned into checkpoint).
+            seen_rerun_ids: list[list[int]] = []
+            good_speaker_urlopen = _make_fake_urlopen(
+                lambda item: str(item["text"]).replace("克劳德", "Claude"),
+                on_request=lambda _r, _b, _u, batch: seen_rerun_ids.append([item["id"] for item in batch]),
+            )
+
+            with mock.patch.dict(os.environ, env, clear=True):
+                with mock.patch("urllib.request.urlopen", side_effect=good_speaker_urlopen):
+                    rc = qwen_transcribe.main(cli_args)
+
+            self.assertEqual(rc, 0)
+            # Batch 1 stayed cached; only rejected batch 2 re-ran.
+            self.assertEqual(seen_rerun_ids, [[2]])
+            self.assertIn("S2:", (out_dir / "panel.moss" / "subtitle.reviewed.srt").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

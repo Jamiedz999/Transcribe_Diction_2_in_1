@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
+from dataclasses import dataclass
 import json
 import re
 import shutil
@@ -33,12 +35,28 @@ try:
 except ImportError:
     import textproc as _textproc
 
+try:
+    import core.llm_proofread as _llm_proofread
+except ImportError:
+    import llm_proofread as _llm_proofread
+
 DEFAULT_QWEN_MODEL = _textproc.DEFAULT_QWEN_MODEL
 apply_replacements = _textproc.apply_replacements
 format_hotwords = _textproc.format_hotwords
 load_hotwords_file = _textproc.load_hotwords_file
 load_replacements_file = _textproc.load_replacements_file
 merge_hotwords = _textproc.merge_hotwords
+
+LLMConfig = _llm_proofread.LLMConfig
+OpenAICompatibleClient = _llm_proofread.OpenAICompatibleClient
+PlainTextDocument = _llm_proofread.PlainTextDocument
+ProofreadItem = _llm_proofread.ProofreadItem
+TransientProofreadError = _llm_proofread.TransientProofreadError
+build_proofread_prompt = _llm_proofread.build_proofread_prompt
+load_llm_config = _llm_proofread.load_llm_config
+proofread_batches = _llm_proofread.proofread_batches
+proofread_with_api = _llm_proofread.proofread_with_api
+split_plain_text = _llm_proofread.split_plain_text
 
 
 SCHEMA = {
@@ -172,55 +190,133 @@ def read_srt(path: Path) -> list[tuple[int, str, str]]:
     return cues
 
 
-def checked_corrections(payload: object, cues: list[tuple[int, str, str]]) -> list[str]:
-    if not isinstance(payload, dict) or not isinstance(payload.get("corrections"), list):
-        raise ValueError("校订结果不是 corrections 数组")
-    items = payload["corrections"]
-    if [item.get("id") for item in items if isinstance(item, dict)] != [c[0] for c in cues] or len(items) != len(cues):
-        raise ValueError("校订结果的字幕编号或数量与原文不一致")
-    texts = [item.get("text") for item in items]
-    if any(not isinstance(value, str) or not value.strip() or "\n" in value for value in texts):
-        raise ValueError("校订结果含空文本或多行文本")
-    return texts
+def _to_proofread_items(entries: list[ProofreadItem] | list[tuple[int, str, str]]) -> list[ProofreadItem]:
+    if not entries:
+        return []
+    first = entries[0]
+    if isinstance(first, ProofreadItem):
+        return list(entries)  # type: ignore[arg-type]
+    return [ProofreadItem(id=i, text=text) for i, _, text in entries]  # type: ignore[misc]
+
+
+def checked_corrections(payload: object, cues: list[ProofreadItem] | list[tuple[int, str, str]]) -> list[str]:
+    return _llm_proofread.checked_corrections(payload, _to_proofread_items(cues))
+
+
+@dataclass(frozen=True)
+class _PolishOptions:
+    mode: str
+    hotwords: list[str]
+    llm_config: LLMConfig | None
+    batch_size: int
+    overlap: int
+    workers: int | None
+
+
+def _validate_moss_speakers(batch: list[ProofreadItem], texts: list[str]) -> None:
+    for item, new in zip(batch, texts):
+        label = MOSS_SPEAKER.match(item.text.strip())
+        if label and not new.strip().startswith(label.group()):
+            raise ValueError("校订结果改动了 MOSS 说话人标签，已拒绝写回")
 
 
 def review_with_codex(
-    cues: list[tuple[int, str, str]],
+    cues: list[ProofreadItem] | list[tuple[int, str, str]],
     work_dir: Path,
     hotwords: list[str] | None = None,
+    *,
+    batch_size: int = 40,
+    overlap: int = 3,
+    max_workers: int = 1,
+    checkpoint_path: Path | None = None,
+    cleanup_checkpoint: bool = True,
+    validate_batch: Callable[[list[ProofreadItem], list[str]], None] | None = None,
 ) -> list[str]:
     if not shutil.which("codex"):
         raise RuntimeError("没有找到 codex 命令")
-    reviewed = []
-    hotword_line = ""
-    if hotwords:
-        hotword_line = (
-            "参考热词/专有名词表（仅当上下文和读音吻合时优先采用这些写法，不要凭空加入未听到的词）："
-            + format_hotwords(hotwords)
-            + "\n"
-        )
+    items = _to_proofread_items(cues)
+    if not items:
+        return []
     with tempfile.TemporaryDirectory(prefix="qwen-review-") as temp_name:
         temp = Path(temp_name)
         schema = temp / "schema.json"
         schema.write_text(json.dumps(SCHEMA), encoding="utf-8")
-        for offset in range(0, len(cues), 40):
-            batch = cues[offset : offset + 40]
-            response = temp / "response.json"
-            prompt = (
-                "你是转录校对员。只纠正有上下文证据的明显错字、同音误听、专名和标点。"
-                "保留原话、语言、句数和顺序；不要补出未听到的事实，不要改写。"
-                "不确定时保留原文。只返回符合 schema 的 JSON；每条 id 原样保留。\n"
-                + hotword_line
-                + json.dumps([{"id": i, "text": text} for i, _, text in batch], ensure_ascii=False)
+
+        def _run_batch(batch: list[ProofreadItem], context: list[ProofreadItem]) -> list[str]:
+            response = temp / f"response-{batch[0].id}.json"
+            prompt = build_proofread_prompt(
+                batch,
+                context_items=context,
+                hotwords=hotwords,
+                include_system_instructions=True,
             )
             command = [
                 "codex", "exec", "--ephemeral", "--sandbox", "read-only",
                 "--cd", str(work_dir), "--output-schema", str(schema),
                 "--output-last-message", str(response), "-",
             ]
-            subprocess.run(command, input=prompt, text=True, check=True, stdout=subprocess.DEVNULL)
-            reviewed.extend(checked_corrections(json.loads(response.read_text(encoding="utf-8")), batch))
-    return reviewed
+            try:
+                subprocess.run(command, input=prompt, text=True, check=True, stdout=subprocess.DEVNULL)
+                raw = json.loads(response.read_text(encoding="utf-8"))
+                return _llm_proofread.checked_corrections(raw, batch)
+            except (subprocess.CalledProcessError, OSError, ValueError) as exc:
+                raise TransientProofreadError(f"Codex 校订失败：{exc}") from exc
+
+        return proofread_batches(
+            items,
+            _run_batch,
+            batch_size=batch_size,
+            overlap=overlap,
+            max_workers=max_workers,
+            checkpoint_path=checkpoint_path,
+            checkpoint_key="codex|" + ",".join(hotwords or ()),
+            cleanup_checkpoint=cleanup_checkpoint,
+            validate_batch=validate_batch,
+        )
+
+
+def _review_items(
+    items: list[ProofreadItem],
+    options: _PolishOptions,
+    *,
+    work_dir: Path,
+    checkpoint_path: Path,
+    validate_batch: Callable[[list[ProofreadItem], list[str]], None] | None = None,
+) -> list[str]:
+    if not items:
+        return []
+    if options.mode == "api":
+        assert options.llm_config is not None
+        client = OpenAICompatibleClient(options.llm_config)
+        return proofread_with_api(
+            items,
+            client,
+            hotwords=options.hotwords,
+            batch_size=options.batch_size,
+            overlap=options.overlap,
+            max_workers=options.workers if options.workers is not None else 4,
+            checkpoint_path=checkpoint_path,
+            cleanup_checkpoint=False,
+            validate_batch=validate_batch,
+        )
+    return review_with_codex(
+        items,
+        work_dir,
+        hotwords=options.hotwords,
+        batch_size=options.batch_size,
+        overlap=options.overlap,
+        max_workers=options.workers if options.workers is not None else 1,
+        checkpoint_path=checkpoint_path,
+        cleanup_checkpoint=False,
+        validate_batch=validate_batch,
+    )
+
+
+def _unlink_if_exists(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
 
 
 def write_reviewed(cues: list[tuple[int, str, str]], texts: list[str], base: Path) -> None:
@@ -240,6 +336,19 @@ def write_reviewed(cues: list[tuple[int, str, str]], texts: list[str], base: Pat
     print(f"校订完成：{txt}；修改 {len(edits)} 条。请对照音频复核。")
 
 
+def write_reviewed_plain_text(doc: PlainTextDocument, texts: list[str], base: Path) -> None:
+    txt = base.with_name(base.name + ".reviewed.txt")
+    changes = base.with_name(base.name + ".reviewed.changes.json")
+    txt_body = doc.render(texts)
+    edits = [
+        {"id": item.id, "before": item.text, "after": new}
+        for item, new in zip(doc.items, texts) if item.text != new
+    ]
+    txt.write_text(txt_body, encoding="utf-8")
+    changes.write_text(json.dumps(edits, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"纯文本校订完成：{txt}；修改 {len(edits)} 处。请对照音频复核。")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="在现有 Qwen3-ASR MLX 流程上增加时间轴、说话人和可选 Agent 校订")
     parser.add_argument("files", nargs="+", type=Path, help="音频或视频文件")
@@ -254,11 +363,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--diarize", action="store_true", help="用 pyannote 区分说话人；需另装 diarize 依赖")
     parser.add_argument("--num-speakers", type=int, help="已知说话人数时指定")
     parser.add_argument("--max-new-tokens", type=int, default=8192, help="MOSS 输出 token 上限")
-    parser.add_argument("--polish", choices=["codex"], help="可选：把字幕文本发给 Codex 校订")
+    parser.add_argument("--polish", choices=["codex", "api"], help="可选：把转写文本发给 Codex 或 OpenAI 兼容 API 校订")
+    parser.add_argument("--api-base-url", help="API 校订接口 Base URL（也可用 LLM_API_BASE_URL / llm.json）")
+    parser.add_argument("--api-key", help="API 校订密钥（也可用 LLM_API_KEY / llm.json）")
+    parser.add_argument("--api-model", help="API 校订模型名称（也可用 LLM_MODEL / llm.json）")
+    parser.add_argument("--api-timeout", type=float, help="单次 API 请求超时秒数（默认 60）")
+    parser.add_argument("--polish-workers", type=int, help="校订并发数（api 默认 4，codex 默认 1）")
+    parser.add_argument("--polish-batch-size", type=int, default=40, help="每批校订条数（默认 40）")
+    parser.add_argument("--polish-overlap", type=int, default=3, help="跨批附带的只读前文条数（默认 3）")
     parser.add_argument("--force", action="store_true", help="覆盖已有原始转录")
     args = parser.parse_args(argv)
-    if args.polish and args.no_timestamps:
-        parser.error("--polish 需要时间轴，不能与 --no-timestamps 同用")
+    if args.polish_batch_size <= 0:
+        parser.error("--polish-batch-size 必须大于 0")
+    if args.polish_overlap < 0:
+        parser.error("--polish-overlap 不能为负数")
+    if args.polish_workers is not None and args.polish_workers <= 0:
+        parser.error("--polish-workers 必须大于 0")
     if args.num_speakers and not args.diarize:
         parser.error("--num-speakers 需要 --diarize")
     if args.backend == "moss" and (args.no_timestamps or args.num_speakers):
@@ -267,10 +387,32 @@ def main(argv: list[str] | None = None) -> int:
     engine = shutil.which(engine_name)
     if not engine:
         parser.error(f"没有找到 {engine_name}；请先安装对应的本地模型运行程序")
+    llm_config: LLMConfig | None = None
+    if args.polish == "api":
+        llm_config = load_llm_config(
+            base_url=args.api_base_url,
+            api_key=args.api_key,
+            model=args.api_model,
+            timeout=args.api_timeout,
+        )
+    elif args.polish == "codex" and not shutil.which("codex"):
+        raise RuntimeError("没有找到 codex 命令")
     global_hotwords = [] if args.no_global_hotwords else load_hotwords_file()
     hotword_terms = merge_hotwords(global_hotwords, args.context)
     merged_context = format_hotwords(hotword_terms)
     replacement_rules = [] if args.no_replacements else load_replacements_file()
+    polish_options = (
+        _PolishOptions(
+            mode=args.polish,
+            hotwords=hotword_terms,
+            llm_config=llm_config,
+            batch_size=args.polish_batch_size,
+            overlap=args.polish_overlap,
+            workers=args.polish_workers,
+        )
+        if args.polish
+        else None
+    )
     for source in args.files:
         source = source.expanduser().resolve()
         if not source.is_file():
@@ -297,15 +439,23 @@ def main(argv: list[str] | None = None) -> int:
                 _apply_replacements_to_txt(moss_out / "subtitle.txt", replacement_rules, preserve_speaker=True)
             else:
                 print(f"沿用已有 MOSS 转录：{raw_srt}")
-            if args.polish:
+            if polish_options is not None:
                 cues = read_srt(raw_srt)
-                texts = review_with_codex(cues, moss_out, hotwords=hotword_terms)
-                texts = [_replace_preserving_speaker(t, replacement_rules, preserve_speaker=True) for t in texts]
-                for (_, _, old), new in zip(cues, texts):
-                    label = MOSS_SPEAKER.match(old.strip())
-                    if label and not new.strip().startswith(label.group()):
-                        raise ValueError("校订结果改动了 MOSS 说话人标签，已拒绝写回")
-                write_reviewed(cues, texts, moss_out / "subtitle")
+                moss_base = moss_out / "subtitle"
+                checkpoint = moss_base.with_name(moss_base.name + ".polish-cache.json")
+                texts = _review_items(
+                    _to_proofread_items(cues),
+                    polish_options,
+                    work_dir=moss_out,
+                    checkpoint_path=checkpoint,
+                    validate_batch=_validate_moss_speakers,
+                )
+                texts = [
+                    "\n".join(_replace_preserving_speaker(line, replacement_rules, preserve_speaker=True) for line in t.splitlines())
+                    for t in texts
+                ]
+                write_reviewed(cues, texts, moss_base)
+                _unlink_if_exists(checkpoint)
             print(f"MOSS 原始结果：{moss_out}")
             continue
         base = out / source.stem
@@ -338,11 +488,30 @@ def main(argv: list[str] | None = None) -> int:
                 _apply_replacements_to_tsv(out / f"{source.stem}.tsv", replacement_rules)
         else:
             print(f"沿用已有原始转录：{raw_txt}")
-        if args.polish:
-            cues = read_srt(raw_srt)
-            texts = review_with_codex(cues, out, hotwords=hotword_terms)
-            texts = [apply_replacements(t, replacement_rules) for t in texts]
-            write_reviewed(cues, texts, base)
+        if polish_options is not None:
+            checkpoint = base.with_name(base.name + ".polish-cache.json")
+            if args.no_timestamps:
+                doc = split_plain_text(raw_txt.read_text(encoding="utf-8"))
+                texts = _review_items(
+                    doc.items,
+                    polish_options,
+                    work_dir=out,
+                    checkpoint_path=checkpoint,
+                )
+                texts = [apply_replacements(t, replacement_rules) for t in texts]
+                write_reviewed_plain_text(doc, texts, base)
+                _unlink_if_exists(checkpoint)
+            else:
+                cues = read_srt(raw_srt)
+                texts = _review_items(
+                    _to_proofread_items(cues),
+                    polish_options,
+                    work_dir=out,
+                    checkpoint_path=checkpoint,
+                )
+                texts = [apply_replacements(t, replacement_rules) for t in texts]
+                write_reviewed(cues, texts, base)
+                _unlink_if_exists(checkpoint)
         print(f"原始结果：{out}")
     return 0
 
