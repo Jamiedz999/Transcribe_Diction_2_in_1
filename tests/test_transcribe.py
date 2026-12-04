@@ -879,5 +879,200 @@ class TestPolishApiMultilineResumeAndPlainText(unittest.TestCase):
             self.assertIn("S2:", (out_dir / "panel.moss" / "subtitle.reviewed.srt").read_text(encoding="utf-8"))
 
 
+FAKE_VAD_PYTHON_OK = r"""
+import json
+import os
+import sys
+from pathlib import Path
+
+# Invoked as: <fake-python> <vad_transcribe.py> <source> --output-dir ...
+args = sys.argv[2:]
+Path(os.environ["FAKE_VAD_LOG"]).write_text(
+    json.dumps({"script": sys.argv[1], "argv": args}, ensure_ascii=False),
+    encoding="utf-8",
+)
+source = Path(args[0])
+out_dir = Path(args[args.index("--output-dir") + 1])
+stem = source.stem
+raw_text = "前段聊克劳德。后段聊agented reg。"
+payload = {
+    "text": raw_text,
+    "language": "Chinese",
+    "segments": [
+        {"text": "前", "start": 5.0, "end": 5.3},
+        {"text": "后", "start": 42.0, "end": 42.4},
+    ],
+    "chunks": [
+        {"text": "前段聊克劳德。", "start": 5.0, "end": 27.0, "chunk_index": 0, "language": "Chinese"},
+        {"text": "后段聊agented reg。", "start": 42.0, "end": 65.0, "chunk_index": 1, "language": "Chinese"},
+    ],
+}
+(out_dir / f"{stem}.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+if "--timestamps" in args:
+    (out_dir / f"{stem}.txt").write_text(raw_text + "\n", encoding="utf-8")
+    (out_dir / f"{stem}.srt").write_text(
+        "1\n00:00:05,000 --> 00:00:07,000\n前段聊克劳德。\n\n"
+        "2\n00:00:42,000 --> 00:00:44,000\n后段聊agented reg。\n\n",
+        encoding="utf-8",
+    )
+    (out_dir / f"{stem}.vtt").write_text(
+        "WEBVTT\n\n"
+        "00:00:05.000 --> 00:00:07.000\n前段聊克劳德。\n\n"
+        "00:00:42.000 --> 00:00:44.000\n后段聊agented reg。\n\n",
+        encoding="utf-8",
+    )
+    (out_dir / f"{stem}.tsv").write_text(
+        "start\tend\ttext\n"
+        "5000\t7000\t前段聊克劳德。\n"
+        "42000\t44000\t后段聊agented reg。\n",
+        encoding="utf-8",
+    )
+"""
+
+FAKE_VAD_PYTHON_UNAVAILABLE = r"""
+import sys
+print("未安装 onnxruntime", file=sys.stderr)
+raise SystemExit(75)
+"""
+
+
+class TestVadCliIntegration(unittest.TestCase):
+    def _setup_env(self, root: Path, fake_vad_python: str) -> tuple[Path, Path, Path, Path, dict[str, str]]:
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        _write_executable(bin_dir / "mlx-qwen3-asr", FAKE_MLX_QWEN)
+        vad_py = bin_dir / "fake-mlx-python"
+        _write_executable(vad_py, fake_vad_python)
+
+        cfg_dir = root / "home" / ".config" / "qwen-dictation"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "hotwords.txt").write_text("Claude\nAgentic RAG\n", encoding="utf-8")
+        (cfg_dir / "replacements.txt").write_text("克劳德 => Claude\nAgented Reg => Agentic RAG\n", encoding="utf-8")
+
+        audio = root / "long_meeting.mp3"
+        audio.write_bytes(b"fake-audio")
+        out_dir = root / "out"
+        qwen_log = root / "qwen_call.json"
+        vad_log = root / "vad_call.json"
+        env = {
+            **os.environ,
+            "HOME": str(root / "home"),
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "QWEN_TRANSCRIBE_MLX_PYTHON": str(vad_py),
+            "FAKE_CALL_LOG": str(qwen_log),
+            "FAKE_VAD_LOG": str(vad_log),
+        }
+        return audio, out_dir, qwen_log, vad_log, env
+
+    def test_vad_is_enabled_by_default_and_preserves_aligned_outputs_and_replacements(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            audio, out_dir, qwen_log, vad_log, env = self._setup_env(Path(tmp), FAKE_VAD_PYTHON_OK)
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc = qwen_transcribe.main([str(audio), "--output-dir", str(out_dir), "--language", "Chinese"])
+
+            self.assertEqual(rc, 0)
+            self.assertTrue(vad_log.is_file())
+            self.assertFalse(qwen_log.exists())  # default CLI not needed when VAD worker succeeded
+
+            recorded = json.loads(vad_log.read_text(encoding="utf-8"))
+            self.assertTrue(recorded["script"].endswith("vad_transcribe.py"))
+            argv = recorded["argv"]
+            self.assertIn("--timestamps", argv)
+            self.assertEqual(argv[argv.index("--model") + 1], DEFAULT_QWEN_MODEL)
+            self.assertEqual(argv[argv.index("--context") + 1], "Claude, Agentic RAG")
+            self.assertEqual(argv[argv.index("--language") + 1], "Chinese")
+
+            self.assertEqual(
+                (out_dir / "long_meeting.txt").read_text(encoding="utf-8"),
+                "前段聊Claude。后段聊Agentic RAG。\n",
+            )
+            srt = (out_dir / "long_meeting.srt").read_text(encoding="utf-8")
+            self.assertIn("00:00:05,000 --> 00:00:07,000\n前段聊Claude。", srt)
+            self.assertIn("00:00:42,000 --> 00:00:44,000\n后段聊Agentic RAG。", srt)
+            # Raw JSON remains unmodified
+            raw_json = json.loads((out_dir / "long_meeting.json").read_text(encoding="utf-8"))
+            self.assertEqual(raw_json["text"], "前段聊克劳德。后段聊agented reg。")
+
+    def test_no_vad_flag_bypasses_vad_worker_and_uses_default_chunking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            audio, out_dir, qwen_log, vad_log, env = self._setup_env(Path(tmp), FAKE_VAD_PYTHON_OK)
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc = qwen_transcribe.main([str(audio), "--output-dir", str(out_dir), "--no-vad"])
+
+            self.assertEqual(rc, 0)
+            self.assertFalse(vad_log.exists())
+            self.assertTrue(qwen_log.is_file())
+
+    def test_missing_vad_runtime_warns_and_falls_back_to_default_chunking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            audio, out_dir, qwen_log, _vad_log, env = self._setup_env(Path(tmp), FAKE_VAD_PYTHON_UNAVAILABLE)
+            stderr_buf = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True):
+                with mock.patch("sys.stderr", stderr_buf):
+                    rc = qwen_transcribe.main([str(audio), "--output-dir", str(out_dir)])
+
+            self.assertEqual(rc, 0)
+            self.assertTrue(qwen_log.is_file())
+            warning = stderr_buf.getvalue()
+            self.assertIn("Silero VAD", warning)
+            self.assertIn("回退", warning)
+            self.assertEqual(
+                (out_dir / "long_meeting.txt").read_text(encoding="utf-8"),
+                "今天用Claude和Agentic RAG做演示。\n",
+            )
+
+    def test_vad_with_no_timestamps_writes_txt_and_keeps_raw_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            audio, out_dir, qwen_log, vad_log, env = self._setup_env(Path(tmp), FAKE_VAD_PYTHON_OK)
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc = qwen_transcribe.main([str(audio), "--output-dir", str(out_dir), "--no-timestamps"])
+
+            self.assertEqual(rc, 0)
+            self.assertTrue(vad_log.is_file())
+            self.assertFalse(qwen_log.exists())
+            argv = json.loads(vad_log.read_text(encoding="utf-8"))["argv"]
+            self.assertNotIn("--timestamps", argv)
+            self.assertEqual(
+                (out_dir / "long_meeting.txt").read_text(encoding="utf-8"),
+                "前段聊Claude。后段聊Agentic RAG。\n",
+            )
+            self.assertFalse((out_dir / "long_meeting.srt").exists())
+            raw_json = json.loads((out_dir / "long_meeting.json").read_text(encoding="utf-8"))
+            self.assertEqual(raw_json["text"], "前段聊克劳德。后段聊agented reg。")
+
+    def test_shell_wrapper_engine_falls_back_gracefully_instead_of_running_sh_on_python_worker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            # Simulate a pyenv/mise shell shim (#!/bin/sh) wrapping mlx-qwen3-asr
+            real_engine = bin_dir / "real-mlx-qwen3-asr"
+            _write_executable(real_engine, FAKE_MLX_QWEN)
+            shim = bin_dir / "mlx-qwen3-asr"
+            shim.write_text(f"#!/bin/sh\nexec \"{real_engine}\" \"$@\"\n", encoding="utf-8")
+            shim.chmod(shim.stat().st_mode | stat.S_IXUSR)
+
+            audio = root / "shim_test.mp3"
+            audio.write_bytes(b"fake-audio")
+            out_dir = root / "out"
+            qwen_log = root / "qwen_call.json"
+            env = {
+                **os.environ,
+                "HOME": str(root / "home"),
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "FAKE_CALL_LOG": str(qwen_log),
+            }
+            stderr_buf = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True):
+                with mock.patch("sys.stderr", stderr_buf):
+                    rc = qwen_transcribe.main([str(audio), "--output-dir", str(out_dir)])
+
+            self.assertEqual(rc, 0)
+            self.assertTrue(qwen_log.is_file())
+            warning = stderr_buf.getvalue()
+            self.assertIn("Silero VAD", warning)
+            self.assertIn("./install.sh transcribe", warning)
+
+
 if __name__ == "__main__":
     unittest.main()

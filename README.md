@@ -2,7 +2,7 @@
 
 面向 Apple Silicon (macOS) 的本地语音工具集，基于 **Qwen3-ASR (MLX)**，在一个仓库里提供两个可**按需单独安装**的组件：
 
-1. **音视频转写 CLI（`qwen-transcribe`）**：把本地音频/视频转成纯文本、JSON、SRT/VTT 字幕，支持 Forced Aligner 词级时间轴、可选说话人分离、可选 MOSS 8-bit 后端以及可选大模型校订（Codex 或 OpenAI 兼容 API 并发校订）。
+1. **音视频转写 CLI（`qwen-transcribe`）**：把本地音频/视频转成纯文本、JSON、SRT/VTT 字幕，默认启用本地 CPU **Silero VAD** 人声切分与跨段上下文接力，支持 Forced Aligner 词级时间轴、可选说话人分离、可选 MOSS 8-bit 后端以及可选大模型校订（Codex 或 OpenAI 兼容 API 并发校订）。
 2. **系统级语音输入 App（`QwenDictation.app`）**：常驻 macOS 菜单栏，按 `Fn` 一键录音、再按结束并自动粘贴到当前光标处；支持闲置 30 分钟自动释放模型、可选系统级回声消除+降噪、`Fn+Shift` 划词加热词、自动从修改中学习纠错。
 
 ---
@@ -64,6 +64,9 @@ qwen-transcribe ~/Downloads/meeting.mp4 --language Chinese --context "术语1 �
 # 只生成纯文本与 JSON（不跑时间轴对齐，速度更快）
 qwen-transcribe ~/Downloads/recording.m4a --no-timestamps
 
+# 关闭 Silero VAD 人声切分与跨段上下文，改用默认切分对比效果
+qwen-transcribe ~/Downloads/meeting.mp4 --no-vad
+
 # 如需忽略全局热词或跳过替换规则以保留原始模型文本
 qwen-transcribe ~/Downloads/recording.m4a --no-global-hotwords --no-replacements
 
@@ -93,7 +96,8 @@ Transcribe_Diction_2_in_1/
 ├── install.sh                    # 交互式 / 参数化安装脚本
 ├── core/
 │   ├── textproc.py               # 公共文本后处理（去语气词、替换规则、纠错提取）
-│   └── llm_proofread.py          # 公共大模型校订模块（OpenAI 兼容 API、并发、重叠、断点续传）
+│   ├── llm_proofread.py          # 公共大模型校订模块（OpenAI 兼容 API、并发、重叠、断点续传）
+│   └── vad_transcribe.py         # 本地 CPU Silero VAD 人声切分与跨段滚动上下文转写
 ├── dictation/
 │   ├── app.py                    # 菜单栏语音输入主程序
 │   ├── postprocess.py            # 语音输入设置持久化与可选大模型后处理流水线

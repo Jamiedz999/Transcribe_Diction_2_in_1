@@ -18,8 +18,12 @@ qwen-transcribe ~/Downloads/recording.mp3 --no-timestamps
 
 # 忽略全局热词表 / 跳过全局替换规则（保留原始模型文本）
 qwen-transcribe ~/Downloads/recording.mp3 --no-global-hotwords --no-replacements
+
+# 关闭 Silero VAD 人声切分，改用 mlx-qwen3-asr 默认切分做对比
+qwen-transcribe ~/Downloads/recording.mp3 --no-vad
 ```
 
+- **Silero VAD 人声切分与跨段上下文**：默认启用本地 CPU 版 Silero VAD（轻量 ONNX Runtime，首次运行自动缓存约 2 MB 的官方 `silero_vad.onnx` 到 `~/.cache/qwen-dictation/`），先跳过纯静音与非人声背景音，在自然停顿处把人声聚合成约 20–35 秒的片段，并把上一段末尾的 1–2 句作为滚动前文附到热词表后传入下一段，减少切分边界错字和静音幻觉；JSON / SRT / VTT / TSV 时间戳全部自动对齐回原始媒体时间轴。若本机未装 `onnxruntime` 或离线无法首次获取模型，会自动打印警告并回退到默认切分；传入 `--no-vad` 可显式关闭。
 - **热词合并**：每次转写会自动读取 `hotwords.txt`，并与命令行 `--context` 去重合并后同时传入语音识别和 `--polish codex` 校订；传入 `--no-global-hotwords` 可忽略全局热词表。
 - **自动替换**：转写完成后会自动对文本和字幕（`.txt` / `.srt` / `.vtt` / `.tsv` 及校订结果）套用 `replacements.txt` 中的替换规则，`.json` 保持模型原始数据不动；传入 `--no-replacements` 可跳过替换。
 - 已有原始结果会自动跳过；需要重新转写时加 `--force`。首次使用时间轴功能会自动下载 `Qwen3-ForcedAligner` 模型。

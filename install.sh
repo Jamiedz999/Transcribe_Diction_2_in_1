@@ -49,12 +49,25 @@ install_transcribe() {
     echo "提示: 未检测到 ffmpeg，转写 mp3/mp4/m4a 等格式需要它（brew install ffmpeg）"
   fi
   if ! command -v mlx-qwen3-asr >/dev/null 2>&1; then
-    echo "正在通过 uv 安装 mlx-qwen3-asr..."
-    uv tool install --python 3.12 mlx-qwen3-asr
+    echo "正在通过 uv 安装 mlx-qwen3-asr（含轻量 CPU onnxruntime 用于 Silero VAD）..."
+    uv tool install --python 3.12 --with onnxruntime mlx-qwen3-asr
+  else
+    local mlx_shebang mlx_py
+    mlx_shebang="$(head -n 1 "$(command -v mlx-qwen3-asr)" | sed 's/^#![[:space:]]*//')"
+    if [[ "$mlx_shebang" == *"/env "* ]]; then
+      mlx_py="$(command -v "${mlx_shebang##* }" 2>/dev/null || true)"
+    else
+      mlx_py="$mlx_shebang"
+    fi
+    if [[ -n "$mlx_py" && -x "$mlx_py" ]] && ! "$mlx_py" -c "import onnxruntime" >/dev/null 2>&1; then
+      echo "正在为 mlx-qwen3-asr 补充轻量 CPU onnxruntime（用于 Silero VAD，不改动已有扩展）..."
+      uv pip install --python "$mlx_py" onnxruntime
+    fi
   fi
   mkdir -p "$BIN_DIR" "$DICTATION_DIR"
   cp "$REPO_DIR/core/textproc.py" "$DICTATION_DIR/textproc.py"
   cp "$REPO_DIR/core/llm_proofread.py" "$DICTATION_DIR/llm_proofread.py"
+  cp "$REPO_DIR/core/vad_transcribe.py" "$DICTATION_DIR/vad_transcribe.py"
   install -m 755 "$REPO_DIR/transcribe/qwen_transcribe.py" "$BIN_DIR/qwen-transcribe"
   init_config
   echo "音视频转写已安装到: $BIN_DIR/qwen-transcribe"
