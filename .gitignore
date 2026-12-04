@@ -34,5 +34,6 @@ transcripts/
 # Personal runtime data & logs
 learned.json
 settings.json
+llm.json
 *.log
 .env

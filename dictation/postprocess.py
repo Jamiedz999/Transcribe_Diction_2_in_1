@@ -24,6 +24,7 @@ except ImportError:
 LLMConfig = _llm.LLMConfig
 OpenAICompatibleClient = _llm.OpenAICompatibleClient
 DEFAULT_DICTATION_TIMEOUT = _llm.DEFAULT_DICTATION_TIMEOUT_SECONDS
+ensure_llm_config_file = _llm.ensure_llm_config_file
 load_dictation_llm_config = _llm.load_dictation_llm_config
 proofread_dictation = _llm.proofread_dictation
 
@@ -176,3 +177,76 @@ def postprocess_utterance(
         used_llm=True,
         elapsed_llm_sec=elapsed,
     )
+
+
+@dataclass(frozen=True)
+class DeliveryResult:
+    """Outcome of attempting to deliver recognized dictation text to the active app."""
+
+    method: str  # "pasted" | "copied"
+    reason: str
+    flash_text: str | None = None
+    flash_seconds: float = 3.0
+    flash_mode: str = "ok"
+
+
+def deliver_text(
+    text: str,
+    *,
+    detect_target: Callable[[], tuple[bool, str]],
+    can_post_event: Callable[[], bool],
+    paste_fn: Callable[[str], None],
+    copy_fn: Callable[[str], None],
+    logger: logging.Logger | None = None,
+) -> DeliveryResult:
+    """Paste recognized text when possible, otherwise keep it on the clipboard for manual Cmd+V."""
+    active_logger = logger if logger is not None else logging.getLogger("qwen-dictation")
+    can_paste, why = True, "检测出错，默认粘贴"
+    try:
+        can_paste, why = detect_target()
+    except Exception:  # noqa: BLE001
+        active_logger.exception("检测输入框出错")
+    active_logger.info("输入目标：%s", why)
+
+    if not can_paste:
+        copy_fn(text)
+        active_logger.info("没有输入框，已复制到剪贴板")
+        return DeliveryResult(
+            method="copied",
+            reason="no_input_target",
+            flash_text="没找到输入框，已复制，按 ⌘V 粘贴",
+            flash_seconds=3.0,
+            flash_mode="ok",
+        )
+
+    try:
+        post_allowed = bool(can_post_event())
+    except Exception:  # noqa: BLE001
+        active_logger.exception("检查辅助功能权限出错，回退为复制到剪贴板")
+        post_allowed = False
+
+    if not post_allowed:
+        copy_fn(text)
+        active_logger.warning("缺少“辅助功能”权限（无法发送 ⌘V），已复制到剪贴板")
+        return DeliveryResult(
+            method="copied",
+            reason="no_post_event_permission",
+            flash_text="缺少辅助功能权限，已复制，按 ⌘V 粘贴",
+            flash_seconds=3.5,
+            flash_mode="info",
+        )
+
+    try:
+        paste_fn(text)
+        active_logger.info("已粘贴")
+        return DeliveryResult(method="pasted", reason="ok")
+    except Exception:  # noqa: BLE001
+        active_logger.exception("粘贴失败，回退为复制到剪贴板")
+        copy_fn(text)
+        return DeliveryResult(
+            method="copied",
+            reason="paste_error",
+            flash_text="自动粘贴失败，已复制，按 ⌘V 粘贴",
+            flash_seconds=3.5,
+            flash_mode="info",
+        )

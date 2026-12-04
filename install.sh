@@ -26,6 +26,33 @@ require_cmd() {
   fi
 }
 
+copy_file() {
+  local src="$1"
+  local dst="$2"
+  local mode="${3:-}"
+
+  if [[ -L "$dst" ]]; then
+    # 目标是软链接（可能指向源文件或已失效）：先删除链接本身，不影响源文件
+    rm -f "$dst"
+  elif [[ -e "$dst" && "$src" -ef "$dst" ]]; then
+    local src_real_dir dst_real_dir
+    src_real_dir="$(cd "$(dirname "$src")" && pwd -P)"
+    dst_real_dir="$(cd "$(dirname "$dst")" && pwd -P)"
+    if [[ "$src_real_dir/$(basename "$src")" == "$dst_real_dir/$(basename "$dst")" ]] || [[ -L "$src" ]]; then
+      echo "提示: 源与目标指向同一物理路径，跳过复制: $dst"
+      return 0
+    fi
+    # 目标是指向源文件的硬链接：仅解除目标路径的链接
+    rm -f "$dst"
+  fi
+
+  if [[ -n "$mode" ]]; then
+    install -m "$mode" "$src" "$dst"
+  else
+    cp "$src" "$dst"
+  fi
+}
+
 init_config() {
   mkdir -p "$CONFIG_DIR"
   if [[ ! -f "$CONFIG_DIR/hotwords.txt" ]]; then
@@ -65,15 +92,48 @@ install_transcribe() {
     fi
   fi
   mkdir -p "$BIN_DIR" "$DICTATION_DIR"
-  cp "$REPO_DIR/core/textproc.py" "$DICTATION_DIR/textproc.py"
-  cp "$REPO_DIR/core/llm_proofread.py" "$DICTATION_DIR/llm_proofread.py"
-  cp "$REPO_DIR/core/vad_transcribe.py" "$DICTATION_DIR/vad_transcribe.py"
-  cp "$REPO_DIR/core/asr_server.py" "$DICTATION_DIR/asr_server.py"
-  install -m 755 "$REPO_DIR/transcribe/qwen_transcribe.py" "$BIN_DIR/qwen-transcribe"
+  copy_file "$REPO_DIR/core/textproc.py" "$DICTATION_DIR/textproc.py"
+  copy_file "$REPO_DIR/core/llm_proofread.py" "$DICTATION_DIR/llm_proofread.py"
+  copy_file "$REPO_DIR/core/vad_transcribe.py" "$DICTATION_DIR/vad_transcribe.py"
+  copy_file "$REPO_DIR/core/asr_server.py" "$DICTATION_DIR/asr_server.py"
+  copy_file "$REPO_DIR/transcribe/qwen_transcribe.py" "$BIN_DIR/qwen-transcribe" 755
   init_config
   echo "音视频转写已安装到: $BIN_DIR/qwen-transcribe"
   if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
     echo "提示: 请确保 $BIN_DIR 已加入你的 PATH。"
+  fi
+}
+
+install_app_bundle() {
+  local need_app_rebuild=1
+  if [[ -x "$APP_DIR/Contents/MacOS/QwenDictation" ]] \
+    && [[ -f "$APP_DIR/Contents/Info.plist" ]] \
+    && [[ -f "$DICTATION_DIR/build/launcher.c" ]] \
+    && cmp -s "$REPO_DIR/dictation/macos/Info.plist" "$APP_DIR/Contents/Info.plist" \
+    && cmp -s "$REPO_DIR/dictation/macos/launcher.c" "$DICTATION_DIR/build/launcher.c" \
+    && codesign --verify --strict "$APP_DIR" >/dev/null 2>&1; then
+    need_app_rebuild=0
+  fi
+
+  if [[ "$need_app_rebuild" -eq 1 ]]; then
+    require_cmd clang "xcode-select --install"
+    mkdir -p "$DICTATION_DIR/build" "$APP_DIR/Contents/MacOS"
+    copy_file "$REPO_DIR/dictation/macos/launcher.c" "$DICTATION_DIR/build/launcher.c"
+    copy_file "$REPO_DIR/dictation/macos/Info.plist" "$APP_DIR/Contents/Info.plist"
+    clang -O2 -Wall "$DICTATION_DIR/build/launcher.c" -o "$APP_DIR/Contents/MacOS/QwenDictation"
+    codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+    echo "语音输入 App 已安装到: $APP_DIR"
+    if pgrep -x QwenDictation >/dev/null 2>&1; then
+      echo "提示: 已重新构建并签名 QwenDictation.app；请先彻底退出正在运行的旧进程再重新打开，若系统提示请重新授予辅助功能/输入监控权限。"
+    else
+      echo "首次打开请运行: open \"$APP_DIR\""
+      echo "并在「系统设置 -> 隐私与安全性」中授予麦克风、输入监控与辅助功能权限。"
+    fi
+  else
+    echo "保留已有语音输入 App 外壳与签名（启动器与 Info.plist 未变化）: $APP_DIR"
+    if pgrep -x QwenDictation >/dev/null 2>&1; then
+      echo "提示: 已更新后台脚本；请在菜单栏点击「重启 Qwen 语音输入」以生效（无需重新授权权限）。"
+    fi
   fi
 }
 
@@ -84,32 +144,23 @@ install_dictation() {
   fi
   echo "==> 安装 macOS 语音输入 (QwenDictation.app)..."
   require_cmd uv "brew install uv"
-  require_cmd clang "xcode-select --install"
 
   mkdir -p "$DICTATION_DIR/build"
-  cp "$REPO_DIR/dictation/app.py" "$DICTATION_DIR/app.py"
-  cp "$REPO_DIR/dictation/postprocess.py" "$DICTATION_DIR/postprocess.py"
-  cp "$REPO_DIR/dictation/recorder.py" "$DICTATION_DIR/recorder.py"
-  cp "$REPO_DIR/core/textproc.py" "$DICTATION_DIR/textproc.py"
-  cp "$REPO_DIR/core/llm_proofread.py" "$DICTATION_DIR/llm_proofread.py"
-  cp "$REPO_DIR/core/vad_transcribe.py" "$DICTATION_DIR/vad_transcribe.py"
-  cp "$REPO_DIR/core/asr_server.py" "$DICTATION_DIR/asr_server.py"
-  cp "$REPO_DIR/dictation/macos/launcher.c" "$DICTATION_DIR/build/launcher.c"
+  copy_file "$REPO_DIR/dictation/app.py" "$DICTATION_DIR/app.py"
+  copy_file "$REPO_DIR/dictation/postprocess.py" "$DICTATION_DIR/postprocess.py"
+  copy_file "$REPO_DIR/dictation/recorder.py" "$DICTATION_DIR/recorder.py"
+  copy_file "$REPO_DIR/core/textproc.py" "$DICTATION_DIR/textproc.py"
+  copy_file "$REPO_DIR/core/llm_proofread.py" "$DICTATION_DIR/llm_proofread.py"
+  copy_file "$REPO_DIR/core/vad_transcribe.py" "$DICTATION_DIR/vad_transcribe.py"
+  copy_file "$REPO_DIR/core/asr_server.py" "$DICTATION_DIR/asr_server.py"
 
   if [[ ! -d "$DICTATION_DIR/.venv" ]]; then
     uv venv --python 3.12 "$DICTATION_DIR/.venv"
   fi
   uv pip install --python "$DICTATION_DIR/.venv/bin/python" -r "$REPO_DIR/dictation/requirements.txt"
 
-  mkdir -p "$APP_DIR/Contents/MacOS"
-  cp "$REPO_DIR/dictation/macos/Info.plist" "$APP_DIR/Contents/Info.plist"
-  clang -O2 -Wall "$DICTATION_DIR/build/launcher.c" -o "$APP_DIR/Contents/MacOS/QwenDictation"
-  codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
-
+  install_app_bundle
   init_config
-  echo "语音输入 App 已安装到: $APP_DIR"
-  echo "首次打开请运行: open \"$APP_DIR\""
-  echo "并在「系统设置 -> 隐私与安全性」中授予麦克风、输入监控与辅助功能权限。"
 }
 
 MODE="${1:-}"

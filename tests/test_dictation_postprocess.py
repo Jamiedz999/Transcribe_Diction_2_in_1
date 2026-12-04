@@ -356,5 +356,238 @@ class TestDictationPostprocessPipeline(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
 
+class TestDictationDeliveryFallback(unittest.TestCase):
+    def test_missing_post_event_permission_keeps_text_on_clipboard_without_pasting(self) -> None:
+        from dictation.postprocess import deliver_text
+
+        pasted: list[str] = []
+        copied: list[str] = []
+        test_logger = logging.getLogger("test-dictation-delivery-perm")
+
+        with self.assertLogs(test_logger, level="INFO") as cm:
+            res = deliver_text(
+                "我发现没有用。",
+                detect_target=lambda: (True, "com.mitchellh.ghostty（终端）"),
+                can_post_event=lambda: False,
+                paste_fn=pasted.append,
+                copy_fn=copied.append,
+                logger=test_logger,
+            )
+
+        self.assertEqual(res.method, "copied")
+        self.assertEqual(res.reason, "no_post_event_permission")
+        self.assertEqual(pasted, [])
+        self.assertEqual(copied, ["我发现没有用。"])
+        self.assertIn("辅助功能", res.flash_text or "")
+        self.assertIn("辅助功能", "\n".join(cm.output))
+
+    def test_paste_exception_falls_back_to_clipboard(self) -> None:
+        from dictation.postprocess import deliver_text
+
+        copied: list[str] = []
+        test_logger = logging.getLogger("test-dictation-delivery-err")
+
+        def broken_paste(_text: str) -> None:
+            raise RuntimeError("CGEventPost failed")
+
+        with self.assertLogs(test_logger, level="INFO"):
+            res = deliver_text(
+                "测试回退到剪贴板",
+                detect_target=lambda: (True, "com.apple.TextEdit：AXTextArea/None"),
+                can_post_event=lambda: True,
+                paste_fn=broken_paste,
+                copy_fn=copied.append,
+                logger=test_logger,
+            )
+
+        self.assertEqual(res.method, "copied")
+        self.assertEqual(res.reason, "paste_error")
+        self.assertEqual(copied, ["测试回退到剪贴板"])
+
+    def test_normal_target_with_permission_pastes_and_non_input_copies(self) -> None:
+        from dictation.postprocess import deliver_text
+
+        pasted: list[str] = []
+        copied: list[str] = []
+        test_logger = logging.getLogger("test-dictation-delivery-ok")
+
+        res_paste = deliver_text(
+            "正常粘贴",
+            detect_target=lambda: (True, "com.mitchellh.ghostty（终端）"),
+            can_post_event=lambda: True,
+            paste_fn=pasted.append,
+            copy_fn=copied.append,
+            logger=test_logger,
+        )
+        self.assertEqual(res_paste.method, "pasted")
+        self.assertEqual(pasted, ["正常粘贴"])
+        self.assertEqual(copied, [])
+
+        res_copy = deliver_text(
+            "无输入框复制",
+            detect_target=lambda: (False, "com.apple.finder：AXGroup/None（不是输入框）"),
+            can_post_event=lambda: True,
+            paste_fn=pasted.append,
+            copy_fn=copied.append,
+            logger=test_logger,
+        )
+        self.assertEqual(res_copy.method, "copied")
+        self.assertEqual(res_copy.reason, "no_input_target")
+        self.assertEqual(pasted, ["正常粘贴"])
+        self.assertEqual(copied, ["无输入框复制"])
+
+
+class TestInstallScriptPreservesAppBundle(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("clang") and shutil.which("codesign"), "macOS toolchain required")
+    def test_install_app_bundle_skips_rebuild_when_launcher_and_plist_unchanged(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        install_sh = (repo_root / "install.sh").read_text(encoding="utf-8")
+
+        def extract_func(name: str) -> str:
+            marker = f"{name}() {{"
+            self.assertIn(marker, install_sh, f"install.sh must define {name}()")
+            start = install_sh.index(marker)
+            end = install_sh.index("\n}\n", start) + 3
+            return install_sh[start:end]
+
+        funcs = "\n".join(extract_func(n) for n in ("require_cmd", "copy_file", "install_app_bundle"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_repo = tmp_path / "repo"
+            (fake_repo / "dictation" / "macos").mkdir(parents=True)
+            shutil.copy2(repo_root / "dictation" / "macos" / "launcher.c", fake_repo / "dictation" / "macos" / "launcher.c")
+            shutil.copy2(repo_root / "dictation" / "macos" / "Info.plist", fake_repo / "dictation" / "macos" / "Info.plist")
+
+            dictation_dir = tmp_path / "share"
+            (dictation_dir / "build").mkdir(parents=True)
+            app_dir = tmp_path / "Applications" / "QwenDictation.app"
+
+            def run_bundle() -> subprocess.CompletedProcess[str]:
+                script = (
+                    "set -euo pipefail\n"
+                    f"REPO_DIR={str(fake_repo)!r}\n"
+                    f"DICTATION_DIR={str(dictation_dir)!r}\n"
+                    f"APP_DIR={str(app_dir)!r}\n"
+                    f"{funcs}\n"
+                    "install_app_bundle\n"
+                )
+                return subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False)
+
+            first = run_bundle()
+            self.assertEqual(first.returncode, 0, msg=first.stderr)
+            bin_path = app_dir / "Contents" / "MacOS" / "QwenDictation"
+            self.assertTrue(bin_path.is_file())
+            st1 = bin_path.stat()
+
+            # Second run with identical launcher.c and Info.plist must NOT rebuild/re-sign.
+            second = run_bundle()
+            self.assertEqual(second.returncode, 0, msg=second.stderr)
+            st2 = bin_path.stat()
+            self.assertEqual(st1.st_ino, st2.st_ino)
+            self.assertEqual(st1.st_mtime_ns, st2.st_mtime_ns)
+            self.assertIn("保留已有", second.stdout)
+
+            # Changing Info.plist must trigger a rebuild.
+            plist = fake_repo / "dictation" / "macos" / "Info.plist"
+            plist.write_text(plist.read_text(encoding="utf-8") + "\n<!-- changed -->\n", encoding="utf-8")
+            third = run_bundle()
+            self.assertEqual(third.returncode, 0, msg=third.stderr)
+            self.assertIn("语音输入 App 已安装到", third.stdout)
+
+
+class TestLLMConfigTemplateAndReasoningEffort(unittest.TestCase):
+    def test_ensure_llm_config_file_creates_private_template_and_preserves_existing(self) -> None:
+        import os
+        import stat
+        from dictation.postprocess import ensure_llm_config_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "nested" / "llm.json"
+            created = ensure_llm_config_file(cfg_path)
+            self.assertEqual(created, cfg_path)
+            self.assertTrue(cfg_path.is_file())
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(cfg_path.stat().st_mode), 0o600)
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertIn("base_url", data)
+            self.assertIn("api_key", data)
+            self.assertIn("model", data)
+
+            # Must not overwrite an existing user config file.
+            cfg_path.write_text('{"api_key": "custom-secret"}\n', encoding="utf-8")
+            ensure_llm_config_file(cfg_path)
+            self.assertEqual(json.loads(cfg_path.read_text(encoding="utf-8")), {"api_key": "custom-secret"})
+
+    def test_reasoning_effort_is_optional_and_forwarded_only_when_configured(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "llm.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "base_url": "https://api.cerebras.ai/v1",
+                        "api_key": "csk-test",
+                        "model": "qwen-3.8-27b",
+                        "reasoning_effort": "none",
+                        "timeout": 60,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            seen_bodies: list[dict[str, object]] = []
+
+            def make_client(cfg: LLMConfig) -> OpenAICompatibleClient:
+                def fake_post(
+                    _u: str,
+                    _h: dict[str, str],
+                    body: dict[str, object],
+                    _t: float,
+                ) -> dict[str, object]:
+                    seen_bodies.append(dict(body))
+                    return {"choices": [{"message": {"content": '{"text": "测试校对结果输出"}'}}]}
+
+                return OpenAICompatibleClient(cfg, http_post=fake_post)
+
+            res = postprocess_utterance(
+                "原始的长测试句子在这里",
+                llm_enabled=True,
+                config_path=cfg_file,
+                env={},
+                client_factory=make_client,
+            )
+            self.assertTrue(res.used_llm)
+            self.assertEqual(seen_bodies[-1].get("reasoning_effort"), "none")
+
+            # Env var overrides file value.
+            postprocess_utterance(
+                "原始的长测试句子在这里",
+                llm_enabled=True,
+                config_path=cfg_file,
+                env={"LLM_REASONING_EFFORT": "low"},
+                client_factory=make_client,
+            )
+            self.assertEqual(seen_bodies[-1].get("reasoning_effort"), "low")
+
+            # Omitted from payload when neither file nor env sets reasoning_effort.
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "base_url": "https://api.example.com/v1",
+                        "api_key": "k",
+                        "model": "m",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            postprocess_utterance(
+                "原始的长测试句子在这里",
+                llm_enabled=True,
+                config_path=cfg_file,
+                env={},
+                client_factory=make_client,
+            )
+            self.assertNotIn("reasoning_effort", seen_bodies[-1])
+
+
 if __name__ == "__main__":
     unittest.main()

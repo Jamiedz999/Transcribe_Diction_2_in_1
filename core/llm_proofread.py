@@ -40,6 +40,7 @@ class LLMConfig:
     api_key: str
     model: str
     timeout: float = DEFAULT_TIMEOUT_SECONDS
+    reasoning_effort: str | None = None
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,36 @@ def checked_corrections(payload: object, items: Sequence[ProofreadItem]) -> list
 
 def default_llm_config_path() -> Path:
     return Path.home() / ".config" / "qwen-dictation" / "llm.json"
+
+
+DEFAULT_LLM_CONFIG_TEMPLATE: dict[str, object] = {
+    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "api_key": "",
+    "model": "gemini-2.5-flash-lite",
+    "reasoning_effort": "",
+    "timeout": 60,
+    "dictation_timeout": 5,
+}
+
+
+def ensure_llm_config_file(path: Path | None = None) -> Path:
+    """Create a starter llm.json (mode 0600) if missing and return its path."""
+    target = Path(path) if path is not None else default_llm_config_path()
+    if target.exists():
+        return target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    content = json.dumps(DEFAULT_LLM_CONFIG_TEMPLATE, ensure_ascii=False, indent=2) + "\n"
+    fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+    except Exception:
+        try:
+            target.unlink()
+        except OSError:
+            pass
+        raise
+    return target
 
 
 def _normalize_base_url(url: str) -> str:
@@ -127,6 +158,7 @@ def _build_llm_config(
     api_key: str | None = None,
     model: str | None = None,
     timeout: float | None = None,
+    reasoning_effort: str | None = None,
 ) -> LLMConfig:
     resolved_url = _normalize_base_url(
         _first_non_empty(
@@ -147,6 +179,14 @@ def _build_llm_config(
         env_map.get("LLM_MODEL"),
         env_map.get("OPENAI_MODEL"),
         file_data.get("model"),
+    )
+    resolved_reasoning_effort = (
+        _first_non_empty(
+            reasoning_effort,
+            env_map.get("LLM_REASONING_EFFORT"),
+            file_data.get("reasoning_effort"),
+        )
+        or None
     )
 
     raw_timeout: object
@@ -181,6 +221,7 @@ def _build_llm_config(
         api_key=resolved_key,
         model=resolved_model,
         timeout=resolved_timeout,
+        reasoning_effort=resolved_reasoning_effort,
     )
 
 
@@ -190,6 +231,7 @@ def load_llm_config(
     api_key: str | None = None,
     model: str | None = None,
     timeout: float | None = None,
+    reasoning_effort: str | None = None,
     config_path: Path | None = None,
     env: Mapping[str, str] | None = None,
 ) -> LLMConfig:
@@ -205,6 +247,7 @@ def load_llm_config(
         api_key=api_key,
         model=model,
         timeout=timeout,
+        reasoning_effort=reasoning_effort,
     )
 
 
@@ -251,6 +294,7 @@ def load_dictation_llm_config(
         api_key=cfg.api_key,
         model=cfg.model,
         timeout=capped_timeout,
+        reasoning_effort=cfg.reasoning_effort,
     )
 
 
@@ -555,6 +599,8 @@ class OpenAICompatibleClient:
         }
         if json_mode:
             body["response_format"] = {"type": "json_object"}
+        if self.config.reasoning_effort:
+            body["reasoning_effort"] = self.config.reasoning_effort
 
         try:
             payload = self._http_post(self.endpoint_url, headers, body, self.config.timeout)

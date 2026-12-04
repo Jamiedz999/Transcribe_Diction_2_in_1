@@ -96,6 +96,8 @@ sanitize_hotword = _textproc.sanitize_hotword
 
 _load_settings_file = _postprocess.load_settings
 _toggle_setting = _postprocess.toggle_setting
+deliver_text = _postprocess.deliver_text
+ensure_llm_config_file = _postprocess.ensure_llm_config_file
 postprocess_utterance = _postprocess.postprocess_utterance
 
 ASRJobCoordinator = _asr_server.ASRJobCoordinator
@@ -113,6 +115,7 @@ HOTWORDS_FILE = CONFIG_DIR / "hotwords.txt"
 REPLACEMENTS_FILE = CONFIG_DIR / "replacements.txt"
 LEARNED_FILE = CONFIG_DIR / "learned.json"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
+LLM_CONFIG_FILE = CONFIG_DIR / "llm.json"
 LOG_FILE = Path.home() / "Library" / "Logs" / "QwenDictation.log"
 APP_BUNDLE = Path.home() / "Applications" / "QwenDictation.app"
 FN_KEYCODE = 63
@@ -771,25 +774,19 @@ class Dictation:
                 self.hud.flash("没有识别到内容")
             return
         self.last_text = text
-        can_paste, why = True, "检测出错，默认粘贴"
-        try:
-            can_paste, why = input_target()
-        except Exception:  # noqa: BLE001
-            log.exception("检测输入框出错")
-        log.info("输入目标：%s", why)
-        if not can_paste:
-            copy_text(text)
-            log.info("没有输入框，已复制到剪贴板")
-            if not self.recording:
-                self.hud.flash("没找到输入框，已复制，按 ⌘V 粘贴", 3.0, mode="ok")
-            return
-        # 粘贴永远放在学习之前，学习相关的任何问题都不能影响粘贴
-        try:
-            paste_text(text)
-            log.info("已粘贴")
-        except Exception:  # noqa: BLE001
-            log.exception("粘贴失败")
-            self.hud.flash("粘贴失败，见日志")
+        # 粘贴永远放在学习之前，学习相关的任何问题都不能影响粘贴；
+        # 缺少辅助功能权限或粘贴异常时，保留文字在剪贴板中以便手动 ⌘V。
+        delivery = deliver_text(
+            text,
+            detect_target=input_target,
+            can_post_event=can_post_paste_event,
+            paste_fn=paste_text,
+            copy_fn=copy_text,
+            logger=log,
+        )
+        if delivery.method != "pasted":
+            if not self.recording and delivery.flash_text:
+                self.hud.flash(delivery.flash_text, delivery.flash_seconds, mode=delivery.flash_mode)
             return
         AppHelper.callLater(0.4, lambda: self._track_safely(text))
 
@@ -944,6 +941,14 @@ class Dictation:
             self.status_menu_item.setTitle_(f"Qwen 语音输入：{text}")
 
 
+def can_post_paste_event() -> bool:
+    """检查当前进程是否有辅助功能（PostEvent）权限发送模拟按键。"""
+    try:
+        return bool(Quartz.CGPreflightPostEventAccess())
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _post_cmd_key(keycode: int) -> None:
     src = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
     for down in (True, False):
@@ -1021,6 +1026,15 @@ class MenuController(NSObject):
 
     def openReplacements_(self, sender) -> None:
         NSWorkspace.sharedWorkspace().openFile_withApplication_(str(REPLACEMENTS_FILE), "TextEdit")
+
+    def openLLMConfig_(self, sender) -> None:
+        try:
+            path = ensure_llm_config_file(LLM_CONFIG_FILE)
+        except OSError:
+            log.exception("初始化大模型配置文件失败")
+            DICT.hud.flash("无法创建大模型配置文件，见日志", 2.5)
+            return
+        NSWorkspace.sharedWorkspace().openFile_withApplication_(str(path), "TextEdit")
 
     def toggleEchoCancel_(self, sender) -> None:
         on = _toggle_setting(SETTINGS_FILE, DICT.settings, "echo_cancel")
@@ -1144,6 +1158,7 @@ def main() -> None:
         ("复制上一次识别结果", "copyLast:"),
         ("编辑热词…", "openHotwords:"),
         ("编辑替换规则…", "openReplacements:"),
+        ("编辑大模型配置…", "openLLMConfig:"),
         ("查看日志", "openLog:"),
     ):
         mi = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, action, "")
