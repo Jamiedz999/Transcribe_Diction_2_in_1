@@ -7,7 +7,9 @@ import argparse
 from collections.abc import Callable
 from dataclasses import dataclass
 import json
+import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -349,6 +351,177 @@ def write_reviewed_plain_text(doc: PlainTextDocument, texts: list[str], base: Pa
     print(f"纯文本校订完成：{txt}；修改 {len(edits)} 处。请对照音频复核。")
 
 
+_VAD_UNAVAILABLE_EXIT_CODE = 75
+
+
+@dataclass(frozen=True)
+class _QwenRunOptions:
+    model_name: str
+    language: str | None
+    merged_context: str
+    no_timestamps: bool
+    diarize: bool
+    num_speakers: int | None
+    replacement_rules: list[tuple[str, str]]
+    use_vad: bool
+
+
+def _resolve_vad_worker_script() -> Path | None:
+    for candidate in (
+        _REPO_ROOT / "core" / "vad_transcribe.py",
+        _SHARED_DIR / "vad_transcribe.py",
+    ):
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _is_python_basename(name: str) -> bool:
+    base = Path(name).name.lower()
+    return base == "python" or base.startswith("python3")
+
+
+def _resolve_mlx_python(engine_path: str) -> list[str] | None:
+    override = os.environ.get("QWEN_TRANSCRIBE_MLX_PYTHON", "").strip()
+    if override:
+        return [override]
+    try:
+        with Path(engine_path).open("rb") as fh:
+            first_line = fh.readline(512)
+    except OSError:
+        return None
+    if not first_line.startswith(b"#!"):
+        return None
+    shebang = first_line[2:].decode("utf-8", errors="ignore").strip()
+    if not shebang:
+        return None
+    # Direct path (even if it contains spaces): check verbatim before tokenizing.
+    direct = Path(shebang)
+    if direct.is_file() and _is_python_basename(direct.name):
+        return [shebang]
+    try:
+        parts = shlex.split(shebang)
+    except ValueError:
+        return None
+    if not parts:
+        return None
+    first_name = Path(parts[0]).name.lower()
+    if _is_python_basename(first_name):
+        return parts
+    if first_name == "env":
+        for token in parts[1:]:
+            if token.startswith("-"):
+                continue
+            return parts if _is_python_basename(token) else None
+    return None
+
+
+def _append_common_qwen_flags(cmd: list[str], options: _QwenRunOptions) -> None:
+    if not options.no_timestamps:
+        cmd.append("--timestamps")
+    if options.language:
+        cmd += ["--language", options.language]
+    if options.merged_context:
+        cmd += ["--context", options.merged_context]
+    if options.diarize:
+        cmd.append("--diarize")
+    if options.num_speakers:
+        cmd += ["--num-speakers", str(options.num_speakers)]
+
+
+def _run_qwen_with_vad_or_fallback(
+    *,
+    engine: str,
+    source: Path,
+    out: Path,
+    options: _QwenRunOptions,
+) -> None:
+    if options.use_vad:
+        worker_script = _resolve_vad_worker_script()
+        mlx_python = _resolve_mlx_python(engine)
+        if worker_script is not None and mlx_python is not None:
+            vad_cmd = [
+                *mlx_python,
+                str(worker_script),
+                str(source),
+                "--output-dir",
+                str(out),
+                "--model",
+                options.model_name,
+            ]
+            _append_common_qwen_flags(vad_cmd, options)
+
+            rules_tmp: Path | None = None
+            reason_tmp: Path | None = None
+            try:
+                if options.replacement_rules:
+                    with tempfile.NamedTemporaryFile(
+                        mode="w",
+                        suffix=".json",
+                        prefix="qwen-vad-rules-",
+                        encoding="utf-8",
+                        delete=False,
+                    ) as tf:
+                        json.dump(options.replacement_rules, tf, ensure_ascii=False)
+                        rules_tmp = Path(tf.name)
+                    vad_cmd += ["--replacements-file", str(rules_tmp)]
+
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    suffix=".txt",
+                    prefix="qwen-vad-reason-",
+                    encoding="utf-8",
+                    delete=False,
+                ) as rf:
+                    reason_tmp = Path(rf.name)
+                vad_cmd += ["--unavailable-reason-file", str(reason_tmp)]
+
+                proc = subprocess.run(vad_cmd, check=False)
+                unavailable_reason = ""
+                if reason_tmp.is_file():
+                    unavailable_reason = reason_tmp.read_text(encoding="utf-8").strip()
+            finally:
+                if rules_tmp is not None:
+                    _unlink_if_exists(rules_tmp)
+                if reason_tmp is not None:
+                    _unlink_if_exists(reason_tmp)
+
+            if proc.returncode == 0:
+                return
+            if proc.returncode == _VAD_UNAVAILABLE_EXIT_CODE:
+                reason = unavailable_reason or "缺少 Silero VAD 运行依赖"
+                print(
+                    f"警告：Silero VAD 不可用（{reason}），已自动回退到默认切分流程继续转写。"
+                    "如需跳过检测，可显式传入 --no-vad。",
+                    file=sys.stderr,
+                )
+            else:
+                raise subprocess.CalledProcessError(proc.returncode, vad_cmd)
+        else:
+            print(
+                "警告：未找到 Silero VAD 工作脚本或 mlx-qwen3-asr 的 Python 环境，"
+                "已自动回退到默认切分流程继续转写。如需启用 Silero VAD，请重新运行 `./install.sh transcribe`。",
+                file=sys.stderr,
+            )
+
+    command = [
+        engine,
+        str(source),
+        "--model",
+        options.model_name,
+        "-f",
+        "all" if not options.no_timestamps else "json",
+        "-o",
+        str(out),
+        "--quiet",
+    ]
+    _append_common_qwen_flags(command, options)
+    subprocess.run(command, check=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="在现有 Qwen3-ASR MLX 流程上增加时间轴、说话人和可选 Agent 校订")
     parser.add_argument("files", nargs="+", type=Path, help="音频或视频文件")
@@ -360,6 +533,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", help=f"模型 ID 或本地路径；Qwen 默认 {DEFAULT_QWEN_MODEL}")
     parser.add_argument("--output-dir", type=Path, help="默认在源文件旁建 transcripts 文件夹")
     parser.add_argument("--no-timestamps", action="store_true", help="只写原始 TXT 和 JSON")
+    parser.add_argument("--no-vad", action="store_true", help="关闭 Silero VAD 人声切分与跨段上下文，改用默认切分对比")
     parser.add_argument("--diarize", action="store_true", help="用 pyannote 区分说话人；需另装 diarize 依赖")
     parser.add_argument("--num-speakers", type=int, help="已知说话人数时指定")
     parser.add_argument("--max-new-tokens", type=int, default=8192, help="MOSS 输出 token 上限")
@@ -463,19 +637,22 @@ def main(argv: list[str] | None = None) -> int:
         raw_json = out / f"{source.stem}.json"
         raw_srt = out / f"{source.stem}.srt"
         if args.force or not raw_txt.exists() or (not args.no_timestamps and not raw_srt.exists()):
-            command = [engine, str(source), "--model", args.model or DEFAULT_QWEN_MODEL, "-f", "all" if not args.no_timestamps else "json", "-o", str(out), "--quiet"]
-            if not args.no_timestamps:
-                command.append("--timestamps")
-            if args.language:
-                command += ["--language", args.language]
-            if merged_context:
-                command += ["--context", merged_context]
-            if args.diarize:
-                command.append("--diarize")
-            if args.num_speakers:
-                command += ["--num-speakers", str(args.num_speakers)]
             print(f"转录：{source}", flush=True)
-            subprocess.run(command, check=True)
+            _run_qwen_with_vad_or_fallback(
+                engine=engine,
+                source=source,
+                out=out,
+                options=_QwenRunOptions(
+                    model_name=args.model or DEFAULT_QWEN_MODEL,
+                    language=args.language,
+                    merged_context=merged_context,
+                    no_timestamps=args.no_timestamps,
+                    diarize=args.diarize,
+                    num_speakers=args.num_speakers,
+                    replacement_rules=replacement_rules,
+                    use_vad=not args.no_vad,
+                ),
+            )
             if args.no_timestamps:
                 payload = json.loads(raw_json.read_text(encoding="utf-8"))
                 raw_text = str(payload["text"]).rstrip()
