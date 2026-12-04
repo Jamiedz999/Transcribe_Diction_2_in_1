@@ -1,13 +1,16 @@
 """Tests for Silero VAD speech segmentation, rolling context, and timeline alignment."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import io
+import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
 
+from core.asr_server import ASRJobCoordinator, PRIORITY_DICTATION, PRIORITY_EXTERNAL
 from core.vad_transcribe import (
     ChunkTranscription,
     SileroOnnxVad,
@@ -19,6 +22,7 @@ from core.vad_transcribe import (
     extract_speech_spans,
     extract_trailing_context,
     group_speech_segments,
+    run_mlx_vad_with_shared_model,
     transcribe_vad_segments,
 )
 
@@ -417,6 +421,187 @@ class TestSileroModelCacheAndOnnxWrapper(unittest.TestCase):
             tsv = (out / "demo.tsv").read_text(encoding="utf-8")
             self.assertIn("8100\t8400\t你", tsv)
             self.assertIn("59200\t59500\t再", tsv)
+
+
+class TestSharedModelVadTranscription(unittest.TestCase):
+    def test_reuses_preloaded_model_object_and_serializes_each_chunk_on_coordinator(self) -> None:
+        shared_weights = object()
+        load_calls = 0
+        session_args: list[object] = []
+        chunk_calls = 0
+        dictation_interleaved = False
+        coordinator_ref: list[ASRJobCoordinator] = []
+
+        class _FakeAudio:
+            def __init__(self, n: int) -> None:
+                self._n = n
+                self.shape = (n,)
+
+            def __len__(self) -> int:
+                return self._n
+
+            def __getitem__(self, item: slice) -> "_FakeAudio":
+                start, stop, _ = item.indices(self._n)
+                return _FakeAudio(max(0, stop - start))
+
+        class _FakeFeature:
+            shape = (1, 4, 16)
+
+            def astype(self, _dtype: object) -> "_FakeFeature":
+                return self
+
+        class _FakeModel:
+            def __init__(self, token: object) -> None:
+                self.token = token
+
+            def audio_tower(self, mel: _FakeFeature, _lens: object) -> tuple[_FakeFeature, None]:
+                return mel, None
+
+        class _FakeTokenizer:
+            def build_prompt_tokens(self, *, n_audio_tokens: int, language: str | None, context: str) -> list[int]:
+                return [1, 2, n_audio_tokens]
+
+            def decode(self, tokens: list[int]) -> str:
+                return f"tok:{tokens[0]}"
+
+        class _FakeSession:
+            def __init__(self, model_obj: object) -> None:
+                session_args.append(model_obj)
+                if isinstance(model_obj, str):
+                    raise AssertionError("Must pass preloaded model object, not model ID string")
+                self.model = model_obj
+                self.dtype = "float16"
+                self.tokenizer = _FakeTokenizer()
+
+        class _FakeMx:
+            class _Arr:
+                def __init__(self, shape: tuple[int, ...]) -> None:
+                    self.shape = shape
+
+                def __getitem__(self, _idx: object) -> "_FakeMx._Arr":
+                    return self
+
+            def array(self, data: list[list[int]]) -> "_FakeMx._Arr":
+                return self._Arr((len(data), len(data[0])))
+
+            def arange(self, n: int) -> "_FakeMx._Arr":
+                return self._Arr((n,))
+
+            def stack(self, items: list[object], axis: int = 0) -> "_FakeMx._Arr":
+                return self._Arr((1, len(items)))
+
+            def clear_cache(self) -> None:
+                pass
+
+        @dataclass
+        class _FakeGen:
+            tokens: list[int]
+            finish_reason: str = "stop"
+            truncated: bool = False
+
+        @dataclass
+        class _FakeResult:
+            text: str
+            language: str
+            segments: list[dict[str, object]] | None = None
+            chunks: list[dict[str, object]] | None = None
+            speaker_segments: list[dict[str, object]] | None = None
+            finish_reason: str | None = None
+            truncated: bool = False
+
+        def _fake_generate(**_kwargs: object) -> _FakeGen:
+            nonlocal chunk_calls, dictation_interleaved
+            chunk_calls += 1
+            if chunk_calls == 1:
+                # Queue a higher-priority dictation job mid-file to verify it runs before chunk 2.
+                fut = coordinator_ref[0].submit(lambda m: m is fake_model_obj, priority=PRIORITY_DICTATION)
+                # It will run after chunk 1 finishes and before chunk 2 starts.
+                dictation_futures.append(fut)
+            return _FakeGen(tokens=[chunk_calls])
+
+        def _fake_parse(raw: str, user_language: str | None = None) -> tuple[str, str]:
+            idx = int(raw.split(":")[1])
+            return (user_language or "Chinese", "第一段。" if idx == 1 else "第二段。")
+
+        def _write_json(res: _FakeResult, path: str) -> None:
+            Path(path).write_text(json.dumps({"text": res.text, "language": res.language}, ensure_ascii=False), encoding="utf-8")
+
+        def _write_txt(res: _FakeResult, path: str) -> None:
+            Path(path).write_text(res.text + "\n", encoding="utf-8")
+
+        fake_model_obj = _FakeModel(shared_weights)
+        dictation_futures: list[object] = []
+
+        def _load_model() -> _FakeModel:
+            nonlocal load_calls
+            load_calls += 1
+            return fake_model_obj
+
+        class _FakeVad:
+            def predict_probabilities(self, _audio: object, *, sample_rate: int = 16000) -> list[float]:
+                # 16kHz, 512 samples/frame = 32ms/frame -> 200 frames = 6.4s
+                # Speech 1: frames 10..40 (~0.32s..1.28s), silence > 2s (frames 41..120), Speech 2: frames 121..160
+                probs = [0.05] * 200
+                for i in range(10, 41):
+                    probs[i] = 0.9
+                for i in range(121, 161):
+                    probs[i] = 0.9
+                return probs
+
+        fake_runtime = {
+            "mx": _FakeMx(),
+            "compute_features": lambda _audio: (_FakeFeature(), [4]),
+            "load_audio_np": lambda _src, sr=16000: _FakeAudio(200 * 512),
+            "build_speaker_segments_from_turns": lambda **_kw: [],
+            "diarize_chunk_items": lambda *_a, **_kw: [],
+            "diarize_word_segments": lambda *_a, **_kw: [],
+            "infer_speaker_turns": lambda *_a, **_kw: [],
+            "validate_diarization_config": lambda **_kw: None,
+            "ForcedAligner": lambda: None,
+            "GenerationConfig": lambda **kw: kw,
+            "coerce_generation_result": lambda out, _cfg: out,
+            "generate_with_info": _fake_generate,
+            "resolve_max_new_tokens": lambda *_a, **_kw: 128,
+            "Session": _FakeSession,
+            "canonicalize_language": lambda lang: lang,
+            "parse_asr_output": _fake_parse,
+            "TranscriptionResult": _FakeResult,
+            "write_json": _write_json,
+            "write_srt": lambda res, path: Path(path).write_text("1\n00:00:00,000 --> 00:00:01,000\n" + res.text + "\n\n", encoding="utf-8"),
+            "write_tsv": lambda res, path: Path(path).write_text("start\tend\ttext\n", encoding="utf-8"),
+            "write_txt": _write_txt,
+            "write_vtt": lambda res, path: Path(path).write_text("WEBVTT\n\n", encoding="utf-8"),
+        }
+
+        coordinator = ASRJobCoordinator(
+            load_model=_load_model,
+            unload_model=lambda: None,
+            idle_unload_sec=60.0,
+            preload_on_start=True,
+        )
+        coordinator_ref.append(coordinator)
+        coordinator.start()
+        try:
+            self.assertTrue(coordinator.wait_until_loaded(timeout=2.0))
+            payload = run_mlx_vad_with_shared_model(
+                Path("/tmp/fake.mp3"),
+                model="moona3k/mlx-qwen3-asr-1.7b-8bit",
+                language="Chinese",
+                hotwords_context="Qwen",
+                return_timestamps=False,
+                run_on_worker=lambda fn: coordinator.submit(fn, priority=PRIORITY_EXTERNAL).result(),
+                runtime=fake_runtime,
+                vad=_FakeVad(),
+            )
+            self.assertEqual(load_calls, 1)
+            self.assertEqual(session_args, [fake_model_obj])
+            self.assertEqual(payload["text"], "第一段。第二段。")
+            self.assertTrue(payload["used_vad"])
+            self.assertIn("json", payload["formats"])
+            self.assertEqual(len(dictation_futures), 1)
+            self.assertTrue(dictation_futures[0].result(timeout=2.0))
+        finally:
+            coordinator.stop()
 
 
 if __name__ == "__main__":

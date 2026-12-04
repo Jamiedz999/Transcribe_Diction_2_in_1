@@ -4,12 +4,14 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+import gc
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 from typing import Any
 import urllib.error
 import urllib.request
@@ -774,9 +776,27 @@ def _write_vad_outputs(
         (output_dir / f"{stem}.tsv").write_text("start\tend\ttext\n", encoding="utf-8")
 
 
-def run_mlx_vad_transcription(
+def render_vad_formats(
+    rt: dict[str, Any],
+    result: Any,
+    *,
+    return_timestamps: bool,
+) -> dict[str, str]:
+    """Render MLX output formats in an isolated temp directory and return their UTF-8 contents."""
+    with tempfile.TemporaryDirectory(prefix="qwen-asr-formats-") as tmp_dir:
+        out = Path(tmp_dir)
+        _write_vad_outputs(rt, result, out, "output", return_timestamps=return_timestamps)
+        exts = ("json", "txt", "srt", "vtt", "tsv") if return_timestamps else ("json",)
+        rendered: dict[str, str] = {}
+        for ext in exts:
+            path = out / f"output.{ext}"
+            if path.is_file():
+                rendered[ext] = path.read_text(encoding="utf-8")
+        return rendered
+
+
+def _run_mlx_vad_core(
     source: Path,
-    output_dir: Path,
     *,
     model: str = DEFAULT_QWEN_MODEL,
     language: str | None = None,
@@ -786,16 +806,20 @@ def run_mlx_vad_transcription(
     num_speakers: int | None = None,
     replacement_rules: Sequence[tuple[str, str]] = (),
     config: VadConfig = VadConfig(),
-) -> dict[str, Any]:
-    """Run CPU Silero VAD segmentation + single-load MLX Qwen3-ASR with rolling context."""
-    rt = _import_mlx_runtime()
-    vad = SileroOnnxVad()
+    run_on_worker: Callable[[Callable[[Any], Any]], Any] | None = None,
+    runtime: dict[str, Any] | None = None,
+    vad: Any | None = None,
+    print_summary: bool = False,
+) -> tuple[dict[str, Any], Any, dict[str, Any]]:
+    """Shared CPU Silero VAD + MLX Qwen3-ASR execution pipeline."""
+    rt = runtime if runtime is not None else _import_mlx_runtime()
+    active_vad = vad if vad is not None else SileroOnnxVad()
 
     audio_np = rt["load_audio_np"](source, sr=SAMPLE_RATE)
     total_samples = int(audio_np.shape[0])
     total_sec = total_samples / SAMPLE_RATE if total_samples > 0 else 0.0
 
-    frame_probs = vad.predict_probabilities(audio_np, sample_rate=SAMPLE_RATE)
+    frame_probs = active_vad.predict_probabilities(audio_np, sample_rate=SAMPLE_RATE)
     raw_spans = extract_speech_spans(
         frame_probs,
         total_samples=total_samples,
@@ -809,11 +833,12 @@ def run_mlx_vad_transcription(
         frame_probs=frame_probs,
         config=config,
     )
-    speech_sec = sum(seg.duration_sec for seg in grouped)
-    print(
-        f"Silero VAD：检测到 {len(grouped)} 段人声（共 {speech_sec:.1f}s / 原音频 {total_sec:.1f}s）",
-        flush=True,
-    )
+    if print_summary:
+        speech_sec = sum(seg.duration_sec for seg in grouped)
+        print(
+            f"Silero VAD：检测到 {len(grouped)} 段人声（共 {speech_sec:.1f}s / 原音频 {total_sec:.1f}s）",
+            flush=True,
+        )
 
     canonicalize_language = rt["canonicalize_language"]
     forced_language = canonicalize_language(language)
@@ -827,23 +852,73 @@ def run_mlx_vad_transcription(
             max_speakers=8,
         )
 
-    if grouped:
-        session = rt["Session"](model)
-        aligner = rt["ForcedAligner"]() if needs_alignment else None
-        transcribe_chunk = _make_mlx_chunk_transcriber(rt, session=session, aligner=aligner)
-    else:
-        transcribe_chunk = lambda *_a, **_kw: ChunkTranscription(text="")
+    state: dict[str, Any] = {"model_obj": None, "session": None, "aligner": None}
 
-    merged = transcribe_vad_segments(
-        audio_np,
-        grouped,
-        transcribe_chunk=transcribe_chunk,
-        hotwords_context=hotwords_context,
-        language=forced_language,
-        return_timestamps=needs_alignment,
-        replacement_rules=replacement_rules,
-        config=config,
-    )
+    def _run_serialized(fn: Callable[[Any], Any]) -> Any:
+        if run_on_worker is not None:
+            return run_on_worker(fn)
+        if state["session"] is None:
+            session = rt["Session"](model)
+            state["session"] = session
+            state["model_obj"] = session.model
+        return fn(state["model_obj"])
+
+    def _transcribe_chunk(
+        chunk_audio: Any,
+        *,
+        context: str,
+        language: str | None,
+        return_timestamps: bool,
+    ) -> ChunkTranscription:
+        def _on_worker(loaded_model: Any) -> ChunkTranscription:
+            if state["session"] is None or state["model_obj"] is not loaded_model:
+                state["model_obj"] = loaded_model
+                state["session"] = rt["Session"](loaded_model)
+            if needs_alignment and state["aligner"] is None:
+                state["aligner"] = rt["ForcedAligner"]()
+            runner = _make_mlx_chunk_transcriber(
+                rt,
+                session=state["session"],
+                aligner=state["aligner"],
+            )
+            return runner(
+                chunk_audio,
+                context=context,
+                language=language,
+                return_timestamps=return_timestamps,
+            )
+
+        return _run_serialized(_on_worker)
+
+    try:
+        merged = transcribe_vad_segments(
+            audio_np,
+            grouped,
+            transcribe_chunk=_transcribe_chunk if grouped else (lambda *_a, **_kw: ChunkTranscription(text="")),
+            hotwords_context=hotwords_context,
+            language=forced_language,
+            return_timestamps=needs_alignment,
+            replacement_rules=replacement_rules,
+            config=config,
+        )
+    finally:
+        if state["aligner"] is not None:
+            def _release_aligner(_loaded_model: Any) -> None:
+                state["aligner"] = None
+                state["session"] = None
+                state["model_obj"] = None
+                gc.collect()
+                _clear_mlx_cache(rt["mx"])
+
+            try:
+                _run_serialized(_release_aligner)
+            except Exception:  # noqa: BLE001
+                state["aligner"] = None
+                state["session"] = None
+                state["model_obj"] = None
+        else:
+            state["session"] = None
+            state["model_obj"] = None
 
     final_language = canonicalize_language(merged["language"]) or merged["language"]
     all_segments: list[dict[str, Any]] = list(merged["segments"] or [])
@@ -851,7 +926,11 @@ def run_mlx_vad_transcription(
     speaker_segments: list[dict[str, Any]] | None = None
 
     if diarization_config is not None and total_samples > 0 and (all_segments or merged["chunks"]):
-        speaker_turns = rt["infer_speaker_turns"](audio_np, sr=SAMPLE_RATE, config=diarization_config)
+        speaker_turns = _run_serialized(
+            lambda _loaded_model: rt["infer_speaker_turns"](
+                audio_np, sr=SAMPLE_RATE, config=diarization_config
+            )
+        )
         labeled_segments = rt["diarize_word_segments"](all_segments, speaker_turns=speaker_turns)
         speaker_segments = rt["build_speaker_segments_from_turns"](
             speaker_turns=speaker_turns,
@@ -875,6 +954,86 @@ def run_mlx_vad_transcription(
         speaker_segments=speaker_segments,
         finish_reason=merged["finish_reason"],
         truncated=bool(merged["truncated"]),
+    )
+    return rt, result, merged
+
+
+def run_mlx_vad_with_shared_model(
+    source: Path,
+    *,
+    model: str = DEFAULT_QWEN_MODEL,
+    language: str | None = None,
+    hotwords_context: str = "",
+    return_timestamps: bool = True,
+    diarize: bool = False,
+    num_speakers: int | None = None,
+    replacement_rules: Sequence[tuple[str, str]] = (),
+    config: VadConfig = VadConfig(),
+    run_on_worker: Callable[[Callable[[Any], Any]], Any] | None = None,
+    runtime: dict[str, Any] | None = None,
+    vad: Any | None = None,
+) -> dict[str, Any]:
+    """Run CPU Silero VAD + per-chunk serialized MLX inference reusing a preloaded model object.
+
+    Silero VAD executes on CPU outside `run_on_worker` so it never blocks live dictation.
+    Each speech chunk then runs inside `run_on_worker(lambda loaded_model: ...)` with
+    `Session(loaded_model)`, guaranteeing zero duplicate weight loading and allowing
+    higher-priority dictation jobs to interleave cleanly between chunks.
+    """
+    rt, result, _merged = _run_mlx_vad_core(
+        source,
+        model=model,
+        language=language,
+        hotwords_context=hotwords_context,
+        return_timestamps=return_timestamps,
+        diarize=diarize,
+        num_speakers=num_speakers,
+        replacement_rules=replacement_rules,
+        config=config,
+        run_on_worker=run_on_worker,
+        runtime=runtime,
+        vad=vad,
+        print_summary=False,
+    )
+    formats = render_vad_formats(rt, result, return_timestamps=return_timestamps)
+    return {
+        "text": result.text,
+        "language": result.language,
+        "segments": result.segments,
+        "chunks": result.chunks,
+        "speaker_segments": result.speaker_segments,
+        "finish_reason": result.finish_reason,
+        "truncated": bool(result.truncated),
+        "used_vad": True,
+        "formats": formats,
+    }
+
+
+def run_mlx_vad_transcription(
+    source: Path,
+    output_dir: Path,
+    *,
+    model: str = DEFAULT_QWEN_MODEL,
+    language: str | None = None,
+    hotwords_context: str = "",
+    return_timestamps: bool = True,
+    diarize: bool = False,
+    num_speakers: int | None = None,
+    replacement_rules: Sequence[tuple[str, str]] = (),
+    config: VadConfig = VadConfig(),
+) -> dict[str, Any]:
+    """Run CPU Silero VAD segmentation + single-load MLX Qwen3-ASR with rolling context."""
+    rt, result, merged = _run_mlx_vad_core(
+        source,
+        model=model,
+        language=language,
+        hotwords_context=hotwords_context,
+        return_timestamps=return_timestamps,
+        diarize=diarize,
+        num_speakers=num_speakers,
+        replacement_rules=replacement_rules,
+        config=config,
+        print_summary=True,
     )
     _write_vad_outputs(rt, result, output_dir, source.stem, return_timestamps=return_timestamps)
     return merged
