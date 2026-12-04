@@ -18,6 +18,7 @@ import urllib.request
 
 
 DEFAULT_TIMEOUT_SECONDS = 60.0
+DEFAULT_DICTATION_TIMEOUT_SECONDS = 5.0
 CHECKPOINT_VERSION = 1
 
 
@@ -105,20 +106,28 @@ def _first_non_empty(*values: object) -> str:
     return ""
 
 
-def load_llm_config(
+def _parse_positive_timeout(raw_timeout: object, label: str = "LLM timeout") -> float:
+    if isinstance(raw_timeout, bool):
+        raise ValueError(f"无效的 {label} 配置：{raw_timeout!r}")
+    try:
+        resolved_timeout = float(raw_timeout)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"无效的 {label} 配置：{raw_timeout!r}") from exc
+    if resolved_timeout <= 0:
+        raise ValueError(f"{label} 必须大于 0")
+    return resolved_timeout
+
+
+def _build_llm_config(
     *,
+    file_path: Path,
+    file_data: Mapping[str, object],
+    env_map: Mapping[str, str],
     base_url: str | None = None,
     api_key: str | None = None,
     model: str | None = None,
     timeout: float | None = None,
-    config_path: Path | None = None,
-    env: Mapping[str, str] | None = None,
 ) -> LLMConfig:
-    """Load OpenAI-compatible API config with precedence: explicit args > env > config file."""
-    env_map = os.environ if env is None else env
-    file_path = Path(config_path) if config_path is not None else default_llm_config_path()
-    file_data = _read_config_file(file_path)
-
     resolved_url = _normalize_base_url(
         _first_non_empty(
             base_url,
@@ -151,14 +160,7 @@ def load_llm_config(
     else:
         raw_timeout = DEFAULT_TIMEOUT_SECONDS
 
-    if isinstance(raw_timeout, bool):
-        raise ValueError(f"无效的 LLM timeout 配置：{raw_timeout!r}")
-    try:
-        resolved_timeout = float(raw_timeout)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"无效的 LLM timeout 配置：{raw_timeout!r}") from exc
-    if resolved_timeout <= 0:
-        raise ValueError("LLM timeout 必须大于 0")
+    resolved_timeout = _parse_positive_timeout(raw_timeout)
 
     missing = []
     if not resolved_url:
@@ -179,6 +181,76 @@ def load_llm_config(
         api_key=resolved_key,
         model=resolved_model,
         timeout=resolved_timeout,
+    )
+
+
+def load_llm_config(
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
+    timeout: float | None = None,
+    config_path: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> LLMConfig:
+    """Load OpenAI-compatible API config with precedence: explicit args > env > config file."""
+    env_map = os.environ if env is None else env
+    file_path = Path(config_path) if config_path is not None else default_llm_config_path()
+    file_data = _read_config_file(file_path)
+    return _build_llm_config(
+        file_path=file_path,
+        file_data=file_data,
+        env_map=env_map,
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        timeout=timeout,
+    )
+
+
+def load_dictation_llm_config(
+    *,
+    config_path: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    default_timeout: float = DEFAULT_DICTATION_TIMEOUT_SECONDS,
+) -> LLMConfig:
+    """Load LLM config tailored for low-latency voice dictation.
+
+    Uses LLM_DICTATION_TIMEOUT or llm.json's ``dictation_timeout`` when set;
+    otherwise caps the general timeout at ``default_timeout`` so stricter user
+    timeouts (e.g. 2s) are respected while long batch timeouts (e.g. 60s) stay fast.
+    """
+    env_map = os.environ if env is None else env
+    file_path = Path(config_path) if config_path is not None else default_llm_config_path()
+    file_data = _read_config_file(file_path)
+
+    explicit_dictation_timeout: float | None = None
+    env_dict_timeout = env_map.get("LLM_DICTATION_TIMEOUT")
+    if isinstance(env_dict_timeout, str) and env_dict_timeout.strip():
+        explicit_dictation_timeout = _parse_positive_timeout(
+            env_dict_timeout.strip(), label="LLM_DICTATION_TIMEOUT"
+        )
+    elif file_data.get("dictation_timeout") is not None:
+        explicit_dictation_timeout = _parse_positive_timeout(
+            file_data["dictation_timeout"], label="dictation_timeout"
+        )
+
+    cfg = _build_llm_config(
+        file_path=file_path,
+        file_data=file_data,
+        env_map=env_map,
+        timeout=explicit_dictation_timeout,
+    )
+    if explicit_dictation_timeout is not None:
+        return cfg
+    capped_timeout = min(cfg.timeout, _parse_positive_timeout(default_timeout, label="default_timeout"))
+    if capped_timeout == cfg.timeout:
+        return cfg
+    return LLMConfig(
+        base_url=cfg.base_url,
+        api_key=cfg.api_key,
+        model=cfg.model,
+        timeout=capped_timeout,
     )
 
 
@@ -376,6 +448,12 @@ _TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL)
 
 
+def _format_hotwords(hotwords: Sequence[str] | None) -> str:
+    if not hotwords:
+        return ""
+    return ", ".join(term.strip() for term in hotwords if term and term.strip())
+
+
 def build_proofread_prompt(
     batch: Sequence[ProofreadItem],
     *,
@@ -387,13 +465,12 @@ def build_proofread_prompt(
     parts: list[str] = []
     if include_system_instructions:
         parts.append(PROOFREAD_SYSTEM_PROMPT)
-    if hotwords:
-        terms = ", ".join(term.strip() for term in hotwords if term and term.strip())
-        if terms:
-            parts.append(
-                "参考热词/专有名词表（仅当上下文和读音吻合时优先采用这些写法，不要凭空加入未听到的词）："
-                + terms
-            )
+    terms = _format_hotwords(hotwords)
+    if terms:
+        parts.append(
+            "参考热词/专有名词表（仅当上下文和读音吻合时优先采用这些写法，不要凭空加入未听到的词）："
+            + terms
+        )
     if context_items:
         parts.append(
             "前文末尾片段（仅供上下文对照以保持人名/术语一致，禁止修改也不要放入 corrections 返回）："
@@ -558,6 +635,55 @@ def proofread_with_api(
         cleanup_checkpoint=cleanup_checkpoint,
         validate_batch=validate_batch,
     )
+
+
+DICTATION_SYSTEM_PROMPT = (
+    "你是实时语音输入校对员。请快速修正语音识别文本中的同音错字、中英混排技术术语和明显口语重复，"
+    "结合当前输入应用场景和热词表选用最贴合语境的写法。"
+    "严格保持说话人的原意、语气与语言，不要改写意思、不要扩写、不要凭空补出未说过的内容；"
+    "不确定时保留原文。只返回 JSON 对象 {\"text\": \"<校对后的最终文本>\"}，不要输出任何额外说明。"
+)
+
+
+def build_dictation_prompt(
+    text: str,
+    *,
+    hotwords: Sequence[str] | None = None,
+    app_name: str | None = None,
+) -> str:
+    """Build the user prompt for fast single-utterance dictation post-correction."""
+    parts: list[str] = []
+    if app_name and app_name.strip():
+        parts.append(f"当前输入应用：{app_name.strip()}")
+    terms = _format_hotwords(hotwords)
+    if terms:
+        parts.append(
+            "参考热词/专有名词表（仅当读音和语境吻合时优先采用，不要凭空添加）："
+            + terms
+        )
+    parts.append("待校对语音文本：\n" + text)
+    return "\n".join(parts)
+
+
+def proofread_dictation(
+    text: str,
+    client: OpenAICompatibleClient,
+    *,
+    hotwords: Sequence[str] | None = None,
+    app_name: str | None = None,
+) -> str:
+    """Post-correct a single voice dictation utterance via an OpenAI-compatible API."""
+    cleaned_input = text.strip()
+    if not cleaned_input:
+        return ""
+    user_prompt = build_dictation_prompt(cleaned_input, hotwords=hotwords, app_name=app_name)
+    payload = client.complete_json(DICTATION_SYSTEM_PROMPT, user_prompt)
+    if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
+        raise TransientProofreadError("语音校对结果缺少 text 字段")
+    corrected = payload["text"].strip()
+    if not corrected:
+        raise TransientProofreadError("语音校对结果为空文本")
+    return corrected
 
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？!?])|(?<=…)(?!…)|(?<=[.?!])(?=\s+)")

@@ -18,6 +18,7 @@ from core.llm_proofread import (
     checked_corrections,
     load_llm_config,
     proofread_batches,
+    proofread_dictation,
     proofread_with_api,
     split_plain_text,
 )
@@ -414,6 +415,81 @@ class TestPlainTextSegmentation(unittest.TestCase):
         doc_zh = split_plain_text(raw_zh)
         self.assertEqual([item.text for item in doc_zh.items], ["等一下……", "我们继续下一句。"])
         self.assertEqual(doc_zh.render([item.text for item in doc_zh.items]), raw_zh + "\n")
+
+
+class TestDictationProofread(unittest.TestCase):
+    def test_proofread_dictation_sends_hotwords_and_app_context_and_returns_corrected_text(self) -> None:
+        recorded: list[tuple[str, dict[str, str], dict[str, object], float]] = []
+
+        def fake_post(
+            url: str,
+            headers: dict[str, str],
+            body: dict[str, object],
+            timeout: float,
+        ) -> dict[str, object]:
+            recorded.append((url, headers, body, timeout))
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": '```json\n{"text": "帮我用 Claude 检查一下 git rebase 冲突"}\n```'
+                        }
+                    }
+                ]
+            }
+
+        cfg = LLMConfig(
+            base_url="https://api.example.com/v1",
+            api_key="dict-key",
+            model="gemini-2.5-flash-lite",
+            timeout=5.0,
+        )
+        client = OpenAICompatibleClient(cfg, http_post=fake_post)
+
+        out = proofread_dictation(
+            "帮我帮我用克劳德检查一下给特瑞贝斯冲突",
+            client,
+            hotwords=["Claude", "git rebase"],
+            app_name="Ghostty",
+        )
+
+        self.assertEqual(out, "帮我用 Claude 检查一下 git rebase 冲突")
+        self.assertEqual(len(recorded), 1)
+        url, headers, body, timeout = recorded[0]
+        self.assertEqual(url, "https://api.example.com/v1/chat/completions")
+        self.assertEqual(headers["Authorization"], "Bearer dict-key")
+        self.assertEqual(timeout, 5.0)
+        self.assertEqual(body["response_format"], {"type": "json_object"})
+        system_msg = body["messages"][0]["content"]
+        user_msg = body["messages"][1]["content"]
+        self.assertIn("同音", system_msg)
+        self.assertIn("重复", system_msg)
+        self.assertIn("Ghostty", user_msg)
+        self.assertIn("Claude, git rebase", user_msg)
+        self.assertIn("帮我帮我用克劳德检查一下给特瑞贝斯冲突", user_msg)
+
+    def test_proofread_dictation_rejects_malformed_or_empty_payload_and_handles_missing_context(self) -> None:
+        cfg = LLMConfig(base_url="https://api.example.com/v1", api_key="k", model="m", timeout=5.0)
+
+        for bad_content in ('{"wrong": "abc"}', '{"text": "   "}', '{"text": 123}', "not json"):
+            client = OpenAICompatibleClient(
+                cfg,
+                http_post=lambda _u, _h, _b, _t, c=bad_content: {"choices": [{"message": {"content": c}}]},
+            )
+            with self.assertRaises(TransientProofreadError):
+                proofread_dictation("这是一段需要校对的测试语音", client)
+
+        # Without optional hotwords or app_name, prompt stays minimal and succeeds.
+        seen_prompts: list[str] = []
+
+        def ok_post(_u: str, _h: dict[str, str], body: dict[str, object], _t: float) -> dict[str, object]:
+            seen_prompts.append(str(body["messages"][1]["content"]))
+            return {"choices": [{"message": {"content": '{"text": "清理后的句子"}'}}]}
+
+        ok_client = OpenAICompatibleClient(cfg, http_post=ok_post)
+        self.assertEqual(proofread_dictation("原始测试句子", ok_client), "清理后的句子")
+        self.assertNotIn("当前输入应用", seen_prompts[0])
+        self.assertNotIn("参考热词", seen_prompts[0])
 
 
 if __name__ == "__main__":

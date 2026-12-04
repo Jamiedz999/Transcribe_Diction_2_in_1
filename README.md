@@ -48,7 +48,8 @@ cd Transcribe_Diction_2_in_1
 - **录音 / 结束**：按一下 `Fn` 开始录音，再按一下结束并自动粘贴到输入框（如果当前不在输入框，则自动复制到剪贴板）。
 - **划词加热词**：选中任意词语后按 `Fn + Shift`，直接加入热词表。
 - **自动释放内存**：闲置 30 分钟自动卸载模型，下次按 `Fn` 时边录音边重新加载。
-- **菜单栏开关**：可切换系统级「回声消除+降噪」、打开热词表与替换规则、复制上一次识别结果、查看日志。
+- **菜单栏开关**：可切换系统级「回声消除+降噪」与可选联网「大模型校对」、打开热词表与替换规则、复制上一次识别结果、查看日志。
+- **可选大模型校对**：开启后（配置同音视频转写，读取 `~/.config/qwen-dictation/llm.json` 或 `LLM_API_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`），较长语音会结合全局热词表与当前前台应用名快速修正同音字、中英混排术语和口语重复；极短词句自动跳过，断网、缺密钥或超时（默认 5 秒，可用 `dictation_timeout` 或 `LLM_DICTATION_TIMEOUT` 调整）立即回退本地清理结果。
 
 默认使用 `moona3k/mlx-qwen3-asr-1.7b-8bit`，可通过环境变量 `QWEN_DICTATION_MODEL` 覆盖。
 
@@ -95,6 +96,7 @@ Transcribe_Diction_2_in_1/
 │   └── llm_proofread.py          # 公共大模型校订模块（OpenAI 兼容 API、并发、重叠、断点续传）
 ├── dictation/
 │   ├── app.py                    # 菜单栏语音输入主程序
+│   ├── postprocess.py            # 语音输入设置持久化与可选大模型后处理流水线
 │   ├── recorder.py               # 原始录音与系统回声消除混合录音
 │   ├── requirements.txt          # 语音输入 Python 依赖
 │   └── macos/
