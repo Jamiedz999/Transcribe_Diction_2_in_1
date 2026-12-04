@@ -47,7 +47,8 @@ cd Transcribe_Diction_2_in_1
 
 - **录音 / 结束**：按一下 `Fn` 开始录音，再按一下结束并自动粘贴到输入框（如果当前不在输入框，则自动复制到剪贴板）。
 - **划词加热词**：选中任意词语后按 `Fn + Shift`，直接加入热词表。
-- **自动释放内存**：闲置 30 分钟自动卸载模型，下次按 `Fn` 时边录音边重新加载。
+- **自动释放内存**：闲置 30 分钟自动卸载模型，下次按 `Fn` 或收到本地转写请求时自动重新加载。
+- **本机共享识别服务（`127.0.0.1`）**：App 运行期间会自动开放一个仅限本机访问的轻量 HTTP 接口（默认端口 `18321`，可用 `QWEN_ASR_SERVER_PORT` 调整，或设置 `QWEN_ASR_SERVER_DISABLE=1` 关闭），让 `qwen-transcribe` 直接复用内存里已经加载好的模型，避免同时占两份显存；所有任务单线程串行排队，且实时语音输入优先于文件转写切片，互不干扰。
 - **菜单栏开关**：可切换系统级「回声消除+降噪」与可选联网「大模型校对」、打开热词表与替换规则、复制上一次识别结果、查看日志。
 - **可选大模型校对**：开启后（配置同音视频转写，读取 `~/.config/qwen-dictation/llm.json` 或 `LLM_API_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`），较长语音会结合全局热词表与当前前台应用名快速修正同音字、中英混排术语和口语重复；极短词句自动跳过，断网、缺密钥或超时（默认 5 秒，可用 `dictation_timeout` 或 `LLM_DICTATION_TIMEOUT` 调整）立即回退本地清理结果。
 
@@ -66,6 +67,9 @@ qwen-transcribe ~/Downloads/recording.m4a --no-timestamps
 
 # 关闭 Silero VAD 人声切分与跨段上下文，改用默认切分对比效果
 qwen-transcribe ~/Downloads/meeting.mp4 --no-vad
+
+# 当语音输入 App 正在运行时，默认自动探测并复用其已加载模型；如需强制本地独立加载，可加 --local
+qwen-transcribe ~/Downloads/meeting.mp4 --local
 
 # 如需忽略全局热词或跳过替换规则以保留原始模型文本
 qwen-transcribe ~/Downloads/recording.m4a --no-global-hotwords --no-replacements
@@ -97,7 +101,8 @@ Transcribe_Diction_2_in_1/
 ├── core/
 │   ├── textproc.py               # 公共文本后处理（去语气词、替换规则、纠错提取）
 │   ├── llm_proofread.py          # 公共大模型校订模块（OpenAI 兼容 API、并发、重叠、断点续传）
-│   └── vad_transcribe.py         # 本地 CPU Silero VAD 人声切分与跨段滚动上下文转写
+│   ├── vad_transcribe.py         # 本地 CPU Silero VAD 人声切分与跨段滚动上下文转写
+│   └── asr_server.py             # 仅限本机 127.0.0.1 的共享 ASR HTTP 服务、串行调度器与客户端
 ├── dictation/
 │   ├── app.py                    # 菜单栏语音输入主程序
 │   ├── postprocess.py            # 语音输入设置持久化与可选大模型后处理流水线

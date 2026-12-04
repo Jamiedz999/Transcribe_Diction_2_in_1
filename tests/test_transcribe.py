@@ -24,6 +24,7 @@ from core.textproc import (
     load_hotwords_file,
     load_replacements_file,
 )
+from core.asr_server import ASRJobCoordinator, LocalASRServer, TranscribeRequest
 from transcribe import qwen_transcribe
 
 
@@ -1072,6 +1073,339 @@ class TestVadCliIntegration(unittest.TestCase):
             warning = stderr_buf.getvalue()
             self.assertIn("Silero VAD", warning)
             self.assertIn("./install.sh transcribe", warning)
+
+
+class TestLocalServerCliIntegration(unittest.TestCase):
+    def _write_fake_engine(self, bin_dir: Path, name: str, log_path: Path, body: str) -> None:
+        script = bin_dir / name
+        script.write_text(f"#!/usr/bin/env python3\n{body}\n", encoding="utf-8")
+        script.chmod(0o755)
+
+    def test_cli_auto_detects_running_server_applies_hotwords_and_replacements_and_skips_local_engine(self) -> None:
+        seen_requests: list[TranscribeRequest] = []
+
+        def handle_transcribe(req: TranscribeRequest, coord: ASRJobCoordinator) -> dict[str, object]:
+            seen_requests.append(req)
+
+            def _infer(_model: object) -> dict[str, object]:
+                raw_text = "克劳德很强。"
+                raw_json = json.dumps(
+                    {
+                        "text": raw_text,
+                        "language": req.language or "Chinese",
+                        "segments": [{"text": "克劳德很强。", "start": 0.0, "end": 1.2}],
+                    },
+                    ensure_ascii=False,
+                )
+                return {
+                    "text": raw_text,
+                    "language": req.language or "Chinese",
+                    "segments": [{"text": "克劳德很强。", "start": 0.0, "end": 1.2}] if req.return_timestamps else None,
+                    "chunks": [{"text": raw_text, "start": 0.0, "end": 1.2, "chunk_index": 0, "language": "Chinese"}],
+                    "finish_reason": "stop",
+                    "truncated": False,
+                    "used_vad": req.use_vad,
+                    "formats": (
+                        {
+                            "json": raw_json + "\n",
+                            "txt": raw_text + "\n",
+                            "srt": "1\n00:00:00,000 --> 00:00:01,200\n克劳德很强。\n\n",
+                            "vtt": "WEBVTT\n\n00:00:00.000 --> 00:00:01.200\n克劳德很强。\n\n",
+                            "tsv": "start\tend\ttext\n0\t1200\t克劳德很强。\n",
+                        }
+                        if req.return_timestamps
+                        else {"json": raw_json + "\n"}
+                    ),
+                }
+
+            return coord.submit(_infer, priority=1).result()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            cfg = home / ".config" / "qwen-dictation"
+            cfg.mkdir(parents=True)
+            (cfg / "hotwords.txt").write_text("Claude\n", encoding="utf-8")
+            (cfg / "replacements.txt").write_text("克劳德 => Claude\n", encoding="utf-8")
+
+            discovery_file = home / ".cache" / "qwen-dictation" / "server.json"
+            audio = root / "meeting.mp3"
+            audio.write_bytes(b"fake audio")
+            out_dir = root / "out"
+
+            coordinator = ASRJobCoordinator(
+                load_model=lambda: "shared-weights",
+                unload_model=lambda: None,
+                idle_unload_sec=60.0,
+                preload_on_start=True,
+            )
+            coordinator.start()
+            server = LocalASRServer(
+                model="moona3k/mlx-qwen3-asr-1.7b-8bit",
+                coordinator=coordinator,
+                transcribe_handler=handle_transcribe,
+                port=0,
+                discovery_path=discovery_file,
+                vad_available=True,
+                diarize_available=False,
+            )
+            server.start()
+            try:
+                self.assertTrue(coordinator.wait_until_loaded(timeout=2.0))
+                # Deliberately omit mlx-qwen3-asr from PATH to prove CLI runs entirely via server.
+                env = {
+                    "HOME": str(home),
+                    "PATH": str(root / "empty-bin"),
+                }
+                with mock.patch.dict(os.environ, env, clear=True):
+                    rc = qwen_transcribe.main(
+                        [
+                            str(audio),
+                            "--language",
+                            "Chinese",
+                            "--context",
+                            "本地术语",
+                            "--output-dir",
+                            str(out_dir),
+                        ]
+                    )
+
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(seen_requests), 1)
+                req = seen_requests[0]
+                self.assertEqual(req.audio_path, audio.resolve())
+                self.assertEqual(req.language, "Chinese")
+                self.assertIn("Claude", req.context)
+                self.assertIn("本地术语", req.context)
+                self.assertTrue(req.return_timestamps)
+                self.assertTrue(req.use_vad)
+
+                # Replacements applied to txt/srt/vtt/tsv while json preserves raw model text.
+                self.assertEqual((out_dir / "meeting.txt").read_text(encoding="utf-8").strip(), "Claude很强。")
+                self.assertIn("Claude很强。", (out_dir / "meeting.srt").read_text(encoding="utf-8"))
+                self.assertIn("Claude很强。", (out_dir / "meeting.vtt").read_text(encoding="utf-8"))
+                self.assertIn("Claude很强。", (out_dir / "meeting.tsv").read_text(encoding="utf-8"))
+                raw_payload = json.loads((out_dir / "meeting.json").read_text(encoding="utf-8"))
+                self.assertEqual(raw_payload["text"], "克劳德很强。")
+
+                # --no-timestamps through server writes raw json + replaced txt cleanly.
+                out_plain = root / "out_plain"
+                with mock.patch.dict(os.environ, env, clear=True):
+                    rc_plain = qwen_transcribe.main(
+                        [
+                            str(audio),
+                            "--no-timestamps",
+                            "--output-dir",
+                            str(out_plain),
+                        ]
+                    )
+                self.assertEqual(rc_plain, 0)
+                self.assertEqual((out_plain / "meeting.txt").read_text(encoding="utf-8").strip(), "Claude很强。")
+                self.assertFalse((out_plain / "meeting.srt").exists())
+            finally:
+                server.stop()
+                coordinator.stop()
+
+    def test_local_flag_model_mismatch_moss_and_offline_server_all_use_direct_local_execution(self) -> None:
+        server_calls: list[TranscribeRequest] = []
+
+        def handle_transcribe(req: TranscribeRequest, coord: ASRJobCoordinator) -> dict[str, object]:
+            server_calls.append(req)
+            return {"text": "from-server", "language": "Chinese", "formats": {"json": '{"text":"from-server"}\n'}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir(parents=True)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            qwen_log = root / "qwen.log"
+            moss_log = root / "moss.log"
+
+            self._write_fake_engine(
+                bin_dir,
+                "mlx-qwen3-asr",
+                qwen_log,
+                """
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+with open(os.environ["QWEN_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+out = Path(args[args.index("-o") + 1])
+stem = Path(args[0]).stem
+(out / f"{stem}.json").write_text(json.dumps({"text": "from-local", "language": "Chinese"}) + "\\n", encoding="utf-8")
+if "-f" in args and args[args.index("-f") + 1] == "all":
+    (out / f"{stem}.txt").write_text("from-local\\n", encoding="utf-8")
+    (out / f"{stem}.srt").write_text("1\\n00:00:00,000 --> 00:00:01,000\\nfrom-local\\n\\n", encoding="utf-8")
+    (out / f"{stem}.vtt").write_text("WEBVTT\\n\\n00:00:00.000 --> 00:00:01.000\\nfrom-local\\n\\n", encoding="utf-8")
+    (out / f"{stem}.tsv").write_text("start\\tend\\ttext\\n0\\t1000\\tfrom-local\\n", encoding="utf-8")
+""",
+            )
+            self._write_fake_engine(
+                bin_dir,
+                "mtd-subtitle",
+                moss_log,
+                """
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+with open(os.environ["MOSS_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+out = Path(args[args.index("--out-dir") + 1])
+out.mkdir(parents=True, exist_ok=True)
+(out / "subtitle.srt").write_text("1\\n00:00:00,000 --> 00:00:01,000\\nS1: from-moss\\n\\n", encoding="utf-8")
+(out / "subtitle.txt").write_text("S1: from-moss\\n", encoding="utf-8")
+""",
+            )
+
+            discovery_file = home / ".cache" / "qwen-dictation" / "server.json"
+            audio = root / "clip.mp3"
+            audio.write_bytes(b"fake audio")
+
+            coordinator = ASRJobCoordinator(
+                load_model=lambda: "shared-weights",
+                unload_model=lambda: None,
+                idle_unload_sec=60.0,
+                preload_on_start=True,
+            )
+            coordinator.start()
+            server = LocalASRServer(
+                model="moona3k/mlx-qwen3-asr-1.7b-8bit",
+                coordinator=coordinator,
+                transcribe_handler=handle_transcribe,
+                port=0,
+                discovery_path=discovery_file,
+            )
+            server.start()
+            base_env = {
+                **os.environ,
+                "HOME": str(home),
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "QWEN_LOG": str(qwen_log),
+                "MOSS_LOG": str(moss_log),
+            }
+            try:
+                self.assertTrue(coordinator.wait_until_loaded(timeout=2.0))
+
+                # 1. --local forces direct local execution even while server is online.
+                out_local = root / "out_local"
+                with mock.patch.dict(os.environ, base_env, clear=True):
+                    rc = qwen_transcribe.main(
+                        [str(audio), "--local", "--no-vad", "--output-dir", str(out_local)]
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(server_calls, [])
+                self.assertEqual((out_local / "clip.txt").read_text(encoding="utf-8").strip(), "from-local")
+
+                # 2. Mismatched --model transparently falls back to direct local execution.
+                out_mismatch = root / "out_mismatch"
+                with mock.patch.dict(os.environ, base_env, clear=True):
+                    rc = qwen_transcribe.main(
+                        [
+                            str(audio),
+                            "--model",
+                            "Qwen/Qwen3-ASR-0.6B",
+                            "--no-vad",
+                            "--output-dir",
+                            str(out_mismatch),
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(server_calls, [])
+                self.assertEqual((out_mismatch / "clip.txt").read_text(encoding="utf-8").strip(), "from-local")
+
+                # 3. MOSS backend bypasses Qwen server completely.
+                out_moss = root / "out_moss"
+                with mock.patch.dict(os.environ, base_env, clear=True):
+                    rc = qwen_transcribe.main(
+                        [str(audio), "--backend", "moss", "--output-dir", str(out_moss)]
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(server_calls, [])
+                self.assertTrue(moss_log.is_file())
+            finally:
+                server.stop()
+                coordinator.stop()
+
+            # 4. Offline server transparently falls back to direct local execution.
+            out_offline = root / "out_offline"
+            with mock.patch.dict(os.environ, base_env, clear=True):
+                rc = qwen_transcribe.main(
+                    [str(audio), "--no-vad", "--output-dir", str(out_offline)]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual((out_offline / "clip.txt").read_text(encoding="utf-8").strip(), "from-local")
+
+    def test_server_runtime_error_falls_back_cleanly_to_local_engine(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir(parents=True)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            qwen_log = root / "qwen.log"
+            self._write_fake_engine(
+                bin_dir,
+                "mlx-qwen3-asr",
+                qwen_log,
+                """
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+with open(os.environ["QWEN_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+out = Path(args[args.index("-o") + 1])
+stem = Path(args[0]).stem
+(out / f"{stem}.json").write_text(json.dumps({"text": "fallback-ok", "language": "Chinese"}) + "\\n", encoding="utf-8")
+(out / f"{stem}.txt").write_text("fallback-ok\\n", encoding="utf-8")
+(out / f"{stem}.srt").write_text("1\\n00:00:00,000 --> 00:00:01,000\\nfallback-ok\\n\\n", encoding="utf-8")
+(out / f"{stem}.vtt").write_text("WEBVTT\\n\\n00:00:00.000 --> 00:00:01.000\\nfallback-ok\\n\\n", encoding="utf-8")
+(out / f"{stem}.tsv").write_text("start\\tend\\ttext\\n0\\t1000\\tfallback-ok\\n", encoding="utf-8")
+""",
+            )
+            discovery_file = home / ".cache" / "qwen-dictation" / "server.json"
+            audio = root / "clip.mp3"
+            audio.write_bytes(b"fake audio")
+            out_dir = root / "out"
+
+            coordinator = ASRJobCoordinator(
+                load_model=lambda: "shared-weights",
+                unload_model=lambda: None,
+                idle_unload_sec=60.0,
+                preload_on_start=False,
+            )
+            coordinator.start()
+
+            def failing_handler(_req: TranscribeRequest, _coord: ASRJobCoordinator) -> dict[str, object]:
+                raise RuntimeError("transient metal error")
+
+            server = LocalASRServer(
+                model="moona3k/mlx-qwen3-asr-1.7b-8bit",
+                coordinator=coordinator,
+                transcribe_handler=failing_handler,
+                port=0,
+                discovery_path=discovery_file,
+            )
+            server.start()
+            stderr_buf = io.StringIO()
+            try:
+                env = {
+                    **os.environ,
+                    "HOME": str(home),
+                    "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                    "QWEN_LOG": str(qwen_log),
+                }
+                with mock.patch.dict(os.environ, env, clear=True):
+                    with mock.patch("sys.stderr", stderr_buf):
+                        rc = qwen_transcribe.main([str(audio), "--no-vad", "--output-dir", str(out_dir)])
+            finally:
+                server.stop()
+                coordinator.stop()
+
+            self.assertEqual(rc, 0)
+            self.assertEqual((out_dir / "clip.txt").read_text(encoding="utf-8").strip(), "fallback-ok")
+            self.assertIn("已自动回退到本地独立运行", stderr_buf.getvalue())
 
 
 if __name__ == "__main__":

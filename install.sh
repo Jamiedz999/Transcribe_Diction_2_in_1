@@ -68,6 +68,7 @@ install_transcribe() {
   cp "$REPO_DIR/core/textproc.py" "$DICTATION_DIR/textproc.py"
   cp "$REPO_DIR/core/llm_proofread.py" "$DICTATION_DIR/llm_proofread.py"
   cp "$REPO_DIR/core/vad_transcribe.py" "$DICTATION_DIR/vad_transcribe.py"
+  cp "$REPO_DIR/core/asr_server.py" "$DICTATION_DIR/asr_server.py"
   install -m 755 "$REPO_DIR/transcribe/qwen_transcribe.py" "$BIN_DIR/qwen-transcribe"
   init_config
   echo "音视频转写已安装到: $BIN_DIR/qwen-transcribe"
@@ -91,6 +92,8 @@ install_dictation() {
   cp "$REPO_DIR/dictation/recorder.py" "$DICTATION_DIR/recorder.py"
   cp "$REPO_DIR/core/textproc.py" "$DICTATION_DIR/textproc.py"
   cp "$REPO_DIR/core/llm_proofread.py" "$DICTATION_DIR/llm_proofread.py"
+  cp "$REPO_DIR/core/vad_transcribe.py" "$DICTATION_DIR/vad_transcribe.py"
+  cp "$REPO_DIR/core/asr_server.py" "$DICTATION_DIR/asr_server.py"
   cp "$REPO_DIR/dictation/macos/launcher.c" "$DICTATION_DIR/build/launcher.c"
 
   if [[ ! -d "$DICTATION_DIR/.venv" ]]; then

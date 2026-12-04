@@ -42,6 +42,14 @@ try:
 except ImportError:
     import llm_proofread as _llm_proofread
 
+try:
+    import core.asr_server as _asr_server
+except ImportError:
+    try:
+        import asr_server as _asr_server
+    except ImportError:
+        _asr_server = None  # type: ignore[assignment]
+
 DEFAULT_QWEN_MODEL = _textproc.DEFAULT_QWEN_MODEL
 apply_replacements = _textproc.apply_replacements
 format_hotwords = _textproc.format_hotwords
@@ -59,6 +67,11 @@ load_llm_config = _llm_proofread.load_llm_config
 proofread_batches = _llm_proofread.proofread_batches
 proofread_with_api = _llm_proofread.proofread_with_api
 split_plain_text = _llm_proofread.split_plain_text
+
+LocalASRServerError = _asr_server.LocalASRServerError if _asr_server is not None else RuntimeError
+ServerHealth = _asr_server.ServerHealth if _asr_server is not None else object
+probe_local_server = _asr_server.probe_local_server if _asr_server is not None else None
+transcribe_via_server = _asr_server.transcribe_via_server if _asr_server is not None else None
 
 
 SCHEMA = {
@@ -522,6 +535,110 @@ def _run_qwen_with_vad_or_fallback(
     subprocess.run(command, check=True)
 
 
+def _format_ts_srt(seconds: float) -> str:
+    total_ms = max(0, int(round(seconds * 1000.0)))
+    hours, rem = divmod(total_ms, 3_600_000)
+    minutes, rem = divmod(rem, 60_000)
+    secs, millis = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+
+
+def _format_ts_vtt(seconds: float) -> str:
+    return _format_ts_srt(seconds).replace(",", ".")
+
+
+def _write_server_outputs(
+    payload: dict[str, object],
+    out: Path,
+    stem: str,
+    *,
+    no_timestamps: bool,
+) -> None:
+    out.mkdir(parents=True, exist_ok=True)
+    raw_formats = payload.get("formats")
+    formats = raw_formats if isinstance(raw_formats, dict) else {}
+
+    if isinstance(formats.get("json"), str):
+        (out / f"{stem}.json").write_text(formats["json"], encoding="utf-8")
+    else:
+        json_data: dict[str, object] = {
+            "text": str(payload.get("text") or ""),
+            "language": str(payload.get("language") or "unknown"),
+        }
+        for key in ("finish_reason", "truncated", "segments", "speaker_segments", "chunks"):
+            val = payload.get(key)
+            if val is not None:
+                json_data[key] = val
+        (out / f"{stem}.json").write_text(
+            json.dumps(json_data, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+    if no_timestamps:
+        return
+
+    text = str(payload.get("text") or "")
+    (out / f"{stem}.txt").write_text(
+        formats["txt"] if isinstance(formats.get("txt"), str) else text + "\n",
+        encoding="utf-8",
+    )
+
+    segments = payload.get("segments") if isinstance(payload.get("segments"), list) else []
+    if isinstance(formats.get("srt"), str):
+        (out / f"{stem}.srt").write_text(formats["srt"], encoding="utf-8")
+    elif segments:
+        lines = []
+        for idx, seg in enumerate(segments, 1):
+            start = _format_ts_srt(float(seg.get("start", 0.0)))
+            end = _format_ts_srt(float(seg.get("end", 0.0)))
+            lines.append(f"{idx}\n{start} --> {end}\n{seg.get('text', '')}\n\n")
+        (out / f"{stem}.srt").write_text("".join(lines), encoding="utf-8")
+    else:
+        (out / f"{stem}.srt").write_text("", encoding="utf-8")
+
+    if isinstance(formats.get("vtt"), str):
+        (out / f"{stem}.vtt").write_text(formats["vtt"], encoding="utf-8")
+    elif segments:
+        lines = ["WEBVTT\n\n"]
+        for seg in segments:
+            start = _format_ts_vtt(float(seg.get("start", 0.0)))
+            end = _format_ts_vtt(float(seg.get("end", 0.0)))
+            lines.append(f"{start} --> {end}\n{seg.get('text', '')}\n\n")
+        (out / f"{stem}.vtt").write_text("".join(lines), encoding="utf-8")
+    else:
+        (out / f"{stem}.vtt").write_text("WEBVTT\n\n", encoding="utf-8")
+
+    if isinstance(formats.get("tsv"), str):
+        (out / f"{stem}.tsv").write_text(formats["tsv"], encoding="utf-8")
+    else:
+        tsv_lines = ["start\tend\ttext\n"]
+        for seg in segments:
+            start_ms = int(round(float(seg.get("start", 0.0)) * 1000))
+            end_ms = int(round(float(seg.get("end", 0.0)) * 1000))
+            tsv_lines.append(f"{start_ms}\t{end_ms}\t{seg.get('text', '')}\n")
+        (out / f"{stem}.tsv").write_text("".join(tsv_lines), encoding="utf-8")
+
+
+def _select_local_server(
+    *,
+    backend: str,
+    force_local: bool,
+    server_url: str | None,
+    model_name: str,
+    diarize: bool,
+) -> ServerHealth | None:
+    if backend != "qwen" or force_local or probe_local_server is None or transcribe_via_server is None:
+        return None
+    health = probe_local_server(server_url=server_url)
+    if health is None:
+        return None
+    if health.model != model_name:
+        return None
+    if diarize and not health.diarize_available:
+        return None
+    return health
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="在现有 Qwen3-ASR MLX 流程上增加时间轴、说话人和可选 Agent 校订")
     parser.add_argument("files", nargs="+", type=Path, help="音频或视频文件")
@@ -534,6 +651,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, help="默认在源文件旁建 transcripts 文件夹")
     parser.add_argument("--no-timestamps", action="store_true", help="只写原始 TXT 和 JSON")
     parser.add_argument("--no-vad", action="store_true", help="关闭 Silero VAD 人声切分与跨段上下文，改用默认切分对比")
+    parser.add_argument("--local", action="store_true", help="强制本地独立加载模型运行，跳过正在运行的语音输入共享服务")
+    parser.add_argument("--server-url", help="可选：指定本地语音输入共享服务地址（默认自动探测 127.0.0.1）")
     parser.add_argument("--diarize", action="store_true", help="用 pyannote 区分说话人；需另装 diarize 依赖")
     parser.add_argument("--num-speakers", type=int, help="已知说话人数时指定")
     parser.add_argument("--max-new-tokens", type=int, default=8192, help="MOSS 输出 token 上限")
@@ -557,9 +676,17 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--num-speakers 需要 --diarize")
     if args.backend == "moss" and (args.no_timestamps or args.num_speakers):
         parser.error("MOSS 自带时间戳和说话人标签，不支持 --no-timestamps 或 --num-speakers")
+    requested_model = args.model or DEFAULT_QWEN_MODEL
+    active_server = _select_local_server(
+        backend=args.backend,
+        force_local=args.local,
+        server_url=args.server_url,
+        model_name=requested_model,
+        diarize=args.diarize,
+    )
     engine_name = "mtd-subtitle" if args.backend == "moss" else "mlx-qwen3-asr"
     engine = shutil.which(engine_name)
-    if not engine:
+    if not engine and active_server is None:
         parser.error(f"没有找到 {engine_name}；请先安装对应的本地模型运行程序")
     llm_config: LLMConfig | None = None
     if args.polish == "api":
@@ -637,22 +764,64 @@ def main(argv: list[str] | None = None) -> int:
         raw_json = out / f"{source.stem}.json"
         raw_srt = out / f"{source.stem}.srt"
         if args.force or not raw_txt.exists() or (not args.no_timestamps and not raw_srt.exists()):
-            print(f"转录：{source}", flush=True)
-            _run_qwen_with_vad_or_fallback(
-                engine=engine,
-                source=source,
-                out=out,
-                options=_QwenRunOptions(
-                    model_name=args.model or DEFAULT_QWEN_MODEL,
-                    language=args.language,
-                    merged_context=merged_context,
-                    no_timestamps=args.no_timestamps,
-                    diarize=args.diarize,
-                    num_speakers=args.num_speakers,
-                    replacement_rules=replacement_rules,
-                    use_vad=not args.no_vad,
-                ),
+            qwen_options = _QwenRunOptions(
+                model_name=requested_model,
+                language=args.language,
+                merged_context=merged_context,
+                no_timestamps=args.no_timestamps,
+                diarize=args.diarize,
+                num_speakers=args.num_speakers,
+                replacement_rules=replacement_rules,
+                use_vad=not args.no_vad,
             )
+            used_server = False
+            if active_server is not None:
+                print(f"转录（复用本地语音输入服务 {active_server.url}）：{source}", flush=True)
+                try:
+                    server_payload = transcribe_via_server(
+                        active_server.url,
+                        audio_path=source,
+                        model=qwen_options.model_name,
+                        language=qwen_options.language,
+                        context=qwen_options.merged_context,
+                        return_timestamps=not qwen_options.no_timestamps,
+                        use_vad=qwen_options.use_vad,
+                        diarize=qwen_options.diarize,
+                        num_speakers=qwen_options.num_speakers,
+                        replacement_rules=qwen_options.replacement_rules,
+                    )
+                except LocalASRServerError as exc:
+                    if not engine:
+                        raise RuntimeError(f"本地语音输入共享服务失败且未找到本地 {engine_name}：{exc}") from exc
+                    print(
+                        f"警告：本地语音输入共享服务不可用（{exc}），已自动回退到本地独立运行。",
+                        file=sys.stderr,
+                    )
+                    active_server = None
+                else:
+                    vad_fallback = server_payload.get("vad_fallback_reason")
+                    if vad_fallback and qwen_options.use_vad:
+                        print(
+                            f"警告：本地服务的 Silero VAD 不可用（{vad_fallback}），已自动回退到默认切分流程继续转写。",
+                            file=sys.stderr,
+                        )
+                    _write_server_outputs(
+                        server_payload,
+                        out,
+                        source.stem,
+                        no_timestamps=qwen_options.no_timestamps,
+                    )
+                    used_server = True
+
+            if not used_server:
+                assert engine is not None
+                print(f"转录：{source}", flush=True)
+                _run_qwen_with_vad_or_fallback(
+                    engine=engine,
+                    source=source,
+                    out=out,
+                    options=qwen_options,
+                )
             if args.no_timestamps:
                 payload = json.loads(raw_json.read_text(encoding="utf-8"))
                 raw_text = str(payload["text"]).rstrip()

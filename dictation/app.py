@@ -9,13 +9,15 @@
 """
 from __future__ import annotations
 
+import atexit
 from dataclasses import dataclass
 import gc
+import importlib.util
 import logging
 import os
-import queue
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -69,6 +71,17 @@ try:
     import dictation.postprocess as _postprocess
 except ImportError:
     import postprocess as _postprocess
+try:
+    import core.asr_server as _asr_server
+except ImportError:
+    import asr_server as _asr_server
+try:
+    import core.vad_transcribe as _vad_transcribe
+except ImportError:
+    try:
+        import vad_transcribe as _vad_transcribe
+    except ImportError:
+        _vad_transcribe = None
 
 AUTO_SECTION = _textproc.AUTO_SECTION
 DEFAULT_QWEN_MODEL = _textproc.DEFAULT_QWEN_MODEL
@@ -84,6 +97,14 @@ sanitize_hotword = _textproc.sanitize_hotword
 _load_settings_file = _postprocess.load_settings
 _toggle_setting = _postprocess.toggle_setting
 postprocess_utterance = _postprocess.postprocess_utterance
+
+ASRJobCoordinator = _asr_server.ASRJobCoordinator
+DEFAULT_SERVER_PORT = _asr_server.DEFAULT_SERVER_PORT
+LocalASRServer = _asr_server.LocalASRServer
+PRIORITY_DICTATION = _asr_server.PRIORITY_DICTATION
+PRIORITY_EXTERNAL = _asr_server.PRIORITY_EXTERNAL
+TranscribeRequest = _asr_server.TranscribeRequest
+default_discovery_path = _asr_server.default_discovery_path
 
 # ---------------------------------------------------------------- 配置
 MODEL = os.environ.get("QWEN_DICTATION_MODEL", DEFAULT_QWEN_MODEL)  # 1.7B 8-bit；原版用 Qwen/Qwen3-ASR-1.7B，小模型用 Qwen/Qwen3-ASR-0.6B
@@ -104,6 +125,11 @@ LEARN_CHECK_DELAY = 120  # 粘贴后多久读回输入框（或下一次按 Fn �
 PROMOTE_AT = 2  # 同一目标词或纠错组合出现几次后转正
 MAX_MANUAL_HOTWORD_LEN = 30
 READY_STATUS = "就绪（Fn 录音，选中词后 Fn+Shift 加热词）"
+SERVER_ENABLED = os.environ.get("QWEN_ASR_SERVER_DISABLE", "").strip().lower() not in {"1", "true", "yes"}
+try:
+    SERVER_PORT = int(os.environ.get("QWEN_ASR_SERVER_PORT", str(DEFAULT_SERVER_PORT)))
+except ValueError:
+    SERVER_PORT = DEFAULT_SERVER_PORT
 
 # 从 .app 启动时 PATH 只有 /usr/bin:/bin…，找不到 Homebrew 的 ffmpeg（mlx_qwen3_asr 重采样要用）
 for _p in ("/opt/homebrew/bin", "/usr/local/bin"):
@@ -435,8 +461,13 @@ class Dictation:
             on_promote_replacement=add_replacement,
             promote_at=PROMOTE_AT,
         )
-        self.jobs: queue.Queue = queue.Queue()
-        self.ready = False
+        self.coordinator = ASRJobCoordinator(
+            load_model=self._load_model,
+            unload_model=self._unload_model,
+            idle_unload_sec=IDLE_UNLOAD_SEC,
+            preload_on_start=True,
+        )
+        self.server: LocalASRServer | None = None
         self.recording = False
         self.pending = 0  # 正在排队/识别的任务数
         self.settings = load_settings()
@@ -452,6 +483,10 @@ class Dictation:
         self.fn_combo = False
         self.tap = None
         self.status_menu_item = None
+
+    @property
+    def ready(self) -> bool:
+        return self.coordinator.model_loaded
 
     # ---- 录音
     def toggle(self) -> None:
@@ -502,7 +537,7 @@ class Dictation:
         self.hud.show("rec", "录音中")
         log.info("开始录音（%s）sr=%s", rec.name, rec.sr)
         if not self.ready:
-            self.jobs.put(("warmup",))  # 边录音边加载模型
+            self.coordinator.warmup()  # 边录音边加载模型
 
         def _auto_stop() -> None:
             if self.recording and self.rec_id == rid:
@@ -527,22 +562,41 @@ class Dictation:
         app_name = frontmost_app_name()
         llm_enabled = bool(self.settings.get("llm_polish"))
         self.hud.show("busy", "识别中…" if self.ready else "加载模型并识别…")
-        self.jobs.put(_ASRJob(audio=audio, sr=sr, app_name=app_name, llm_enabled=llm_enabled))
+        job = _ASRJob(audio=audio, sr=sr, app_name=app_name, llm_enabled=llm_enabled)
+        fut = self.coordinator.submit(
+            lambda model_obj, _job=job: self._run_dictation_job(model_obj, _job),
+            priority=PRIORITY_DICTATION,
+        )
 
-    # ---- 识别（单独线程，串行执行）
-    def _load_model(self, transcribe) -> bool:
+        def _on_done(done_fut) -> None:
+            text = ""
+            try:
+                text = done_fut.result() or ""
+            except Exception:  # noqa: BLE001
+                log.exception("识别失败")
+                AppHelper.callAfter(self.hud.flash, "识别失败")
+            AppHelper.callAfter(self.on_result, text)
+
+        fut.add_done_callback(_on_done)
+
+    # ---- 识别（单独线程，串行执行，并与本地 HTTP 转写服务共享同一份模型权重）
+    def _load_model(self):
+        import mlx.core as mx
+        from mlx_qwen3_asr import transcribe
+        from mlx_qwen3_asr.load_models import _ModelHolder
+
         t0 = time.time()
         AppHelper.callAfter(self.set_status, "模型加载中…")
         try:
-            transcribe((np.zeros(16000, dtype=np.float32), 16000), model=MODEL)
+            model_obj, _ = _ModelHolder.get(MODEL, dtype=mx.float16)
+            transcribe((np.zeros(16000, dtype=np.float32), 16000), model=model_obj)
         except Exception:  # noqa: BLE001
             log.exception("模型加载失败")
             AppHelper.callAfter(self.set_status, "模型加载失败，见日志")
-            return False
-        self.ready = True
+            raise
         log.info("模型 %s 加载完成，用时 %.1fs", MODEL, time.time() - t0)
         AppHelper.callAfter(self.set_status, READY_STATUS)
-        return True
+        return model_obj
 
     def _unload_model(self) -> None:
         import mlx.core as mx
@@ -553,47 +607,160 @@ class Dictation:
         clear = getattr(mx, "clear_cache", None) or getattr(mx.metal, "clear_cache", None)
         if callable(clear):
             clear()
-        self.ready = False
         log.info("闲置 %d 分钟，已释放模型", IDLE_UNLOAD_SEC // 60)
         AppHelper.callAfter(self.set_status, "空闲，模型已释放（按 Fn 自动加载）")
 
-    def worker(self) -> None:
+    def _run_dictation_job(self, model_obj, job: _ASRJob) -> str:
         from mlx_qwen3_asr import transcribe
 
-        self._load_model(transcribe)
-        while True:
+        t = time.time()
+        hotwords_list = load_hotwords_file(HOTWORDS_FILE)
+        result = transcribe((job.audio, job.sr), model=model_obj, context=" ".join(hotwords_list))
+        raw = (result.text or "").strip()
+        log.info("识别 %.2fs 音频用时 %.2fs", len(job.audio) / job.sr, time.time() - t)
+        outcome = postprocess_utterance(
+            raw,
+            hotwords=hotwords_list,
+            replacements=load_replacements(),
+            llm_enabled=job.llm_enabled,
+            app_name=job.app_name,
+            logger=log,
+        )
+        return outcome.final_text
+
+    def _handle_server_transcribe(self, req: TranscribeRequest, coord: ASRJobCoordinator) -> dict:
+        t0 = time.time()
+        vad_fallback_reason: str | None = None
+        if req.use_vad and _vad_transcribe is not None:
             try:
-                job = self.jobs.get(timeout=IDLE_UNLOAD_SEC if self.ready else None)
-            except queue.Empty:
-                self._unload_model()
-                continue
-            if job == ("warmup",):
-                if not self.ready:
-                    self._load_model(transcribe)
-                continue
-            assert isinstance(job, _ASRJob)
-            text = ""
-            try:
-                if not self.ready:
-                    self._load_model(transcribe)
-                t = time.time()
-                hotwords_list = load_hotwords_file(HOTWORDS_FILE)
-                result = transcribe((job.audio, job.sr), model=MODEL, context=" ".join(hotwords_list))
-                raw = (result.text or "").strip()
-                log.info("识别 %.2fs 音频用时 %.2fs", len(job.audio) / job.sr, time.time() - t)
-                outcome = postprocess_utterance(
-                    raw,
-                    hotwords=hotwords_list,
-                    replacements=load_replacements(),
-                    llm_enabled=job.llm_enabled,
-                    app_name=job.app_name,
-                    logger=log,
+                payload = _vad_transcribe.run_mlx_vad_with_shared_model(
+                    req.audio_path,
+                    model=MODEL,
+                    language=req.language,
+                    hotwords_context=req.context,
+                    return_timestamps=req.return_timestamps,
+                    diarize=req.diarize,
+                    num_speakers=req.num_speakers,
+                    replacement_rules=req.replacement_rules,
+                    run_on_worker=lambda fn: coord.submit(fn, priority=PRIORITY_EXTERNAL).result(),
                 )
-                text = outcome.final_text
+                log.info("本地服务 VAD 转写 %s 完成，用时 %.2fs", req.audio_path.name, time.time() - t0)
+                return payload
+            except _vad_transcribe.VadUnavailableError as exc:
+                vad_fallback_reason = str(exc)
+                log.warning("本地服务 Silero VAD 不可用（%s），自动回退到默认切分", vad_fallback_reason)
+        elif req.use_vad:
+            vad_fallback_reason = "本地语音输入 App 未安装 vad_transcribe 模块"
+
+        def _direct_transcribe(model_obj) -> dict:
+            import mlx.core as mx
+            from mlx_qwen3_asr import transcribe
+            from mlx_qwen3_asr.writers import write_json, write_srt, write_tsv, write_txt, write_vtt
+
+            res = transcribe(
+                str(req.audio_path),
+                model=model_obj,
+                context=req.context,
+                language=req.language,
+                return_timestamps=req.return_timestamps,
+                diarize=req.diarize,
+                diarization_num_speakers=req.num_speakers,
+                return_chunks=True,
+            )
+            writers_rt = {
+                "write_json": write_json,
+                "write_txt": write_txt,
+                "write_srt": write_srt,
+                "write_vtt": write_vtt,
+                "write_tsv": write_tsv,
+            }
+            if _vad_transcribe is not None:
+                formats = _vad_transcribe.render_vad_formats(
+                    writers_rt, res, return_timestamps=req.return_timestamps
+                )
+            else:
+                formats = {}
+                with tempfile.TemporaryDirectory(prefix="qwen-asr-formats-") as tmp_dir:
+                    out = Path(tmp_dir)
+                    write_json(res, str(out / "output.json"))
+                    formats["json"] = (out / "output.json").read_text(encoding="utf-8")
+                    if req.return_timestamps:
+                        write_txt(res, str(out / "output.txt"))
+                        formats["txt"] = (out / "output.txt").read_text(encoding="utf-8")
+                        if res.segments:
+                            write_srt(res, str(out / "output.srt"))
+                            write_vtt(res, str(out / "output.vtt"))
+                            write_tsv(res, str(out / "output.tsv"))
+                            formats["srt"] = (out / "output.srt").read_text(encoding="utf-8")
+                            formats["vtt"] = (out / "output.vtt").read_text(encoding="utf-8")
+                            formats["tsv"] = (out / "output.tsv").read_text(encoding="utf-8")
+                        else:
+                            formats["srt"] = ""
+                            formats["vtt"] = "WEBVTT\n\n"
+                            formats["tsv"] = "start\tend\ttext\n"
+            gc.collect()
+            clear = getattr(mx, "clear_cache", None) or getattr(mx.metal, "clear_cache", None)
+            if callable(clear):
+                clear()
+            return {
+                "text": res.text,
+                "language": res.language,
+                "segments": res.segments,
+                "chunks": res.chunks,
+                "speaker_segments": res.speaker_segments,
+                "finish_reason": res.finish_reason,
+                "truncated": bool(res.truncated),
+                "used_vad": False,
+                "vad_fallback_reason": vad_fallback_reason,
+                "formats": formats,
+            }
+
+        payload = coord.submit(_direct_transcribe, priority=PRIORITY_EXTERNAL).result()
+        log.info("本地服务转写 %s 完成，用时 %.2fs", req.audio_path.name, time.time() - t0)
+        return payload
+
+    @staticmethod
+    def _has_module(name: str) -> bool:
+        try:
+            return importlib.util.find_spec(name) is not None
+        except (ImportError, ValueError):
+            return False
+
+    def start_services(self) -> None:
+        self.coordinator.start()
+        if not SERVER_ENABLED:
+            log.info("本地 ASR HTTP 服务已通过环境变量禁用")
+            return
+        vad_ok = _vad_transcribe is not None and self._has_module("onnxruntime")
+        diarize_ok = self._has_module("pyannote.audio")
+        try:
+            server = LocalASRServer(
+                model=MODEL,
+                coordinator=self.coordinator,
+                transcribe_handler=self._handle_server_transcribe,
+                port=SERVER_PORT,
+                fallback_ephemeral=True,
+                discovery_path=default_discovery_path(),
+                vad_available=vad_ok,
+                diarize_available=diarize_ok,
+            )
+            server.start()
+            self.server = server
+            log.info("本地共享 ASR 服务已启动：%s（VAD=%s, diarize=%s）", server.base_url, vad_ok, diarize_ok)
+        except Exception:  # noqa: BLE001
+            log.exception("启动本地共享 ASR 服务失败（不影响语音输入）")
+
+    def stop_services(self) -> None:
+        server, self.server = self.server, None
+        if server is not None:
+            try:
+                server.stop(timeout=2.0)
             except Exception:  # noqa: BLE001
-                log.exception("识别失败")
-                AppHelper.callAfter(self.hud.flash, "识别失败")
-            AppHelper.callAfter(self.on_result, text)
+                log.exception("停止本地共享 ASR 服务出错")
+        try:
+            self.coordinator.stop(timeout=2.0)
+        except Exception:  # noqa: BLE001
+            log.exception("停止 ASR 工作线程出错")
 
     def on_result(self, text: str) -> None:
         self.pending -= 1
@@ -882,6 +1049,8 @@ class MenuController(NSObject):
 
     def quit_(self, sender) -> None:
         log.info("退出")
+        if DICT is not None:
+            DICT.stop_services()
         NSApplication.sharedApplication().terminate_(None)
 
 
@@ -918,6 +1087,8 @@ def _restart_app(reason: str) -> None:
         DICT.hud.flash("重启失败，请查看日志", 2.5)
         return
     log.info("%s", reason)
+    if DICT is not None:
+        DICT.stop_services()
     # 录音驱动可能卡在关闭流程。退出进程，让系统释放麦克风。
     os._exit(0)
 
@@ -999,7 +1170,8 @@ def main() -> None:
     )
 
     DICT.install_tap()
-    threading.Thread(target=DICT.worker, daemon=True, name="asr").start()
+    DICT.start_services()
+    atexit.register(DICT.stop_services)
     if not (Quartz.CGPreflightListenEventAccess() and Quartz.CGPreflightPostEventAccess()):
         DICT.set_status("请在系统设置里授予权限")
         AppHelper.callLater(2.0, _wait_permissions_then_restart)
