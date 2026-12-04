@@ -1,14 +1,24 @@
-"""文字后处理：去语气词、套用替换规则、从用户修改中提取纠错。纯函数，便于测试。"""
+"""文字后处理：去语气词、热词清洗与替换规则、从用户修改中提取纠错与自动学习。纯 Python，便于测试。"""
 from __future__ import annotations
 
+from collections.abc import Callable
 import difflib
+import json
+import logging
+from pathlib import Path
 import re
+import time
+import unicodedata
 
 from pypinyin import lazy_pinyin
+
+log = logging.getLogger("qwen-dictation")
 
 _CJK = "一-鿿"
 _ZH_PUNCT = "，。？！；：、"
 _SEP = rf"[{_ZH_PUNCT},.?!;:\s]"
+AUTO_SECTION = "# ===== 自动学习 / Fn+Shift 添加 ====="
+_EXTRA_STRIP_CHARS = frozenset("`~<>|\u200b\u200c\u200d\ufeff")
 
 # ---------------------------------------------------------------- 1. 去语气词
 
@@ -46,16 +56,111 @@ def clean_fillers(text: str) -> str:
 
 def _tidy_punct(text: str) -> str:
     text = re.sub(r"[ \t]+", " ", text)
+    # 语气词被删后留下的孤立句号（如 "Hello. Uh. Next." → "Hello. . Next."），保留 "..." 省略号
+    text = re.sub(r"([。？！.?!；;：:])\s+[。.](?!\.)", r"\1", text)
     text = re.sub(r"\s+([，。？！；：、,.?!;:])", r"\1", text)
     for _ in range(3):
-        text = re.sub(r"([，,、])\s*[，,、]", r"\1", text)
-    text = re.sub(r"[，,、]\s*([。？！.?!；;])", r"\1", text)
+        text = re.sub(r"([，,、])\s*[，,、]+", r"\1", text)
+        # 句末标点/分号/冒号后紧跟逗号/顿号：保留前者（如 "？，" → "？"、"., " → ". "），避免误伤 "e.g.,"
+        text = re.sub(r"(?<!\.[A-Za-z])([。？！.?!；;：:])\s*[，,、]+", r"\1", text)
+        # 逗号/顿号后紧跟句末标点或分号：保留后者（如 "，。" → "。"）
+        text = re.sub(r"[，,、]+\s*([。？！.?!；;])", r"\1", text)
+        # 问号/感叹号后紧跟孤立句号（如 "Really? Um, um. Next." → "Really?. Next."）
+        text = re.sub(r"([?!？！])\s*[。.](?!\.)", r"\1", text)
+        # 中文句末标点/分号/冒号后紧跟多余中文句号（如 "好的。嗯。继续" → "好的。。继续"）
+        text = re.sub(r"([。？！；：])\s*。+", r"\1", text)
     text = re.sub(r"^[\s，,、。.；;：:]+", "", text)
     text = re.sub(r"[，,、]\s*$", "", text)
     return text.strip()
 
 
-# ---------------------------------------------------------------- 2. 替换规则
+# ---------------------------------------------------------------- 2. 热词与替换规则
+
+
+def _is_edge_junk(ch: str) -> bool:
+    return ch.isspace() or ch in _EXTRA_STRIP_CHARS or unicodedata.category(ch).startswith("P")
+
+
+def sanitize_hotword(term: str) -> str:
+    """去掉热词首尾空白与标点；含换行或清理后为空时返回空字符串。"""
+    if not term:
+        return ""
+    start = 0
+    end = len(term)
+    while start < end and _is_edge_junk(term[start]):
+        start += 1
+    while end > start and _is_edge_junk(term[end - 1]):
+        end -= 1
+    cleaned = term[start:end]
+    if not cleaned or "\n" in cleaned or "\r" in cleaned:
+        return ""
+    return cleaned
+
+
+def parse_hotwords(lines: list[str]) -> list[str]:
+    terms: list[str] = []
+    for ln in lines:
+        s = ln.strip()
+        if s and not s.startswith("#"):
+            terms.append(s)
+    return terms
+
+
+def has_hotword(term: str, existing: list[str]) -> bool:
+    cleaned = sanitize_hotword(term)
+    if not cleaned:
+        return False
+    needle = cleaned.casefold()
+    for item in existing:
+        norm = sanitize_hotword(item)
+        if norm and norm.casefold() == needle:
+            return True
+    return False
+
+
+def add_hotword_to_file(path: Path, term: str, auto_section: str = AUTO_SECTION) -> bool:
+    """清理后把热词追加到热词表末尾；无效或已存在（忽略大小写）则返回 False。"""
+    cleaned = sanitize_hotword(term)
+    if not cleaned:
+        return False
+    path = Path(path)
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    if has_hotword(cleaned, parse_hotwords(text.splitlines())):
+        return False
+    if auto_section not in text:
+        prefix = text.rstrip("\n")
+        text = f"{prefix}\n\n{auto_section}\n" if prefix else f"{auto_section}\n"
+    elif text and not text.endswith("\n"):
+        text += "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text + cleaned + "\n", encoding="utf-8")
+    return True
+
+
+def add_replacement_to_file(path: Path, wrong: str, right: str) -> bool:
+    """把替换规则追加到规则文件末尾；无效或已存在则返回 False。"""
+    wrong = wrong.strip()
+    right = right.strip()
+    if (
+        not wrong
+        or not right
+        or wrong == right
+        or "\n" in wrong
+        or "\r" in wrong
+        or "\n" in right
+        or "\r" in right
+    ):
+        return False
+    path = Path(path)
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    if (wrong, right) in parse_replacements(text.splitlines()):
+        return False
+    if text and not text.endswith("\n"):
+        text += "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text + f"{wrong} => {right}\n", encoding="utf-8")
+    return True
+
 
 def parse_replacements(lines: list[str]) -> list[tuple[str, str]]:
     rules = []
@@ -158,3 +263,125 @@ def extract_corrections(pasted: str, edited: str) -> list[tuple[str, str]]:
             continue  # 只是标点/空格变化
         out.append((wrong, right))
     return out
+
+
+# ---------------------------------------------------------------- 4. 自动学习
+
+
+class Learner:
+    """记录纠错候选：目标词累计达到 promote_at 次即加入热词，同一 (错, 对) 达到 promote_at 次加入替换规则。"""
+
+    def __init__(
+        self,
+        learned_file: Path,
+        on_promote_hotword: Callable[[str], bool],
+        on_promote_replacement: Callable[[str, str], bool],
+        promote_at: int = 2,
+    ) -> None:
+        self.learned_file = Path(learned_file)
+        self.on_promote_hotword = on_promote_hotword
+        self.on_promote_replacement = on_promote_replacement
+        self.promote_at = promote_at
+        self.data = self._load()
+
+    def _load(self) -> dict:
+        try:
+            raw = json.loads(self.learned_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = {}
+        if not isinstance(raw, dict):
+            raw = {}
+        candidates = raw.get("candidates")
+        if not isinstance(candidates, dict):
+            candidates = {}
+        targets = raw.get("targets")
+        if not isinstance(targets, dict):
+            targets = self._rebuild_targets(candidates)
+        return {"candidates": candidates, "targets": targets}
+
+    @staticmethod
+    def _rebuild_targets(candidates: dict) -> dict:
+        targets: dict[str, dict] = {}
+        for entry in candidates.values():
+            if not isinstance(entry, dict):
+                continue
+            term = sanitize_hotword(str(entry.get("right", "")))
+            if not term:
+                continue
+            tkey = term.casefold()
+            t = targets.setdefault(
+                tkey,
+                {"term": term, "count": 0, "wrongs": [], "promoted": False},
+            )
+            t["term"] = term
+            t["count"] += int(entry.get("count", 0))
+            wrong = sanitize_hotword(str(entry.get("wrong", "")))
+            if wrong and wrong not in t["wrongs"]:
+                t["wrongs"].append(wrong)
+            if entry.get("promoted"):
+                t["promoted"] = True
+            last_seen = entry.get("last_seen")
+            if isinstance(last_seen, str) and last_seen > t.get("last_seen", ""):
+                t["last_seen"] = last_seen
+        return targets
+
+    def _save(self) -> None:
+        self.learned_file.parent.mkdir(parents=True, exist_ok=True)
+        self.learned_file.write_text(
+            json.dumps(self.data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    def observe(self, wrong: str, right: str) -> bool:
+        clean_wrong = sanitize_hotword(wrong)
+        clean_right = sanitize_hotword(right)
+        if not clean_wrong or not clean_right or clean_wrong == clean_right:
+            return False
+
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        pair_key = f"{clean_wrong}\t{clean_right}"
+        pair = self.data["candidates"].setdefault(
+            pair_key,
+            {"wrong": clean_wrong, "right": clean_right, "count": 0},
+        )
+        pair["count"] += 1
+        pair["last_seen"] = now
+
+        target_key = clean_right.casefold()
+        target = self.data["targets"].setdefault(
+            target_key,
+            {"term": clean_right, "count": 0, "wrongs": []},
+        )
+        target["term"] = clean_right
+        target["count"] += 1
+        if clean_wrong not in target["wrongs"]:
+            target["wrongs"].append(clean_wrong)
+        target["last_seen"] = now
+
+        promoted_hotword = False
+        if target["count"] >= self.promote_at and not target.get("promoted"):
+            target["promoted"] = True
+            promoted_hotword = bool(self.on_promote_hotword(clean_right))
+
+        promoted_replacement = False
+        if pair["count"] >= self.promote_at and not pair.get("promoted"):
+            pair["promoted"] = True
+            promoted_replacement = bool(self.on_promote_replacement(clean_wrong, clean_right))
+
+        self._save()
+        promoted = promoted_hotword or promoted_replacement
+        status_parts = []
+        if promoted_hotword:
+            status_parts.append("热词已转正")
+        if promoted_replacement:
+            status_parts.append("替换规则已转正")
+        suffix = f"→ {'、'.join(status_parts)}" if status_parts else ""
+        log.info(
+            "纠错候选 %s => %s（组合第 %d 次，目标词第 %d 次）%s",
+            clean_wrong,
+            clean_right,
+            pair["count"],
+            target["count"],
+            suffix,
+        )
+        return promoted
