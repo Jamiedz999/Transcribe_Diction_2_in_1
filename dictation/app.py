@@ -62,9 +62,31 @@ from PyObjCTools import AppHelper
 
 from recorder import HybridRecorder, RawRecorder, release_warm_vp
 try:
-    from core.textproc import apply_replacements, clean_fillers, extract_corrections, parse_replacements
+    from core.textproc import (
+        AUTO_SECTION,
+        Learner,
+        add_hotword_to_file,
+        add_replacement_to_file,
+        apply_replacements,
+        clean_fillers,
+        extract_corrections,
+        parse_hotwords,
+        parse_replacements,
+        sanitize_hotword,
+    )
 except ImportError:
-    from textproc import apply_replacements, clean_fillers, extract_corrections, parse_replacements
+    from textproc import (
+        AUTO_SECTION,
+        Learner,
+        add_hotword_to_file,
+        add_replacement_to_file,
+        apply_replacements,
+        clean_fillers,
+        extract_corrections,
+        parse_hotwords,
+        parse_replacements,
+        sanitize_hotword,
+    )
 
 # ---------------------------------------------------------------- 配置
 MODEL = os.environ.get("QWEN_DICTATION_MODEL", "moona3k/mlx-qwen3-asr-1.7b-8bit")  # 1.7B 8-bit；原版用 Qwen/Qwen3-ASR-1.7B，小模型用 Qwen/Qwen3-ASR-0.6B
@@ -83,9 +105,8 @@ MAX_RECORD_SEC = 600  # 忘记停止时 10 分钟自动结束
 CLIPBOARD_RESTORE_DELAY = 1.0
 IDLE_UNLOAD_SEC = 30 * 60  # 闲置多久释放模型
 LEARN_CHECK_DELAY = 120  # 粘贴后多久读回输入框（或下一次按 Fn 时，取先到者）
-PROMOTE_AT = 2  # 同一纠错出现几次后转正
+PROMOTE_AT = 2  # 同一目标词或纠错组合出现几次后转正
 MAX_MANUAL_HOTWORD_LEN = 30
-AUTO_SECTION = "# ===== 自动学习 / Fn+Shift 添加 ====="
 READY_STATUS = "就绪（Fn 录音，选中词后 Fn+Shift 加热词）"
 
 # 从 .app 启动时 PATH 只有 /usr/bin:/bin…，找不到 Homebrew 的 ffmpeg（mlx_qwen3_asr 重采样要用）
@@ -140,7 +161,7 @@ def _hotword_terms() -> list[str]:
         lines = HOTWORDS_FILE.read_text(encoding="utf-8").splitlines()
     except OSError:
         return []
-    return [ln.strip() for ln in lines if ln.strip() and not ln.strip().startswith("#")]
+    return parse_hotwords(lines)
 
 
 def load_hotwords() -> str:
@@ -155,55 +176,21 @@ def load_replacements() -> list[tuple[str, str]]:
 
 
 def add_hotword(term: str) -> bool:
-    """把词加到热词表的“自动学习”段落末尾。已存在则返回 False。"""
-    term = term.strip()
-    if not term or term in _hotword_terms():
+    """把清理后的词加到热词表的“自动学习”段落末尾。无效或已存在（忽略大小写）则返回 False。"""
+    cleaned = sanitize_hotword(term)
+    if not cleaned:
         return False
-    text = HOTWORDS_FILE.read_text(encoding="utf-8") if HOTWORDS_FILE.exists() else ""
-    if AUTO_SECTION not in text:
-        text = text.rstrip("\n") + f"\n\n{AUTO_SECTION}\n"
-    if not text.endswith("\n"):
-        text += "\n"
-    HOTWORDS_FILE.write_text(text + term + "\n", encoding="utf-8")
-    log.info("加入热词：%s", term)
-    return True
+    added = add_hotword_to_file(HOTWORDS_FILE, cleaned, auto_section=AUTO_SECTION)
+    if added:
+        log.info("加入热词：%s", cleaned)
+    return added
 
 
-def add_replacement(wrong: str, right: str) -> None:
-    if (wrong, right) in load_replacements():
-        return
-    text = REPLACEMENTS_FILE.read_text(encoding="utf-8") if REPLACEMENTS_FILE.exists() else ""
-    if text and not text.endswith("\n"):
-        text += "\n"
-    REPLACEMENTS_FILE.write_text(text + f"{wrong} => {right}\n", encoding="utf-8")
-    log.info("加入替换规则：%s => %s", wrong, right)
-
-
-class Learner:
-    """记录纠错候选；同一纠错出现 PROMOTE_AT 次后加入热词和替换规则。"""
-
-    def __init__(self) -> None:
-        try:
-            self.data = json.loads(LEARNED_FILE.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            self.data = {"candidates": {}}
-
-    def _save(self) -> None:
-        LEARNED_FILE.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    def observe(self, wrong: str, right: str) -> bool:
-        key = f"{wrong}\t{right}"
-        c = self.data["candidates"].setdefault(key, {"wrong": wrong, "right": right, "count": 0})
-        c["count"] += 1
-        c["last_seen"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        promoted = c["count"] >= PROMOTE_AT and not c.get("promoted")
-        if promoted:
-            c["promoted"] = True
-            add_hotword(right)
-            add_replacement(wrong, right)
-        self._save()
-        log.info("纠错候选 %s => %s（第 %d 次）%s", wrong, right, c["count"], "→ 已转正" if promoted else "")
-        return promoted
+def add_replacement(wrong: str, right: str) -> bool:
+    added = add_replacement_to_file(REPLACEMENTS_FILE, wrong, right)
+    if added:
+        log.info("加入替换规则：%s => %s", wrong.strip(), right.strip())
+    return added
 
 
 # ---------------------------------------------------------------- 辅助功能接口（读输入框）
@@ -447,7 +434,12 @@ class HUD:
 class Dictation:
     def __init__(self) -> None:
         self.hud = HUD()
-        self.learner = Learner()
+        self.learner = Learner(
+            LEARNED_FILE,
+            on_promote_hotword=add_hotword,
+            on_promote_replacement=add_replacement,
+            promote_at=PROMOTE_AT,
+        )
         self.jobs: queue.Queue = queue.Queue()
         self.ready = False
         self.recording = False
@@ -686,7 +678,12 @@ class Dictation:
             return
         corrections = extract_corrections(rec["pasted"], edited)
         log.info("检测到修改：%r → %r；纠错候选：%s", rec["pasted"], edited, corrections or "无")
-        learned = [right for wrong, right in corrections if self.learner.observe(wrong, right)]
+        learned: list[str] = []
+        for wrong, right in corrections:
+            if self.learner.observe(wrong, right):
+                term = sanitize_hotword(right)
+                if term and term not in learned:
+                    learned.append(term)
         if learned and not self.recording and self.pending == 0:
             self.hud.flash("已学会：" + "、".join(learned), 2.5, mode="ok")
 
@@ -704,8 +701,8 @@ class Dictation:
             copy_selection(self._finish_add_hotword)
 
     def _finish_add_hotword(self, text: str | None) -> None:
-        term = (text or "").strip()
-        if not term or "\n" in term or len(term) > MAX_MANUAL_HOTWORD_LEN:
+        term = sanitize_hotword(text or "")
+        if not term or len(term) > MAX_MANUAL_HOTWORD_LEN:
             self.hud.flash(f"请先选中一个词（{MAX_MANUAL_HOTWORD_LEN} 字以内）", 2.2)
             return
         if add_hotword(term):
