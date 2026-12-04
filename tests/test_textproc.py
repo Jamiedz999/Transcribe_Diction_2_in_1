@@ -2,16 +2,24 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 from core.textproc import (
     AUTO_SECTION,
+    DEFAULT_QWEN_MODEL,
     Learner,
     add_hotword_to_file,
     add_replacement_to_file,
     clean_fillers,
+    default_config_dir,
+    format_hotwords,
+    load_hotwords_file,
+    load_replacements_file,
+    merge_hotwords,
     parse_hotwords,
     parse_replacements,
     sanitize_hotword,
@@ -217,6 +225,50 @@ class TestLearnerPromotion(unittest.TestCase):
             # Reload from disk and verify already-promoted target doesn't re-promote.
             reloaded, _, _, _ = self._make_learner(root)
             self.assertFalse(reloaded.observe("Clawd", "Claude"))
+
+
+class TestSharedConfigAndHotwordMerge(unittest.TestCase):
+    def test_default_qwen_model_matches_8bit_variant(self) -> None:
+        self.assertEqual(DEFAULT_QWEN_MODEL, "moona3k/mlx-qwen3-asr-1.7b-8bit")
+
+    def test_load_shared_config_files_reads_home_config_and_handles_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            cfg = fake_home / ".config" / "qwen-dictation"
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+                self.assertEqual(default_config_dir(), cfg)
+                self.assertEqual(load_hotwords_file(), [])
+                self.assertEqual(load_replacements_file(), [])
+
+                cfg.mkdir(parents=True)
+                (cfg / "hotwords.txt").write_text(
+                    "# comment\nClaude Code\n千问\n",
+                    encoding="utf-8",
+                )
+                (cfg / "replacements.txt").write_text(
+                    "# comment\n克劳德 => Claude\n",
+                    encoding="utf-8",
+                )
+
+                self.assertEqual(load_hotwords_file(), ["Claude Code", "千问"])
+                self.assertEqual(load_replacements_file(), [("克劳德", "Claude")])
+
+    def test_merge_hotwords_deduplicates_case_insensitively_and_preserves_multiword_terms(self) -> None:
+        global_terms = ["Claude Code", "Qwen", "千问"]
+
+        # Comma-separated context preserves multi-word phrases and drops duplicates
+        merged_csv = merge_hotwords(global_terms, "qwen, AI Agent, claude code，MCP")
+        self.assertEqual(merged_csv, ["Claude Code", "Qwen", "千问", "AI Agent", "MCP"])
+        self.assertEqual(format_hotwords(merged_csv), "Claude Code, Qwen, 千问, AI Agent, MCP")
+
+        # Space-separated context splits terms and deduplicates without breaking known multi-word terms
+        merged_space = merge_hotwords(global_terms, "claude code QWEN OpenAI 术语A")
+        self.assertEqual(merged_space, ["Claude Code", "Qwen", "千问", "OpenAI", "术语A"])
+
+        # Empty or global-only cases
+        self.assertEqual(merge_hotwords([], "  OpenAI,  claude! "), ["OpenAI", "claude"])
+        self.assertEqual(merge_hotwords([], None), [])
+        self.assertEqual(format_hotwords([]), "")
 
 
 if __name__ == "__main__":

@@ -62,35 +62,26 @@ from PyObjCTools import AppHelper
 
 from recorder import HybridRecorder, RawRecorder, release_warm_vp
 try:
-    from core.textproc import (
-        AUTO_SECTION,
-        Learner,
-        add_hotword_to_file,
-        add_replacement_to_file,
-        apply_replacements,
-        clean_fillers,
-        extract_corrections,
-        parse_hotwords,
-        parse_replacements,
-        sanitize_hotword,
-    )
+    import core.textproc as _textproc
 except ImportError:
-    from textproc import (
-        AUTO_SECTION,
-        Learner,
-        add_hotword_to_file,
-        add_replacement_to_file,
-        apply_replacements,
-        clean_fillers,
-        extract_corrections,
-        parse_hotwords,
-        parse_replacements,
-        sanitize_hotword,
-    )
+    import textproc as _textproc
+
+AUTO_SECTION = _textproc.AUTO_SECTION
+DEFAULT_QWEN_MODEL = _textproc.DEFAULT_QWEN_MODEL
+Learner = _textproc.Learner
+add_hotword_to_file = _textproc.add_hotword_to_file
+add_replacement_to_file = _textproc.add_replacement_to_file
+apply_replacements = _textproc.apply_replacements
+clean_fillers = _textproc.clean_fillers
+default_config_dir = _textproc.default_config_dir
+extract_corrections = _textproc.extract_corrections
+load_hotwords_file = _textproc.load_hotwords_file
+load_replacements_file = _textproc.load_replacements_file
+sanitize_hotword = _textproc.sanitize_hotword
 
 # ---------------------------------------------------------------- 配置
-MODEL = os.environ.get("QWEN_DICTATION_MODEL", "moona3k/mlx-qwen3-asr-1.7b-8bit")  # 1.7B 8-bit；原版用 Qwen/Qwen3-ASR-1.7B，小模型用 Qwen/Qwen3-ASR-0.6B
-CONFIG_DIR = Path.home() / ".config" / "qwen-dictation"
+MODEL = os.environ.get("QWEN_DICTATION_MODEL", DEFAULT_QWEN_MODEL)  # 1.7B 8-bit；原版用 Qwen/Qwen3-ASR-1.7B，小模型用 Qwen/Qwen3-ASR-0.6B
+CONFIG_DIR = default_config_dir()
 HOTWORDS_FILE = CONFIG_DIR / "hotwords.txt"
 REPLACEMENTS_FILE = CONFIG_DIR / "replacements.txt"
 LEARNED_FILE = CONFIG_DIR / "learned.json"
@@ -156,23 +147,12 @@ def ensure_config_files() -> None:
         )
 
 
-def _hotword_terms() -> list[str]:
-    try:
-        lines = HOTWORDS_FILE.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return []
-    return parse_hotwords(lines)
-
-
 def load_hotwords() -> str:
-    return " ".join(_hotword_terms())
+    return " ".join(load_hotwords_file(HOTWORDS_FILE))
 
 
 def load_replacements() -> list[tuple[str, str]]:
-    try:
-        return parse_replacements(REPLACEMENTS_FILE.read_text(encoding="utf-8").splitlines())
-    except OSError:
-        return []
+    return load_replacements_file(REPLACEMENTS_FILE)
 
 
 def add_hotword(term: str) -> bool:

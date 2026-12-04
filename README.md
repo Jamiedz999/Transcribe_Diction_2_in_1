@@ -54,14 +54,17 @@ cd Transcribe_Diction_2_in_1
 
 ### 2. 音视频转写（`qwen-transcribe`）
 
-输出到素材旁的 `transcripts/`（默认含 TXT / JSON / SRT / VTT / TSV）：
+默认使用 `moona3k/mlx-qwen3-asr-1.7b-8bit`（与语音输入共用同一 8-bit 轻量模型，可用 `--model` 覆盖），自动读取全局热词表（`~/.config/qwen-dictation/hotwords.txt`）与替换规则（`~/.config/qwen-dictation/replacements.txt`），输出到素材旁的 `transcripts/`（默认含 TXT / JSON / SRT / VTT / TSV）：
 
 ```bash
-# 带语言提示与热词，生成带时间轴的转写结果
+# 自动加载全局热词与替换规则；--context 可额外补充本次术语（自动去重合并）
 qwen-transcribe ~/Downloads/meeting.mp4 --language Chinese --context "术语1 术语2"
 
 # 只生成纯文本与 JSON（不跑时间轴对齐，速度更快）
 qwen-transcribe ~/Downloads/recording.m4a --no-timestamps
+
+# 如需忽略全局热词或跳过替换规则以保留原始模型文本
+qwen-transcribe ~/Downloads/recording.m4a --no-global-hotwords --no-replacements
 
 # 使用 Codex 对 SRT 做校订（不改原文，单独生成 .reviewed.txt / .reviewed.srt / .reviewed.changes.json）
 qwen-transcribe ~/Downloads/meeting.mp4 --language Chinese --polish codex
