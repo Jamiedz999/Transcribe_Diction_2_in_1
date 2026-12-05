@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import http.server
+import importlib.util
 import io
 import json
 import logging
@@ -24,6 +25,8 @@ from dictation.postprocess import (
     save_settings,
     toggle_setting,
 )
+
+_HAS_PYPINYIN = importlib.util.find_spec("pypinyin") is not None
 
 
 class TestDictationSettings(unittest.TestCase):
@@ -373,7 +376,9 @@ class TestDictationPostprocessPipeline(unittest.TestCase):
                     (
                         "import postprocess; "
                         "r = postprocess.postprocess_utterance('嗯，你好世界', llm_enabled=False); "
-                        "assert r.final_text == '你好世界', r"
+                        "assert r.final_text == '你好世界', r; "
+                        "r2 = postprocess.postprocess_utterance('嗯，一百五十二', llm_enabled=False); "
+                        "assert r2.final_text == '152', r2"
                     ),
                 ],
                 cwd=str(install_dir),
@@ -707,7 +712,7 @@ class TestDictationProfileSwitchingAndMenu(unittest.TestCase):
                 client_factory=make_client,
             )
             self.assertFalse(r3.used_llm)
-            self.assertEqual(r3.final_text, "第三条需要校对的长语音句子")
+            self.assertEqual(r3.final_text, "第3条需要校对的长语音句子")
             self.assertIn("removed-model", r3.fallback_reason or "")
 
     def test_build_profile_menu_entries_covers_all_config_states_and_standalone_imports(self) -> None:
@@ -1115,9 +1120,159 @@ class TestDictationLLMConnectionReuse(unittest.TestCase):
                 client_factory=factory,
             )
             self.assertFalse(r2.used_llm)
-            self.assertEqual(r2.final_text, "第二句配置损坏后的长语音测试")
+            self.assertEqual(r2.final_text, "第2句配置损坏后的长语音测试")
             self.assertTrue(r2.fallback_reason)
             self.assertEqual(closed_clients, [created_clients[0]])
+
+
+class TestDictationChineseNumberNormalization(unittest.TestCase):
+    def test_short_utterances_normalize_locally_offline_and_when_llm_skips_short_text(self) -> None:
+        cases = [
+            ("十五", "15"),
+            ("一百五十二", "152"),
+            ("嗯，三百二十七。", "327。"),
+            ("百分之十五", "15%"),
+            ("三点一四", "3.14"),
+            ("二零二六年", "2026年"),
+            ("第十五", "第15"),
+            ("五分钟", "5分钟"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(mode="offline", raw=raw):
+                res = postprocess_utterance(raw, llm_enabled=False)
+                self.assertEqual(res.cleaned_text, expected)
+                self.assertEqual(res.final_text, expected)
+                self.assertFalse(res.used_llm)
+                self.assertEqual(res.skipped_reason, "disabled")
+
+            with self.subTest(mode="llm_short_skip", raw=raw):
+                res = postprocess_utterance(raw, llm_enabled=True)
+                self.assertEqual(res.cleaned_text, expected)
+                self.assertEqual(res.final_text, expected)
+                self.assertFalse(res.used_llm)
+                self.assertEqual(res.skipped_reason, "too_short")
+
+    def test_user_replacement_rules_run_after_number_normalization_and_always_win(self) -> None:
+        # User can override normalized Arabic digits back to Chinese or custom formatting.
+        override_back = postprocess_utterance(
+            "嗯，一共十五个",
+            replacements=[("15", "十五")],
+            llm_enabled=False,
+        )
+        self.assertEqual(override_back.final_text, "一共十五个")
+
+        custom_format = postprocess_utterance(
+            "预算三万五千",
+            replacements=[("35000", "35k")],
+            llm_enabled=False,
+        )
+        self.assertEqual(custom_format.final_text, "预算35k")
+
+        # Non-overlapping replacements compose cleanly with fillers, numbers, and protected idioms.
+        combined = postprocess_utterance(
+            "嗯，克劳德在二零二六年十分稳定，只需要五分钟就能处理一百五十二条记录。",
+            replacements=[("克劳德", "Claude")],
+            llm_enabled=False,
+        )
+        self.assertEqual(
+            combined.final_text,
+            "Claude在2026年十分稳定，只需要5分钟就能处理152条记录。",
+        )
+
+    def test_normalized_output_preserves_punctuation_cleanup_and_learner_promotion(self) -> None:
+        from core.textproc import Learner, add_hotword_to_file, add_replacement_to_file, parse_replacements
+
+        res = postprocess_utterance(
+            "好的。嗯，克劳德等五分钟再看一百五十二条。",
+            llm_enabled=False,
+        )
+        self.assertEqual(res.final_text, "好的。克劳德等5分钟再看152条。")
+
+        # Auto-learning promotion still works cleanly alongside normalized numbers.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hotwords_file = root / "hotwords.txt"
+            replacements_file = root / "replacements.txt"
+            learner = Learner(
+                learned_file=root / "learned.json",
+                on_promote_hotword=lambda term: add_hotword_to_file(hotwords_file, term),
+                on_promote_replacement=lambda w, r: add_replacement_to_file(replacements_file, w, r),
+                promote_at=2,
+            )
+            self.assertFalse(learner.observe("克劳德", "Claude"))
+            self.assertTrue(learner.observe("克劳德", "Claude"))
+            learned_rules = parse_replacements(replacements_file.read_text(encoding="utf-8").splitlines())
+            after_learn = postprocess_utterance(
+                "好的。嗯，克劳德等五分钟再看一百五十二条。",
+                replacements=learned_rules,
+                llm_enabled=False,
+            )
+            self.assertEqual(after_learn.final_text, "好的。Claude等5分钟再看152条。")
+
+    @unittest.skipUnless(_HAS_PYPINYIN, "pypinyin not installed in this interpreter")
+    def test_extract_corrections_works_next_to_normalized_numbers(self) -> None:
+        from core.textproc import extract_corrections
+
+        res = postprocess_utterance(
+            "好的。嗯，克劳德等五分钟再看一百五十二条。",
+            llm_enabled=False,
+        )
+        self.assertEqual(res.final_text, "好的。克劳德等5分钟再看152条。")
+        corrections = extract_corrections(
+            res.final_text,
+            "好的。Claude等5分钟再看152条。",
+        )
+        self.assertEqual(corrections, [("克劳德", "Claude")])
+
+    def test_llm_receives_locally_normalized_text_for_longer_utterances(self) -> None:
+        seen_user_prompts: list[str] = []
+
+        def make_client(cfg: LLMConfig) -> OpenAICompatibleClient:
+            def fake_post(
+                _url: str,
+                _headers: dict[str, str],
+                body: dict[str, object],
+                _timeout: float,
+            ) -> dict[str, object]:
+                messages = body["messages"]
+                assert isinstance(messages, list)
+                seen_user_prompts.append(str(messages[1]["content"]))
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {"text": "我们在2026年需要5分钟处理327条记录，十分顺利。"},
+                                    ensure_ascii=False,
+                                )
+                            }
+                        }
+                    ]
+                }
+
+            return OpenAICompatibleClient(cfg, http_post=fake_post)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "llm.json"
+            cfg_file.write_text(
+                json.dumps({"base_url": "https://api.example.com/v1", "api_key": "k", "model": "m"}),
+                encoding="utf-8",
+            )
+            res = postprocess_utterance(
+                "嗯，我们在二零二六年需要五分钟处理三百二十七条记录，十分顺利。",
+                llm_enabled=True,
+                config_path=cfg_file,
+                env={},
+                client_factory=make_client,
+            )
+            self.assertTrue(res.used_llm)
+            self.assertEqual(res.cleaned_text, "我们在2026年需要5分钟处理327条记录，十分顺利。")
+            self.assertEqual(res.final_text, "我们在2026年需要5分钟处理327条记录，十分顺利。")
+            self.assertEqual(len(seen_user_prompts), 1)
+            self.assertIn("2026年", seen_user_prompts[0])
+            self.assertIn("5分钟", seen_user_prompts[0])
+            self.assertIn("327条", seen_user_prompts[0])
+            self.assertIn("十分顺利", seen_user_prompts[0])
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ from core.textproc import (
     load_hotwords_file,
     load_replacements_file,
     merge_hotwords,
+    normalize_chinese_numbers,
     parse_hotwords,
     parse_replacements,
     sanitize_hotword,
@@ -269,6 +270,277 @@ class TestSharedConfigAndHotwordMerge(unittest.TestCase):
         self.assertEqual(merge_hotwords([], "  OpenAI,  claude! "), ["OpenAI", "claude"])
         self.assertEqual(merge_hotwords([], None), [])
         self.assertEqual(format_hotwords([]), "")
+
+
+class TestNormalizeChineseNumbers(unittest.TestCase):
+    def test_compound_integers_under_yi_convert_to_arabic_digits(self) -> None:
+        cases = [
+            ("十五", "15"),
+            ("二十", "20"),
+            ("二十三", "23"),
+            ("九十九", "99"),
+            ("一百", "100"),
+            ("一百零五", "105"),
+            ("一百一十", "110"),
+            ("一百五", "150"),
+            ("一百五十二", "152"),
+            ("三百二十七", "327"),
+            ("两百", "200"),
+            ("两千零八", "2008"),
+            ("两千零八十", "2080"),
+            ("两千五", "2500"),
+            ("一千二百三十四", "1234"),
+            ("一万", "10000"),
+            ("三万五千", "35000"),
+            ("三万五", "35000"),
+            ("三万零八", "30008"),
+            ("十万", "100000"),
+            ("二十三万四千五百六十七", "234567"),
+            ("一百万", "1000000"),
+            ("一共有三百二十七条记录", "一共有327条记录"),
+            ("大约两千零八元", "大约2008元"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_chinese_numbers(raw), expected)
+
+    def test_decimals_percentages_years_ordinals_and_large_magnitudes(self) -> None:
+        cases = [
+            # Decimals
+            ("三点一四", "3.14"),
+            ("零点五", "0.5"),
+            ("零点零八", "0.08"),
+            ("两点五", "2.5"),
+            ("十五点二五", "15.25"),
+            ("一百零二点三四", "102.34"),
+            ("圆周率大约是三点一四一五九", "圆周率大约是3.14159"),
+            # Percentages
+            ("百分之十五", "15%"),
+            ("百分之五", "5%"),
+            ("百分之零点五", "0.5%"),
+            ("百分之三点一四", "3.14%"),
+            ("百分之百", "100%"),
+            ("百分之一百二十", "120%"),
+            ("同比增长百分之十二点五", "同比增长12.5%"),
+            # Spoken four-digit years
+            ("二零二六年", "2026年"),
+            ("二〇二五年", "2025年"),
+            ("一九九八年", "1998年"),
+            ("计划在二零二六年发布", "计划在2026年发布"),
+            # Ordinals
+            ("第一", "第1"),
+            ("第三", "第3"),
+            ("第十", "第10"),
+            ("第十五", "第15"),
+            ("第一百零二", "第102"),
+            ("请看第十五页", "请看第15页"),
+            # Large round magnitudes (hybrid for 亿 or explicit decimal 万/亿)
+            ("三点五万", "3.5万"),
+            ("十二点八万", "12.8万"),
+            ("零点五万", "0.5万"),
+            ("两亿", "2亿"),
+            ("一亿", "1亿"),
+            ("十亿", "10亿"),
+            ("十五亿", "15亿"),
+            ("三点五亿", "3.5亿"),
+            ("一点二五亿", "1.25亿"),
+            ("两亿五千万", "2.5亿"),
+            ("两亿五", "2.5亿"),
+            ("一亿两千五百万", "1.25亿"),
+            ("一亿零五", "100000005"),
+            ("预算大概三点五万元，营收目标两亿", "预算大概3.5万元，营收目标2亿"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_chinese_numbers(raw), expected)
+
+    def test_conservative_single_digit_units_and_prose_preservation(self) -> None:
+        convert_cases = [
+            ("五分钟", "5分钟"),
+            ("十分钟", "10分钟"),
+            ("三天", "3天"),
+            ("八块", "8块"),
+            ("八块钱", "8块钱"),
+            ("两小时", "2小时"),
+            ("五秒", "5秒"),
+            ("三秒钟", "3秒钟"),
+            ("三米", "3米"),
+            ("五公斤", "5公斤"),
+            ("三倍", "3倍"),
+            ("两倍", "2倍"),
+            ("八折", "8折"),
+            ("五岁", "5岁"),
+            ("五楼", "5楼"),
+            ("三页", "3页"),
+            ("三月", "3月"),
+            ("三个月", "3个月"),
+            ("五年", "5年"),
+            ("五号", "5号"),
+            ("八GB", "8GB"),
+            ("三点半", "3点半"),
+            ("八点钟", "8点钟"),
+            ("零度", "0度"),
+            ("两点五十出发", "2点50出发"),
+            ("每周三天", "每周3天"),
+            ("请等五分钟再试，大概需要三天，预算八块", "请等5分钟再试，大概需要3天，预算8块"),
+            ("一共一百两银子", "一共100两银子"),
+        ]
+        for raw, expected in convert_cases:
+            with self.subTest(convert=raw):
+                self.assertEqual(normalize_chinese_numbers(raw), expected)
+
+        preserve_cases = [
+            "一个人",
+            "看一下",
+            "一会儿",
+            "周三",
+            "星期五",
+            "礼拜天",
+            "两三天",
+            "四五分钟",
+            "七八块",
+            "一两年",
+            "两三个月",
+            "有一点问题",
+            "买了一本书",
+            "再问一次",
+            "十两银子",
+            "每周三开会",
+            "初三毕业",
+            "一块儿去吃饭",
+            "有一天我想到这件事",
+            "解这个二元一次方程",
+        ]
+        for raw in preserve_cases:
+            with self.subTest(preserve=raw):
+                self.assertEqual(normalize_chinese_numbers(raw), raw)
+
+    def test_idioms_and_non_numeric_words_protected_without_breaking_real_numbers(self) -> None:
+        protected_cases = [
+            "十分",
+            "十分感谢",
+            "这件事十分重要",
+            "万一",
+            "万一下雨怎么办",
+            "一般",
+            "一般来说",
+            "一定",
+            "一定要注意",
+            "一直",
+            "我一直在看",
+            "一下",
+            "帮我看一下",
+            "一心一意",
+            "十全十美",
+            "千方百计",
+            "五花八门",
+            "二手",
+            "买了一台二手电脑",
+            "三明治",
+            "早饭吃了三明治",
+            "五十步笑百步",
+            "十万火急",
+            "三百六十行",
+            "七十二变",
+            "三十六计",
+            "十有八九",
+            "十二分感谢",
+            "半斤八两",
+            "一五一十",
+            "成千上万",
+            "千万别忘了",
+            "百姓生活",
+            "百科全书",
+            "四周很安静",
+            "第一时间通知我",
+            "世界五百强企业",
+            "双十一活动",
+            "一举两得",
+            "三心二意",
+            "四面八方",
+            "九牛一毛",
+            "万无一失",
+            "百发百中",
+            "三天打鱼两天晒网",
+        ]
+        for raw in protected_cases:
+            with self.subTest(protected=raw):
+                self.assertEqual(normalize_chinese_numbers(raw), raw)
+
+        # Tricky overlap: idiom substrings inside real compound numbers must NOT break conversion
+        overlap_cases = [
+            ("一万一千", "11000"),
+            ("三万一千", "31000"),
+            ("跳了二十一下", "跳了21下"),
+            ("考了九十分", "考了90分"),
+            ("等了三十分钟", "等了30分钟"),
+            ("只要十分钟", "只要10分钟"),
+            ("来了二十一个人", "来了21个人"),
+            ("十分感谢，等五分钟再测一百五十二次", "十分感谢，等5分钟再测152次"),
+        ]
+        for raw, expected in overlap_cases:
+            with self.subTest(overlap=raw):
+                self.assertEqual(normalize_chinese_numbers(raw), expected)
+
+    def test_edge_cases_malformed_inputs_and_arabic_boundaries(self) -> None:
+        cases = [
+            ("", ""),
+            ("今天天气真好", "今天天气真好"),
+            ("GPT-4 已经处理了 152 条记录", "GPT-4 已经处理了 152 条记录"),
+            ("2026年三月", "2026年3月"),
+            ("v2五分钟", "v2五分钟"),
+            ("2十五", "2十五"),
+            ("重点十分突出", "重点十分突出"),
+            ("三点十分", "三点十分"),
+            ("三点十五开会", "3点15开会"),
+            ("百分之零", "0%"),
+            ("百分之二十五点五", "25.5%"),
+            ("百分之两十", "百分之两十"),
+            ("第零", "第零"),
+            ("第一二章", "第一二章"),
+            ("一千零一十", "1010"),
+            ("一万零一十", "10010"),
+            ("一万零一百", "10100"),
+            ("三万零八十", "30080"),
+            ("十万八千里", "十万八千里"),
+            ("十万元", "100000元"),
+            ("十二分钟", "12分钟"),
+            ("两个方案", "两个方案"),
+            ("五分熟", "五分熟"),
+            # Review regressions: protected words adjacent to 点/compound/ordinal without punctuation
+            ("这一点一定要注意", "这一点一定要注意"),
+            ("这一点一般人不知道", "这一点一般人不知道"),
+            ("这一点一直没变", "这一点一直没变"),
+            ("八点一刻", "八点一刻"),
+            ("三点一线", "三点一线"),
+            ("一点一点", "一点一点"),
+            ("考了一百一般人做不到", "考了100一般人做不到"),
+            ("花了二十万一定值得", "花了200000一定值得"),
+            ("第一十分重要", "第1十分重要"),
+            ("第三千万别忘了", "第3千万别忘了"),
+            ("第一一定要看", "第1一定要看"),
+            ("一百一十分", "110分"),
+            ("三千万美元", "30000000美元"),
+            # Review regressions: weekdays before 天气/天黑 vs 每周三天
+            ("星期一天气很好", "星期一天气很好"),
+            ("周一天气很好", "周一天气很好"),
+            ("周二天黑得早", "周二天黑得早"),
+            ("每周一天气都好", "每周一天气都好"),
+            # Review regressions: malformed trailing 零 after 百/万/亿 stays unchanged
+            ("一百零", "一百零"),
+            ("一万零", "一万零"),
+            ("一亿零", "一亿零"),
+            # Review regressions: conservative single-digit unit exclusions in prose/code
+            ("一块去吃饭", "一块去吃饭"),
+            ("这一块有问题", "这一块有问题"),
+            ("哪一天有空", "哪一天有空"),
+            ("三元运算符", "三元运算符"),
+            ("一波三折", "一波三折"),
+            ("梅开二度", "梅开二度"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_chinese_numbers(raw), expected)
 
 
 if __name__ == "__main__":

@@ -35,6 +35,7 @@ _set_active_llm_profile_file = _llm.set_active_llm_profile
 
 apply_replacements = _textproc.apply_replacements
 clean_fillers = _textproc.clean_fillers
+normalize_chinese_numbers = _textproc.normalize_chinese_numbers
 
 DEFAULT_SETTINGS: dict[str, bool] = {
     "echo_cancel": False,
@@ -178,10 +179,15 @@ def postprocess_utterance(
     client_factory: Callable[[LLMConfig], OpenAICompatibleClient] | None = None,
     logger: logging.Logger | None = None,
 ) -> PostprocessResult:
-    """Clean ASR output locally and optionally apply fast LLM post-correction with safe fallback."""
+    """Clean ASR output locally and optionally apply fast LLM post-correction with safe fallback.
+
+    Local cleanup runs in a deterministic order:
+    ``clean_fillers`` -> ``normalize_chinese_numbers`` -> ``apply_replacements``
+    so explicit user replacement rules always take final precedence.
+    """
     active_logger = logger if logger is not None else logging.getLogger("qwen-dictation")
     raw = (raw_text or "").strip()
-    cleaned = apply_replacements(clean_fillers(raw), list(replacements))
+    cleaned = apply_replacements(normalize_chinese_numbers(clean_fillers(raw)), list(replacements))
 
     if raw:
         active_logger.info("原始识别: %s", raw)
