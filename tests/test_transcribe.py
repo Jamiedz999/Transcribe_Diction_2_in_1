@@ -234,7 +234,7 @@ class TestQwenTranscribeReplacementsAndMoss(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             audio, out_dir, _, env = self._setup_env(Path(tmp))
             with mock.patch.dict(os.environ, env, clear=True):
-                rc = qwen_transcribe.main([str(audio), "--output-dir", str(out_dir)])
+                rc = qwen_transcribe.main([str(audio), "--output-dir", str(out_dir), "--timestamps"])
 
             self.assertEqual(rc, 0)
             self.assertEqual(
@@ -258,19 +258,41 @@ class TestQwenTranscribeReplacementsAndMoss(unittest.TestCase):
             raw_json = json.loads((out_dir / "demo.json").read_text(encoding="utf-8"))
             self.assertEqual(raw_json["text"], "今天用克劳德和agented reg做演示。")
 
-    def test_no_timestamps_applies_replacements_to_txt_and_keeps_raw_json(self) -> None:
+    def test_default_writes_only_plain_txt_and_supports_legacy_no_timestamps_alias(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            audio, out_dir, _, env = self._setup_env(Path(tmp))
+            root = Path(tmp)
+            audio, out_dir, _, env = self._setup_env(root)
             with mock.patch.dict(os.environ, env, clear=True):
-                rc = qwen_transcribe.main([str(audio), "--output-dir", str(out_dir), "--no-timestamps"])
+                rc = qwen_transcribe.main([str(audio), "--output-dir", str(out_dir)])
 
             self.assertEqual(rc, 0)
             self.assertEqual(
                 (out_dir / "demo.txt").read_text(encoding="utf-8"),
                 "今天用Claude和Agentic RAG做演示。\n",
             )
-            raw_json = json.loads((out_dir / "demo.json").read_text(encoding="utf-8"))
-            self.assertEqual(raw_json["text"], "今天用克劳德和agented reg做演示。")
+            self.assertEqual(sorted(p.name for p in out_dir.iterdir()), ["demo.txt"])
+
+            # Legacy --no-timestamps remains a no-op alias writing only TXT.
+            legacy_out = root / "legacy_out"
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc_legacy = qwen_transcribe.main([str(audio), "--output-dir", str(legacy_out), "--no-timestamps"])
+            self.assertEqual(rc_legacy, 0)
+            self.assertEqual(sorted(p.name for p in legacy_out.iterdir()), ["demo.txt"])
+
+            # Passing --timestamps later on the same output dir upgrades to full timed outputs without --force.
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc_ts = qwen_transcribe.main([str(audio), "--output-dir", str(out_dir), "--timestamps"])
+            self.assertEqual(rc_ts, 0)
+            self.assertTrue((out_dir / "demo.srt").is_file())
+            self.assertTrue((out_dir / "demo.vtt").is_file())
+            self.assertTrue((out_dir / "demo.tsv").is_file())
+            self.assertTrue((out_dir / "demo.json").is_file())
+
+            # Mutually exclusive flags fail cleanly.
+            with self.assertRaises(SystemExit) as ctx:
+                with mock.patch("sys.stderr", io.StringIO()):
+                    qwen_transcribe.main([str(audio), "--timestamps", "--no-timestamps"])
+            self.assertNotEqual(ctx.exception.code, 0)
 
     def test_no_replacements_flag_preserves_untouched_raw_outputs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -280,6 +302,7 @@ class TestQwenTranscribeReplacementsAndMoss(unittest.TestCase):
                     str(audio),
                     "--output-dir",
                     str(out_dir),
+                    "--timestamps",
                     "--no-replacements",
                 ])
 
@@ -332,7 +355,7 @@ class TestQwenTranscribeReplacementsAndMoss(unittest.TestCase):
                 "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
             }
             with mock.patch.dict(os.environ, env, clear=True):
-                rc = qwen_transcribe.main([str(audio), "--output-dir", str(out_dir)])
+                rc = qwen_transcribe.main([str(audio), "--output-dir", str(out_dir), "--timestamps"])
 
             self.assertEqual(rc, 0)
             self.assertEqual((out_dir / "silence.srt").read_text(encoding="utf-8"), "")
@@ -396,6 +419,7 @@ class TestProofreadingAndCrossComponentSharing(unittest.TestCase):
                     str(audio),
                     "--output-dir",
                     str(out_dir),
+                    "--timestamps",
                     "--context",
                     "MCP, claude code",
                     "--polish",
@@ -634,6 +658,7 @@ class TestPolishApiMultilineResumeAndPlainText(unittest.TestCase):
                 "--no-replacements",
                 "--polish",
                 "api",
+                "--timestamps",
                 "--api-base-url",
                 "https://api.example.com/v1",
                 "--api-key",
@@ -737,6 +762,7 @@ class TestPolishApiMultilineResumeAndPlainText(unittest.TestCase):
                     str(audio),
                     "--output-dir",
                     str(out_dir),
+                    "--timestamps",
                     "--no-replacements",
                     "--polish",
                     "codex",
@@ -750,14 +776,15 @@ class TestPolishApiMultilineResumeAndPlainText(unittest.TestCase):
                     str(audio),
                     "--output-dir",
                     str(out_plain),
-                    "--no-timestamps",
                     "--no-replacements",
                     "--polish",
                     "codex",
                 ])
             self.assertEqual(rc_plain, 0)
+            self.assertTrue((out_plain / "long_talk.txt").is_file())
             self.assertTrue((out_plain / "long_talk.reviewed.txt").is_file())
             self.assertTrue((out_plain / "long_talk.reviewed.changes.json").is_file())
+            self.assertFalse((out_plain / "long_talk.json").exists())
             self.assertFalse((out_plain / "long_talk.reviewed.srt").exists())
 
     def test_polish_api_reads_shared_llm_json_and_protects_moss_speaker_labels(self) -> None:
@@ -1108,7 +1135,14 @@ class TestVadCliIntegration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             audio, out_dir, qwen_log, vad_log, env = self._setup_env(Path(tmp), FAKE_VAD_PYTHON_OK)
             with mock.patch.dict(os.environ, env, clear=True):
-                rc = qwen_transcribe.main([str(audio), "--output-dir", str(out_dir), "--language", "Chinese"])
+                rc = qwen_transcribe.main([
+                    str(audio),
+                    "--output-dir",
+                    str(out_dir),
+                    "--language",
+                    "Chinese",
+                    "--timestamps",
+                ])
 
             self.assertEqual(rc, 0)
             self.assertTrue(vad_log.is_file())
@@ -1161,11 +1195,11 @@ class TestVadCliIntegration(unittest.TestCase):
                 "今天用Claude和Agentic RAG做演示。\n",
             )
 
-    def test_vad_with_no_timestamps_writes_txt_and_keeps_raw_json(self) -> None:
+    def test_vad_default_plain_txt_writes_only_txt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             audio, out_dir, qwen_log, vad_log, env = self._setup_env(Path(tmp), FAKE_VAD_PYTHON_OK)
             with mock.patch.dict(os.environ, env, clear=True):
-                rc = qwen_transcribe.main([str(audio), "--output-dir", str(out_dir), "--no-timestamps"])
+                rc = qwen_transcribe.main([str(audio), "--output-dir", str(out_dir)])
 
             self.assertEqual(rc, 0)
             self.assertTrue(vad_log.is_file())
@@ -1176,9 +1210,7 @@ class TestVadCliIntegration(unittest.TestCase):
                 (out_dir / "long_meeting.txt").read_text(encoding="utf-8"),
                 "前段聊Claude。后段聊Agentic RAG。\n",
             )
-            self.assertFalse((out_dir / "long_meeting.srt").exists())
-            raw_json = json.loads((out_dir / "long_meeting.json").read_text(encoding="utf-8"))
-            self.assertEqual(raw_json["text"], "前段聊克劳德。后段聊agented reg。")
+            self.assertEqual(sorted(p.name for p in out_dir.iterdir()), ["long_meeting.txt"])
 
     def test_shell_wrapper_engine_falls_back_gracefully_instead_of_running_sh_on_python_worker(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1304,6 +1336,7 @@ class TestLocalServerCliIntegration(unittest.TestCase):
                             "Chinese",
                             "--context",
                             "本地术语",
+                            "--timestamps",
                             "--output-dir",
                             str(out_dir),
                         ]
@@ -1327,20 +1360,20 @@ class TestLocalServerCliIntegration(unittest.TestCase):
                 raw_payload = json.loads((out_dir / "meeting.json").read_text(encoding="utf-8"))
                 self.assertEqual(raw_payload["text"], "克劳德很强。")
 
-                # --no-timestamps through server writes raw json + replaced txt cleanly.
+                # Default plain-TXT mode through server writes ONLY replaced txt (no json/srt/vtt/tsv).
                 out_plain = root / "out_plain"
                 with mock.patch.dict(os.environ, env, clear=True):
                     rc_plain = qwen_transcribe.main(
                         [
                             str(audio),
-                            "--no-timestamps",
                             "--output-dir",
                             str(out_plain),
                         ]
                     )
                 self.assertEqual(rc_plain, 0)
+                self.assertFalse(seen_requests[1].return_timestamps)
                 self.assertEqual((out_plain / "meeting.txt").read_text(encoding="utf-8").strip(), "Claude很强。")
-                self.assertFalse((out_plain / "meeting.srt").exists())
+                self.assertEqual(sorted(p.name for p in out_plain.iterdir()), ["meeting.txt"])
             finally:
                 server.stop()
                 coordinator.stop()
@@ -1702,7 +1735,7 @@ class TestUrlTranscriptionViaYtDlp(unittest.TestCase):
             self.assertIn("--no-playlist", yt_calls[0])
             self.assertEqual(yt_calls[0][yt_calls[0].index("-f") + 1], "bestaudio/best")
 
-    def test_url_timestamps_flag_and_local_txt_only_flag(self) -> None:
+    def test_url_timestamps_flag_and_conflicting_timestamp_flags(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _, qwen_log, _, env = self._setup_url_env(root)
@@ -1725,49 +1758,10 @@ class TestUrlTranscriptionViaYtDlp(unittest.TestCase):
             self.assertTrue((url_out / f"{expected_stem}.srt").is_file())
             self.assertTrue((url_out / f"{expected_stem}.json").is_file())
 
-            # Local file with --txt-only keeps only .txt (no .json / .srt).
-            local_audio = root / "meeting.mp3"
-            local_audio.write_bytes(b"fake-audio")
-            local_out = root / "local_txt_only"
-            with mock.patch.dict(os.environ, env, clear=True):
-                rc2 = qwen_transcribe.main([
-                    str(local_audio),
-                    "--local",
-                    "--no-vad",
-                    "--txt-only",
-                    "--output-dir",
-                    str(local_out),
-                ])
-            self.assertEqual(rc2, 0)
-            self.assertEqual([p.name for p in local_out.iterdir()], ["meeting.txt"])
-
-            # Conflicting flags rejected cleanly.
-            with mock.patch.dict(os.environ, env, clear=True):
-                with mock.patch("sys.stderr", io.StringIO()):
-                    with self.assertRaises(SystemExit) as ctx1:
-                        qwen_transcribe.main([url, "--local", "--timestamps", "--txt-only"])
-                    with self.assertRaises(SystemExit) as ctx2:
-                        qwen_transcribe.main([url, "--local", "--timestamps", "--no-timestamps"])
-                    with self.assertRaises(SystemExit) as ctx3:
-                        qwen_transcribe.main([url, "--local", "--txt-only", "--no-timestamps"])
-                    with self.assertRaises(SystemExit) as ctx4:
-                        qwen_transcribe.main([url, "--local", "--txt-only", "--diarize"])
-            self.assertEqual(ctx1.exception.code, 2)
-            self.assertEqual(ctx2.exception.code, 2)
-            self.assertEqual(ctx3.exception.code, 2)
-            self.assertEqual(ctx4.exception.code, 2)
-
-    def test_url_no_timestamps_keeps_json_and_diarize_keeps_full_outputs(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _, qwen_log, _, env = self._setup_url_env(root)
-            url = "https://youtu.be/dQw4w9WgXcQ"
-            expected_stem = "测试视频标题 [dQw4w9WgXcQ]"
-
-            # Explicit --no-timestamps on a URL preserves .json alongside .txt (and changes json if polished).
+            # Legacy --no-timestamps alias produces plain TXT only, matching default.
             out_no_ts = root / "url_no_ts"
             with mock.patch.dict(os.environ, env, clear=True):
-                rc1 = qwen_transcribe.main([
+                rc2 = qwen_transcribe.main([
                     url,
                     "--local",
                     "--no-vad",
@@ -1775,29 +1769,15 @@ class TestUrlTranscriptionViaYtDlp(unittest.TestCase):
                     "--output-dir",
                     str(out_no_ts),
                 ])
-            self.assertEqual(rc1, 0)
-            self.assertEqual(
-                sorted(p.name for p in out_no_ts.iterdir()),
-                [f"{expected_stem}.json", f"{expected_stem}.txt"],
-            )
-
-            # --diarize on a URL preserves full outputs (including .json with speaker_segments) instead of txt-only.
-            out_diarize = root / "url_diarize"
-            with mock.patch.dict(os.environ, env, clear=True):
-                rc2 = qwen_transcribe.main([
-                    url,
-                    "--local",
-                    "--no-vad",
-                    "--diarize",
-                    "--output-dir",
-                    str(out_diarize),
-                ])
             self.assertEqual(rc2, 0)
-            qwen_argv = json.loads(qwen_log.read_text(encoding="utf-8"))["argv"]
-            self.assertIn("--diarize", qwen_argv)
-            self.assertIn("--timestamps", qwen_argv)
-            self.assertTrue((out_diarize / f"{expected_stem}.json").is_file())
-            self.assertTrue((out_diarize / f"{expected_stem}.srt").is_file())
+            self.assertEqual([p.name for p in out_no_ts.iterdir()], [f"{expected_stem}.txt"])
+
+            # Conflicting --timestamps and --no-timestamps rejected cleanly.
+            with mock.patch.dict(os.environ, env, clear=True):
+                with mock.patch("sys.stderr", io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        qwen_transcribe.main([url, "--local", "--timestamps", "--no-timestamps"])
+            self.assertEqual(ctx.exception.code, 2)
 
     def test_leading_dot_title_sanitized_and_manifest_escape_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1837,7 +1817,7 @@ class TestUrlTranscriptionViaYtDlp(unittest.TestCase):
                 )
             )
 
-    def test_url_polish_in_txt_only_mode_keeps_only_txt_files(self) -> None:
+    def test_url_polish_in_default_plain_text_mode_writes_reviewed_outputs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _, _, _, env = self._setup_url_env(root)
@@ -1868,7 +1848,11 @@ class TestUrlTranscriptionViaYtDlp(unittest.TestCase):
             expected_stem = "测试视频标题 [dQw4w9WgXcQ]"
             self.assertEqual(
                 sorted(p.name for p in out_dir.iterdir()),
-                [f"{expected_stem}.reviewed.txt", f"{expected_stem}.txt"],
+                [
+                    f"{expected_stem}.reviewed.changes.json",
+                    f"{expected_stem}.reviewed.txt",
+                    f"{expected_stem}.txt",
+                ],
             )
             self.assertEqual(
                 (out_dir / f"{expected_stem}.reviewed.txt").read_text(encoding="utf-8").strip(),
@@ -2034,13 +2018,13 @@ class TestUrlTranscriptionViaYtDlp(unittest.TestCase):
             # URL temp audio is cleaned up after server transcription; local file remains intact.
             self.assertFalse(seen_audio_paths[0].exists())
             self.assertTrue(local_audio.is_file())
-            # Outputs land in ~/Downloads/transcripts (txt-only for URL) and <local.parent>/transcripts (full for local).
+            # Outputs land in ~/Downloads/transcripts for URL and <local.parent>/transcripts for local (both plain TXT by default).
             url_out = home / "Downloads" / "transcripts"
+            local_out = root / "transcripts"
             url_txt = url_out / "测试视频标题 [dQw4w9WgXcQ].txt"
-            local_txt = root / "transcripts" / "local_clip.txt"
+            local_txt = local_out / "local_clip.txt"
             self.assertEqual([p.name for p in url_out.iterdir()], ["测试视频标题 [dQw4w9WgXcQ].txt"])
-            self.assertTrue(local_txt.is_file())
-            self.assertTrue((root / "transcripts" / "local_clip.srt").is_file())
+            self.assertEqual([p.name for p in local_out.iterdir()], ["local_clip.txt"])
             self.assertEqual(url_txt.read_text(encoding="utf-8").strip(), "server-ok:测试视频标题 [dQw4w9WgXcQ]")
             self.assertEqual(local_txt.read_text(encoding="utf-8").strip(), "server-ok:local_clip")
 

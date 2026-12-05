@@ -7,7 +7,6 @@ import argparse
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
-from enum import Enum
 import json
 import os
 import re
@@ -101,38 +100,6 @@ DEFAULT_URL_AUDIO_FORMAT = "bestaudio/best"
 DEFAULT_URL_FILENAME_TEMPLATE = "%(title).120B [%(id)s].%(ext)s"
 
 
-class _OutputMode(str, Enum):
-    FULL = "full"
-    NO_TIMESTAMPS = "no_timestamps"
-    TXT_ONLY = "txt_only"
-
-    @property
-    def skip_timestamps(self) -> bool:
-        return self is not _OutputMode.FULL
-
-
-def _resolve_output_mode(
-    *,
-    backend: str,
-    is_url_input: bool,
-    timestamps: bool,
-    no_timestamps: bool,
-    txt_only: bool,
-    diarize: bool,
-) -> _OutputMode:
-    if backend == "moss":
-        return _OutputMode.FULL
-    if txt_only:
-        return _OutputMode.TXT_ONLY
-    if no_timestamps:
-        return _OutputMode.NO_TIMESTAMPS
-    if timestamps or diarize:
-        return _OutputMode.FULL
-    if is_url_input:
-        return _OutputMode.TXT_ONLY
-    return _OutputMode.FULL
-
-
 def is_url(value: str) -> bool:
     """Return True if *value* is an http(s) URL with a non-empty network host."""
     parsed = urlsplit(value.strip())
@@ -176,7 +143,7 @@ def _find_existing_url_transcript_stem(
     url: str,
     *,
     backend: str,
-    mode: _OutputMode,
+    timestamps: bool,
 ) -> str | None:
     """Find a unique already-transcribed stem for a known video ID in *out*."""
     video_id = extract_youtube_video_id(url)
@@ -200,9 +167,7 @@ def _find_existing_url_transcript_stem(
             stem = entry.stem
             if not stem.endswith(marker):
                 continue
-            if mode is _OutputMode.FULL and not (out / f"{stem}.srt").is_file():
-                continue
-            if mode is _OutputMode.NO_TIMESTAMPS and not (out / f"{stem}.json").is_file():
+            if timestamps and not (out / f"{stem}.srt").is_file():
                 continue
             matches.append(stem)
     return matches[0] if len(matches) == 1 else None
@@ -213,7 +178,7 @@ def _resolve_url_output_and_cache(
     *,
     output_dir: Path | None,
     backend: str,
-    mode: _OutputMode,
+    timestamps: bool,
     force: bool,
     keep_audio: bool,
 ) -> tuple[Path, str | None]:
@@ -221,7 +186,7 @@ def _resolve_url_output_and_cache(
     cached = (
         None
         if (force or keep_audio)
-        else _find_existing_url_transcript_stem(out, url, backend=backend, mode=mode)
+        else _find_existing_url_transcript_stem(out, url, backend=backend, timestamps=timestamps)
     )
     return out, cached
 
@@ -617,23 +582,16 @@ def write_reviewed(cues: list[tuple[int, str, str]], texts: list[str], base: Pat
     print(f"校订完成：{txt}；修改 {len(edits)} 条。请对照音频复核。")
 
 
-def write_reviewed_plain_text(
-    doc: PlainTextDocument,
-    texts: list[str],
-    base: Path,
-    *,
-    write_changes: bool = True,
-) -> None:
+def write_reviewed_plain_text(doc: PlainTextDocument, texts: list[str], base: Path) -> None:
     txt = base.with_name(base.name + ".reviewed.txt")
+    changes = base.with_name(base.name + ".reviewed.changes.json")
     txt_body = doc.render(texts)
     edits = [
         {"id": item.id, "before": item.text, "after": new}
         for item, new in zip(doc.items, texts) if item.text != new
     ]
     txt.write_text(txt_body, encoding="utf-8")
-    if write_changes:
-        changes = base.with_name(base.name + ".reviewed.changes.json")
-        changes.write_text(json.dumps(edits, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    changes.write_text(json.dumps(edits, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"纯文本校订完成：{txt}；修改 {len(edits)} 处。请对照音频复核。")
 
 
@@ -645,7 +603,7 @@ class _QwenRunOptions:
     model_name: str
     language: str | None
     merged_context: str
-    no_timestamps: bool
+    timestamps: bool
     diarize: bool
     num_speakers: int | None
     replacement_rules: list[tuple[str, str]]
@@ -706,7 +664,7 @@ def _resolve_mlx_python(engine_path: str) -> list[str] | None:
 
 
 def _append_common_qwen_flags(cmd: list[str], options: _QwenRunOptions) -> None:
-    if not options.no_timestamps:
+    if options.timestamps:
         cmd.append("--timestamps")
     if options.language:
         cmd += ["--language", options.language]
@@ -799,7 +757,7 @@ def _run_qwen_with_vad_or_fallback(
         "--model",
         options.model_name,
         "-f",
-        "all" if not options.no_timestamps else "json",
+        "all" if options.timestamps else "json",
         "-o",
         str(out),
         "--quiet",
@@ -825,11 +783,16 @@ def _write_server_outputs(
     out: Path,
     stem: str,
     *,
-    no_timestamps: bool,
+    timestamps: bool,
 ) -> None:
     out.mkdir(parents=True, exist_ok=True)
     raw_formats = payload.get("formats")
     formats = raw_formats if isinstance(raw_formats, dict) else {}
+
+    if not timestamps:
+        text = str(payload.get("text") or "").rstrip()
+        (out / f"{stem}.txt").write_text(text + "\n", encoding="utf-8")
+        return
 
     if isinstance(formats.get("json"), str):
         (out / f"{stem}.json").write_text(formats["json"], encoding="utf-8")
@@ -846,9 +809,6 @@ def _write_server_outputs(
             json.dumps(json_data, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
-
-    if no_timestamps:
-        return
 
     text = str(payload.get("text") or "")
     (out / f"{stem}.txt").write_text(
@@ -929,9 +889,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, help="默认在源文件旁建 transcripts 文件夹；网页链接默认输出到 ~/Downloads/transcripts")
     parser.add_argument("--keep-audio", action="store_true", help="转写网页链接时将纯音频保留在输出目录（默认转写后自动删除）")
     parser.add_argument("--cookies-from-browser", help="可选：下载网页链接时静默借用本机浏览器登录态（如 chrome、safari、firefox，默认关闭）")
-    parser.add_argument("--timestamps", action="store_true", help="强制输出带时间轴的完整格式（TXT / JSON / SRT / VTT / TSV；网页链接默认只保留纯文本 .txt）")
-    parser.add_argument("--txt-only", action="store_true", help="仅保留纯文本 .txt（跳过时间轴对齐并清理中间 JSON；网页链接默认开启）")
-    parser.add_argument("--no-timestamps", action="store_true", help="只写原始 TXT 和 JSON")
+    ts_group = parser.add_mutually_exclusive_group()
+    ts_group.add_argument(
+        "--timestamps",
+        action="store_true",
+        help="同时生成带时间轴的字幕与结构化文件（SRT / VTT / TSV / JSON）；默认只生成纯文字稿 TXT",
+    )
+    ts_group.add_argument(
+        "--no-timestamps",
+        action="store_true",
+        help="兼容旧参数：默认即只生成纯文字稿 TXT",
+    )
     parser.add_argument("--no-vad", action="store_true", help="关闭 Silero VAD 人声切分与跨段上下文，改用默认切分对比")
     parser.add_argument("--local", action="store_true", help="强制本地独立加载模型运行，跳过正在运行的语音输入共享服务")
     parser.add_argument("--server-url", help="可选：指定本地语音输入共享服务地址（默认自动探测 127.0.0.1）")
@@ -957,28 +925,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--polish-workers 必须大于 0")
     if args.num_speakers and not args.diarize:
         parser.error("--num-speakers 需要 --diarize")
-    if args.timestamps and args.no_timestamps:
-        parser.error("--timestamps 与 --no-timestamps 不能同时使用")
-    if args.timestamps and args.txt_only:
-        parser.error("--timestamps 与 --txt-only 不能同时使用")
-    if args.txt_only and args.no_timestamps:
-        parser.error("--txt-only 与 --no-timestamps 不能同时使用")
-    if args.txt_only and args.diarize:
-        parser.error("--txt-only 与 --diarize 不能同时使用（说话人分离需要保留 JSON/字幕输出）")
-    if args.backend == "moss" and (args.no_timestamps or args.txt_only or args.num_speakers):
-        parser.error("MOSS 自带时间戳和说话人标签，不支持 --no-timestamps、--txt-only 或 --num-speakers")
+    if args.backend == "moss" and (args.no_timestamps or args.num_speakers):
+        parser.error("MOSS 自带时间戳和说话人标签，不支持 --no-timestamps 或 --num-speakers")
     cookies_from_browser = args.cookies_from_browser.strip() if args.cookies_from_browser is not None else None
     if args.cookies_from_browser is not None and not cookies_from_browser:
         parser.error("--cookies-from-browser 不能为空")
+    with_timestamps = bool(args.timestamps)
     url_inputs = [item.strip() for item in args.sources if is_url(item)]
-    url_output_mode = _resolve_output_mode(
-        backend=args.backend,
-        is_url_input=True,
-        timestamps=args.timestamps,
-        no_timestamps=args.no_timestamps,
-        txt_only=args.txt_only,
-        diarize=args.diarize,
-    )
     yt_dlp = shutil.which("yt-dlp") if url_inputs else None
     if url_inputs and yt_dlp is None:
         needs_download = any(
@@ -986,7 +939,7 @@ def main(argv: list[str] | None = None) -> int:
                 url,
                 output_dir=args.output_dir,
                 backend=args.backend,
-                mode=url_output_mode,
+                timestamps=with_timestamps,
                 force=args.force,
                 keep_audio=args.keep_audio,
             )[1]
@@ -1039,22 +992,13 @@ def main(argv: list[str] | None = None) -> int:
     for raw_input in args.sources:
         with ExitStack() as stack:
             source: Path | None
-            input_is_url = is_url(raw_input)
-            output_mode = _resolve_output_mode(
-                backend=args.backend,
-                is_url_input=input_is_url,
-                timestamps=args.timestamps,
-                no_timestamps=args.no_timestamps,
-                txt_only=args.txt_only,
-                diarize=args.diarize,
-            )
-            if input_is_url:
+            if is_url(raw_input):
                 url = raw_input.strip()
                 out, cached_stem = _resolve_url_output_and_cache(
                     url,
                     output_dir=args.output_dir,
                     backend=args.backend,
-                    mode=output_mode,
+                    timestamps=with_timestamps,
                     force=args.force,
                     keep_audio=args.keep_audio,
                 )
@@ -1134,21 +1078,14 @@ def main(argv: list[str] | None = None) -> int:
 
             base = out / stem
             raw_txt = out / f"{stem}.txt"
-            raw_json = out / f"{stem}.json"
             raw_srt = out / f"{stem}.srt"
-            needs_transcribe = (
-                args.force
-                or not raw_txt.exists()
-                or (output_mode is _OutputMode.NO_TIMESTAMPS and not raw_json.exists())
-                or (output_mode is _OutputMode.FULL and not raw_srt.exists())
-            )
-            if needs_transcribe:
+            if args.force or not raw_txt.exists() or (with_timestamps and not raw_srt.exists()):
                 assert source is not None
                 qwen_options = _QwenRunOptions(
                     model_name=requested_model,
                     language=args.language,
                     merged_context=merged_context,
-                    no_timestamps=output_mode.skip_timestamps,
+                    timestamps=with_timestamps,
                     diarize=args.diarize,
                     num_speakers=args.num_speakers,
                     replacement_rules=replacement_rules,
@@ -1164,7 +1101,7 @@ def main(argv: list[str] | None = None) -> int:
                             model=qwen_options.model_name,
                             language=qwen_options.language,
                             context=qwen_options.merged_context,
-                            return_timestamps=not qwen_options.no_timestamps,
+                            return_timestamps=qwen_options.timestamps,
                             use_vad=qwen_options.use_vad,
                             diarize=qwen_options.diarize,
                             num_speakers=qwen_options.num_speakers,
@@ -1189,36 +1126,45 @@ def main(argv: list[str] | None = None) -> int:
                             server_payload,
                             out,
                             stem,
-                            no_timestamps=qwen_options.no_timestamps,
+                            timestamps=qwen_options.timestamps,
                         )
                         used_server = True
 
                 if not used_server:
                     assert engine is not None
                     print(f"转录：{source}", flush=True)
-                    _run_qwen_with_vad_or_fallback(
-                        engine=engine,
-                        source=source,
-                        out=out,
-                        options=qwen_options,
-                    )
-                if output_mode.skip_timestamps:
-                    payload = json.loads(raw_json.read_text(encoding="utf-8"))
-                    raw_text = str(payload["text"]).rstrip()
-                    final_text = apply_replacements(raw_text, replacement_rules) if replacement_rules else raw_text
-                    raw_txt.write_text(final_text + "\n", encoding="utf-8")
-                    if output_mode is _OutputMode.TXT_ONLY:
-                        _unlink_if_exists(raw_json)
-                else:
+                    if with_timestamps:
+                        _run_qwen_with_vad_or_fallback(
+                            engine=engine,
+                            source=source,
+                            out=out,
+                            options=qwen_options,
+                        )
+                    else:
+                        with tempfile.TemporaryDirectory(prefix="qwen-plain-out-") as tmp_name:
+                            tmp_out = Path(tmp_name)
+                            _run_qwen_with_vad_or_fallback(
+                                engine=engine,
+                                source=source,
+                                out=tmp_out,
+                                options=qwen_options,
+                            )
+                            payload = json.loads((tmp_out / f"{stem}.json").read_text(encoding="utf-8"))
+                            raw_text = str(payload["text"]).rstrip()
+                            raw_txt.write_text(raw_text + "\n", encoding="utf-8")
+
+                if with_timestamps:
                     _apply_replacements_to_txt(raw_txt, replacement_rules)
                     _apply_replacements_to_srt(raw_srt, replacement_rules)
                     _apply_replacements_to_vtt(out / f"{stem}.vtt", replacement_rules)
                     _apply_replacements_to_tsv(out / f"{stem}.tsv", replacement_rules)
+                else:
+                    _apply_replacements_to_txt(raw_txt, replacement_rules)
             else:
                 print(f"沿用已有原始转录：{raw_txt}")
             if polish_options is not None:
                 checkpoint = base.with_name(base.name + ".polish-cache.json")
-                if output_mode.skip_timestamps:
+                if not with_timestamps:
                     doc = split_plain_text(raw_txt.read_text(encoding="utf-8"))
                     texts = _review_items(
                         doc.items,
@@ -1227,12 +1173,7 @@ def main(argv: list[str] | None = None) -> int:
                         checkpoint_path=checkpoint,
                     )
                     texts = [apply_replacements(t, replacement_rules) for t in texts]
-                    write_reviewed_plain_text(
-                        doc,
-                        texts,
-                        base,
-                        write_changes=output_mode is not _OutputMode.TXT_ONLY,
-                    )
+                    write_reviewed_plain_text(doc, texts, base)
                     _unlink_if_exists(checkpoint)
                 else:
                     cues = read_srt(raw_srt)
