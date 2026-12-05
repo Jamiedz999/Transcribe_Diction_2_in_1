@@ -9,12 +9,12 @@
 默认使用 `moona3k/mlx-qwen3-asr-1.7b-8bit`（与语音输入 App 共用同一 8-bit 轻量模型，可通过 `--model` 覆盖），并自动共用 `~/.config/qwen-dictation/` 下的全局热词表与替换规则：
 
 ```bash
-# 自动加载全局热词与替换规则，生成 TXT / JSON / SRT / VTT / TSV（默认输出到素材旁的 transcripts/）
+# 默认只生成纯文字稿 TXT（自动加载全局热词与替换规则，默认输出到素材旁的 transcripts/）
 qwen-transcribe ~/Downloads/recording.mp3 \
   --language Chinese --context "术语1 术语2"
 
-# 只生成纯文本与 JSON（不跑时间轴对齐）
-qwen-transcribe ~/Downloads/recording.mp3 --no-timestamps
+# 需要字幕与时间轴时，显式加上 --timestamps，同时生成 TXT / SRT / VTT / TSV / JSON
+qwen-transcribe ~/Downloads/recording.mp3 --timestamps
 
 # 忽略全局热词表 / 跳过全局替换规则（保留原始模型文本）
 qwen-transcribe ~/Downloads/recording.mp3 --no-global-hotwords --no-replacements
@@ -54,8 +54,8 @@ qwen-transcribe ~/Downloads/recording.mp3 \
   --api-key "$LLM_API_KEY" \
   --api-model "gemini-2.5-flash-lite"
 
-# 纯文本模式（不跑时间轴）同样支持校订
-qwen-transcribe ~/Downloads/recording.mp3 --no-timestamps --polish api
+# 带时间轴模式同样支持校订（输出 .reviewed.srt / .reviewed.txt / .reviewed.changes.json）
+qwen-transcribe ~/Downloads/recording.mp3 --timestamps --polish api
 
 # 方式 2：保留原有 Codex 校订
 qwen-transcribe ~/Downloads/recording.mp3 --language Chinese --polish codex

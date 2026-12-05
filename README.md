@@ -56,14 +56,14 @@ cd Transcribe_Diction_2_in_1
 
 ### 2. 音视频转写（`qwen-transcribe`）
 
-默认使用 `moona3k/mlx-qwen3-asr-1.7b-8bit`（与语音输入共用同一 8-bit 轻量模型，可用 `--model` 覆盖），自动读取全局热词表（`~/.config/qwen-dictation/hotwords.txt`）与替换规则（`~/.config/qwen-dictation/replacements.txt`），输出到素材旁的 `transcripts/`（默认含 TXT / JSON / SRT / VTT / TSV）：
+默认使用 `moona3k/mlx-qwen3-asr-1.7b-8bit`（与语音输入共用同一 8-bit 轻量模型，可用 `--model` 覆盖），自动读取全局热词表（`~/.config/qwen-dictation/hotwords.txt`）与替换规则（`~/.config/qwen-dictation/replacements.txt`），输出到素材旁的 `transcripts/`（默认只生成纯文字稿 `TXT`；加上 `--timestamps` 时同时生成 `SRT / VTT / TSV / JSON`）：
 
 ```bash
-# 自动加载全局热词与替换规则；--context 可额外补充本次术语（自动去重合并）
+# 默认只生成纯文字稿 TXT（不跑时间轴对齐，速度更快，直接喂给大模型总结最清爽）
 qwen-transcribe ~/Downloads/meeting.mp4 --language Chinese --context "术语1 术语2"
 
-# 只生成纯文本与 JSON（不跑时间轴对齐，速度更快）
-qwen-transcribe ~/Downloads/recording.m4a --no-timestamps
+# 需要字幕或按时间点定位时，加上 --timestamps 生成 TXT / SRT / VTT / TSV / JSON
+qwen-transcribe ~/Downloads/recording.m4a --timestamps
 
 # 关闭 Silero VAD 人声切分与跨段上下文，改用默认切分对比效果
 qwen-transcribe ~/Downloads/meeting.mp4 --no-vad
@@ -74,15 +74,15 @@ qwen-transcribe ~/Downloads/meeting.mp4 --local
 # 如需忽略全局热词或跳过替换规则以保留原始模型文本
 qwen-transcribe ~/Downloads/recording.m4a --no-global-hotwords --no-replacements
 
-# 使用 OpenAI 兼容 API（如 Gemini / DeepSeek / OpenAI）并发校订，支持断点续传与纯文本模式
+# 使用 OpenAI 兼容 API（如 Gemini / DeepSeek / OpenAI）并发校订纯文本，保留原稿并输出 .reviewed.txt / .reviewed.changes.json
 qwen-transcribe ~/Downloads/meeting.mp4 --language Chinese --polish api \
   --api-base-url "https://generativelanguage.googleapis.com/v1beta/openai" \
   --api-key "$LLM_API_KEY" --api-model "gemini-2.5-flash-lite"
 
-# 纯文本转写也支持校订（不跑时间轴，保留原稿并输出 .reviewed.txt / .reviewed.changes.json）
-qwen-transcribe ~/Downloads/recording.m4a --no-timestamps --polish api
+# 带时间轴校订（单独生成 .reviewed.srt / .reviewed.txt / .reviewed.changes.json）
+qwen-transcribe ~/Downloads/recording.m4a --timestamps --polish api
 
-# 使用 Codex 校订（不改原文，单独生成 .reviewed.txt / .reviewed.srt / .reviewed.changes.json）
+# 使用 Codex 校订（不改原文，单独生成 .reviewed.txt / .reviewed.changes.json，带 --timestamps 时同步生成 .reviewed.srt）
 qwen-transcribe ~/Downloads/meeting.mp4 --language Chinese --polish codex
 
 # 切换 MOSS 后端（需另装 mlx-MOSS-Transcribe-Diarize / mtd-subtitle）

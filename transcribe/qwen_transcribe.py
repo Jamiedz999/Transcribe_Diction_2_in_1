@@ -372,7 +372,7 @@ class _QwenRunOptions:
     model_name: str
     language: str | None
     merged_context: str
-    no_timestamps: bool
+    timestamps: bool
     diarize: bool
     num_speakers: int | None
     replacement_rules: list[tuple[str, str]]
@@ -433,7 +433,7 @@ def _resolve_mlx_python(engine_path: str) -> list[str] | None:
 
 
 def _append_common_qwen_flags(cmd: list[str], options: _QwenRunOptions) -> None:
-    if not options.no_timestamps:
+    if options.timestamps:
         cmd.append("--timestamps")
     if options.language:
         cmd += ["--language", options.language]
@@ -526,7 +526,7 @@ def _run_qwen_with_vad_or_fallback(
         "--model",
         options.model_name,
         "-f",
-        "all" if not options.no_timestamps else "json",
+        "all" if options.timestamps else "json",
         "-o",
         str(out),
         "--quiet",
@@ -552,11 +552,16 @@ def _write_server_outputs(
     out: Path,
     stem: str,
     *,
-    no_timestamps: bool,
+    timestamps: bool,
 ) -> None:
     out.mkdir(parents=True, exist_ok=True)
     raw_formats = payload.get("formats")
     formats = raw_formats if isinstance(raw_formats, dict) else {}
+
+    if not timestamps:
+        text = str(payload.get("text") or "").rstrip()
+        (out / f"{stem}.txt").write_text(text + "\n", encoding="utf-8")
+        return
 
     if isinstance(formats.get("json"), str):
         (out / f"{stem}.json").write_text(formats["json"], encoding="utf-8")
@@ -573,9 +578,6 @@ def _write_server_outputs(
             json.dumps(json_data, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
-
-    if no_timestamps:
-        return
 
     text = str(payload.get("text") or "")
     (out / f"{stem}.txt").write_text(
@@ -649,7 +651,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-replacements", action="store_true", help="跳过全局替换规则（~/.config/qwen-dictation/replacements.txt），保留模型原始文本")
     parser.add_argument("--model", help=f"模型 ID 或本地路径；Qwen 默认 {DEFAULT_QWEN_MODEL}")
     parser.add_argument("--output-dir", type=Path, help="默认在源文件旁建 transcripts 文件夹")
-    parser.add_argument("--no-timestamps", action="store_true", help="只写原始 TXT 和 JSON")
+    ts_group = parser.add_mutually_exclusive_group()
+    ts_group.add_argument(
+        "--timestamps",
+        action="store_true",
+        help="同时生成带时间轴的字幕与结构化文件（SRT / VTT / TSV / JSON）；默认只生成纯文字稿 TXT",
+    )
+    ts_group.add_argument(
+        "--no-timestamps",
+        action="store_true",
+        help="兼容旧参数：默认即只生成纯文字稿 TXT",
+    )
     parser.add_argument("--no-vad", action="store_true", help="关闭 Silero VAD 人声切分与跨段上下文，改用默认切分对比")
     parser.add_argument("--local", action="store_true", help="强制本地独立加载模型运行，跳过正在运行的语音输入共享服务")
     parser.add_argument("--server-url", help="可选：指定本地语音输入共享服务地址（默认自动探测 127.0.0.1）")
@@ -763,14 +775,14 @@ def main(argv: list[str] | None = None) -> int:
             continue
         base = out / source.stem
         raw_txt = out / f"{source.stem}.txt"
-        raw_json = out / f"{source.stem}.json"
         raw_srt = out / f"{source.stem}.srt"
-        if args.force or not raw_txt.exists() or (not args.no_timestamps and not raw_srt.exists()):
+        with_timestamps = bool(args.timestamps)
+        if args.force or not raw_txt.exists() or (with_timestamps and not raw_srt.exists()):
             qwen_options = _QwenRunOptions(
                 model_name=requested_model,
                 language=args.language,
                 merged_context=merged_context,
-                no_timestamps=args.no_timestamps,
+                timestamps=with_timestamps,
                 diarize=args.diarize,
                 num_speakers=args.num_speakers,
                 replacement_rules=replacement_rules,
@@ -786,7 +798,7 @@ def main(argv: list[str] | None = None) -> int:
                         model=qwen_options.model_name,
                         language=qwen_options.language,
                         context=qwen_options.merged_context,
-                        return_timestamps=not qwen_options.no_timestamps,
+                        return_timestamps=qwen_options.timestamps,
                         use_vad=qwen_options.use_vad,
                         diarize=qwen_options.diarize,
                         num_speakers=qwen_options.num_speakers,
@@ -811,34 +823,45 @@ def main(argv: list[str] | None = None) -> int:
                         server_payload,
                         out,
                         source.stem,
-                        no_timestamps=qwen_options.no_timestamps,
+                        timestamps=qwen_options.timestamps,
                     )
                     used_server = True
 
             if not used_server:
                 assert engine is not None
                 print(f"转录：{source}", flush=True)
-                _run_qwen_with_vad_or_fallback(
-                    engine=engine,
-                    source=source,
-                    out=out,
-                    options=qwen_options,
-                )
-            if args.no_timestamps:
-                payload = json.loads(raw_json.read_text(encoding="utf-8"))
-                raw_text = str(payload["text"]).rstrip()
-                final_text = apply_replacements(raw_text, replacement_rules) if replacement_rules else raw_text
-                raw_txt.write_text(final_text + "\n", encoding="utf-8")
-            else:
+                if with_timestamps:
+                    _run_qwen_with_vad_or_fallback(
+                        engine=engine,
+                        source=source,
+                        out=out,
+                        options=qwen_options,
+                    )
+                else:
+                    with tempfile.TemporaryDirectory(prefix="qwen-plain-out-") as tmp_name:
+                        tmp_out = Path(tmp_name)
+                        _run_qwen_with_vad_or_fallback(
+                            engine=engine,
+                            source=source,
+                            out=tmp_out,
+                            options=qwen_options,
+                        )
+                        payload = json.loads((tmp_out / f"{source.stem}.json").read_text(encoding="utf-8"))
+                        raw_text = str(payload["text"]).rstrip()
+                        raw_txt.write_text(raw_text + "\n", encoding="utf-8")
+
+            if with_timestamps:
                 _apply_replacements_to_txt(raw_txt, replacement_rules)
                 _apply_replacements_to_srt(raw_srt, replacement_rules)
                 _apply_replacements_to_vtt(out / f"{source.stem}.vtt", replacement_rules)
                 _apply_replacements_to_tsv(out / f"{source.stem}.tsv", replacement_rules)
+            else:
+                _apply_replacements_to_txt(raw_txt, replacement_rules)
         else:
             print(f"沿用已有原始转录：{raw_txt}")
         if polish_options is not None:
             checkpoint = base.with_name(base.name + ".polish-cache.json")
-            if args.no_timestamps:
+            if not with_timestamps:
                 doc = split_plain_text(raw_txt.read_text(encoding="utf-8"))
                 texts = _review_items(
                     doc.items,
