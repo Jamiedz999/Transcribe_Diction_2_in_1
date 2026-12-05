@@ -815,6 +815,145 @@ class TestPolishApiMultilineResumeAndPlainText(unittest.TestCase):
             reviewed_srt = (out_dir / "panel.moss" / "subtitle.reviewed.srt").read_text(encoding="utf-8")
             self.assertIn("S1: 今天用Claude做演示。", reviewed_srt)
 
+    def test_polish_api_uses_active_profile_and_supports_one_shot_profile_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio, out_dir, env = self._setup_env(root)
+            cfg_file = root / "home" / ".config" / "qwen-dictation" / "llm.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "active": "gemini",
+                        "timeout": 45,
+                        "profiles": {
+                            "gemini": {
+                                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                                "api_key": "gem-key",
+                                "model": "gemini-2.5-flash-lite",
+                            },
+                            "cerebras": {
+                                "base_url": "https://api.cerebras.ai/v1",
+                                "api_key": "csk-key",
+                                "model": "qwen-3-235b",
+                                "reasoning_effort": "none",
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            seen_calls: list[tuple[str, str | None, str, object]] = []
+
+            def _record(req, body, _u, _b):  # noqa: ANN001
+                seen_calls.append(
+                    (
+                        req.full_url,
+                        req.headers.get("Authorization"),
+                        str(body["model"]),
+                        body.get("reasoning_effort"),
+                    )
+                )
+
+            fake_urlopen = _make_fake_urlopen(
+                lambda item: str(item["text"]).replace("克劳德", "Claude"),
+                on_request=_record,
+            )
+
+            # 1. Default run uses active profile ("gemini").
+            with mock.patch.dict(os.environ, env, clear=True):
+                with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                    rc = qwen_transcribe.main([
+                        str(audio),
+                        "--output-dir",
+                        str(out_dir),
+                        "--no-timestamps",
+                        "--no-replacements",
+                        "--no-vad",
+                        "--local",
+                        "--polish",
+                        "api",
+                    ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                seen_calls[-1],
+                (
+                    "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                    "Bearer gem-key",
+                    "gemini-2.5-flash-lite",
+                    None,
+                ),
+            )
+
+            # 2. --profile cerebras targets cerebras for one run without changing active on disk.
+            seen_calls.clear()
+            with mock.patch.dict(os.environ, env, clear=True):
+                with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                    rc2 = qwen_transcribe.main([
+                        str(audio),
+                        "--output-dir",
+                        str(out_dir),
+                        "--no-timestamps",
+                        "--no-replacements",
+                        "--no-vad",
+                        "--local",
+                        "--polish",
+                        "api",
+                        "--profile",
+                        "cerebras",
+                    ])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(
+                seen_calls[-1],
+                (
+                    "https://api.cerebras.ai/v1/chat/completions",
+                    "Bearer csk-key",
+                    "qwen-3-235b",
+                    "none",
+                ),
+            )
+            self.assertEqual(json.loads(cfg_file.read_text(encoding="utf-8"))["active"], "gemini")
+
+            # 3. Explicit --api-model overrides the selected profile's model.
+            seen_calls.clear()
+            with mock.patch.dict(os.environ, env, clear=True):
+                with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                    rc3 = qwen_transcribe.main([
+                        str(audio),
+                        "--output-dir",
+                        str(out_dir),
+                        "--no-timestamps",
+                        "--no-replacements",
+                        "--no-vad",
+                        "--local",
+                        "--polish",
+                        "api",
+                        "--profile",
+                        "cerebras",
+                        "--api-model",
+                        "custom-override-model",
+                    ])
+            self.assertEqual(rc3, 0)
+            self.assertEqual(seen_calls[-1][2], "custom-override-model")
+
+            # 4. Unknown --profile fails clearly.
+            with mock.patch.dict(os.environ, env, clear=True):
+                with self.assertRaises(ValueError) as cm:
+                    qwen_transcribe.main([
+                        str(audio),
+                        "--output-dir",
+                        str(out_dir),
+                        "--no-timestamps",
+                        "--no-vad",
+                        "--local",
+                        "--polish",
+                        "api",
+                        "--profile",
+                        "nonexistent",
+                    ])
+            self.assertIn("nonexistent", str(cm.exception))
+            self.assertIn("gemini", str(cm.exception))
+
     def test_moss_speaker_label_rejection_does_not_poison_checkpoint_on_rerun(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

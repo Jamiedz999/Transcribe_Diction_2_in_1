@@ -41,6 +41,28 @@ class LLMConfig:
     model: str
     timeout: float = DEFAULT_TIMEOUT_SECONDS
     reasoning_effort: str | None = None
+    profile: str | None = None
+
+
+@dataclass(frozen=True)
+class LLMProfileInfo:
+    name: str
+    model: str
+    base_url: str
+    has_api_key: bool
+    active: bool
+
+
+@dataclass(frozen=True)
+class LLMProfilesState:
+    config_path: Path
+    exists: bool
+    is_multi_profile: bool
+    active: str | None
+    active_valid: bool
+    profiles: tuple[LLMProfileInfo, ...]
+    legacy_model: str | None = None
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -82,13 +104,52 @@ def default_llm_config_path() -> Path:
 
 
 DEFAULT_LLM_CONFIG_TEMPLATE: dict[str, object] = {
-    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-    "api_key": "",
-    "model": "gemini-2.5-flash-lite",
-    "reasoning_effort": "",
+    "active": "gemini",
     "timeout": 60,
     "dictation_timeout": 5,
+    "profiles": {
+        "gemini": {
+            "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+            "api_key": "",
+            "model": "gemini-2.5-flash-lite",
+            "reasoning_effort": "",
+        },
+        "cerebras": {
+            "base_url": "https://api.cerebras.ai/v1",
+            "api_key": "",
+            "model": "qwen-3-235b-a22b-instruct-2507",
+            "reasoning_effort": "",
+        },
+        "groq": {
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key": "",
+            "model": "llama-3.3-70b-versatile",
+            "reasoning_effort": "",
+        },
+    },
 }
+
+
+def _write_private_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
+    """Atomically write a JSON object to disk with 0600 permissions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = json.dumps(dict(payload), ensure_ascii=False, indent=2) + "\n"
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def ensure_llm_config_file(path: Path | None = None) -> Path:
@@ -100,6 +161,10 @@ def ensure_llm_config_file(path: Path | None = None) -> Path:
     content = json.dumps(DEFAULT_LLM_CONFIG_TEMPLATE, ensure_ascii=False, indent=2) + "\n"
     fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
+        try:
+            os.chmod(target, 0o600)
+        except OSError:
+            pass
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
     except Exception:
@@ -109,6 +174,119 @@ def ensure_llm_config_file(path: Path | None = None) -> Path:
             pass
         raise
     return target
+
+
+def _profile_info_from_entry(name: str, entry: Mapping[str, object], *, active: bool) -> LLMProfileInfo:
+    model = _first_non_empty(entry.get("model"))
+    base_url = _normalize_base_url(_first_non_empty(entry.get("base_url")))
+    has_api_key = bool(_first_non_empty(entry.get("api_key")))
+    return LLMProfileInfo(
+        name=name,
+        model=model,
+        base_url=base_url,
+        has_api_key=has_api_key,
+        active=active,
+    )
+
+
+def list_llm_profiles(config_path: Path | None = None) -> LLMProfilesState:
+    """Inspect llm.json and return profile listing without raising on missing/corrupt/legacy files."""
+    target = Path(config_path) if config_path is not None else default_llm_config_path()
+    if not target.exists():
+        return LLMProfilesState(
+            config_path=target,
+            exists=False,
+            is_multi_profile=False,
+            active=None,
+            active_valid=False,
+            profiles=(),
+        )
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return LLMProfilesState(
+            config_path=target,
+            exists=True,
+            is_multi_profile=False,
+            active=None,
+            active_valid=False,
+            profiles=(),
+            error=str(exc),
+        )
+    if not isinstance(raw, dict):
+        return LLMProfilesState(
+            config_path=target,
+            exists=True,
+            is_multi_profile=False,
+            active=None,
+            active_valid=False,
+            profiles=(),
+            error="根内容必须是 JSON 对象",
+        )
+    if "profiles" not in raw:
+        legacy_model = _first_non_empty(raw.get("model")) or None
+        return LLMProfilesState(
+            config_path=target,
+            exists=True,
+            is_multi_profile=False,
+            active=None,
+            active_valid=False,
+            profiles=(),
+            legacy_model=legacy_model,
+        )
+    raw_profiles = raw.get("profiles")
+    if not isinstance(raw_profiles, dict):
+        return LLMProfilesState(
+            config_path=target,
+            exists=True,
+            is_multi_profile=True,
+            active=None,
+            active_valid=False,
+            profiles=(),
+            error="profiles 字段必须是 JSON 对象",
+        )
+    raw_active = raw.get("active")
+    active_name = raw_active.strip() if isinstance(raw_active, str) and raw_active.strip() else None
+    infos: list[LLMProfileInfo] = []
+    valid_names: set[str] = set()
+    for name, entry in raw_profiles.items():
+        if not isinstance(name, str) or not isinstance(entry, dict):
+            continue
+        valid_names.add(name)
+        infos.append(_profile_info_from_entry(name, entry, active=(name == active_name)))
+    return LLMProfilesState(
+        config_path=target,
+        exists=True,
+        is_multi_profile=True,
+        active=active_name,
+        active_valid=bool(active_name and active_name in valid_names),
+        profiles=tuple(infos),
+    )
+
+
+def set_active_llm_profile(profile: str, config_path: Path | None = None) -> LLMProfileInfo:
+    """Atomically switch the active profile in llm.json while preserving all keys and 0600 permissions."""
+    target = Path(config_path) if config_path is not None else default_llm_config_path()
+    selected = profile.strip() if isinstance(profile, str) else ""
+    if not selected:
+        raise ValueError("LLM 配置方案名称不能为空")
+    if not target.exists():
+        raise ValueError(f"LLM 配置文件不存在：{target}")
+    raw = _read_config_file(target)
+    if "profiles" not in raw or not isinstance(raw.get("profiles"), dict):
+        raise ValueError(f"LLM 配置文件 {target} 未定义有效的 profiles 对象，无法切换方案")
+    raw_profiles = raw["profiles"]
+    assert isinstance(raw_profiles, dict)
+    if selected not in raw_profiles or not isinstance(raw_profiles[selected], dict):
+        valid_names = [str(k) for k, v in raw_profiles.items() if isinstance(v, dict)]
+        available_hint = "、".join(valid_names) if valid_names else "（空）"
+        raise ValueError(
+            f"未找到名为 {selected!r} 的 LLM 配置方案（{target}）；可用方案：{available_hint}"
+        )
+    updated = dict(raw)
+    updated["active"] = selected
+    _write_private_json_atomic(target, updated)
+    return _profile_info_from_entry(selected, raw_profiles[selected], active=True)
 
 
 def _normalize_base_url(url: str) -> str:
@@ -149,42 +327,109 @@ def _parse_positive_timeout(raw_timeout: object, label: str = "LLM timeout") -> 
     return resolved_timeout
 
 
+def _has_complete_override_credentials(
+    env_map: Mapping[str, str],
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
+) -> bool:
+    has_url = bool(_first_non_empty(base_url, env_map.get("LLM_API_BASE_URL"), env_map.get("OPENAI_BASE_URL")))
+    has_key = bool(_first_non_empty(api_key, env_map.get("LLM_API_KEY"), env_map.get("OPENAI_API_KEY")))
+    has_model = bool(_first_non_empty(model, env_map.get("LLM_MODEL"), env_map.get("OPENAI_MODEL")))
+    return has_url and has_key and has_model
+
+
+def _resolve_profile_data(
+    file_path: Path,
+    file_data: Mapping[str, object],
+    *,
+    profile: str | None = None,
+    env_map: Mapping[str, str],
+    allow_invalid_active_fallback: bool = False,
+) -> tuple[Mapping[str, object], Mapping[str, object], str | None]:
+    """Resolve (profile_data, top_level_defaults, resolved_profile_name) for flat or multi-profile configs."""
+    requested = _first_non_empty(profile, env_map.get("LLM_PROFILE"))
+    if "profiles" not in file_data:
+        if requested:
+            raise ValueError(
+                f"LLM 配置文件 {file_path} 未使用多方案格式（缺少 profiles 字段），无法选择方案 {requested!r}"
+            )
+        return file_data, file_data, None
+
+    raw_profiles = file_data.get("profiles")
+    if not isinstance(raw_profiles, Mapping):
+        if not requested and allow_invalid_active_fallback:
+            return {}, file_data, None
+        raise ValueError(f"LLM 配置文件 {file_path} 的 profiles 字段必须是 JSON 对象")
+
+    valid_names = [str(k) for k in raw_profiles.keys()]
+    available_hint = "、".join(valid_names) if valid_names else "（空）"
+
+    raw_active = file_data.get("active")
+    active_name = raw_active.strip() if isinstance(raw_active, str) else ""
+    selected_name = requested or active_name
+
+    if not selected_name:
+        if not raw_profiles or (not requested and allow_invalid_active_fallback):
+            return {}, file_data, None
+        raise ValueError(
+            f"LLM 配置文件 {file_path} 缺少有效的 active 方案；可用方案：{available_hint}"
+        )
+
+    if selected_name not in raw_profiles:
+        if not requested and allow_invalid_active_fallback:
+            return {}, file_data, None
+        raise ValueError(
+            f"未找到名为 {selected_name!r} 的 LLM 配置方案（{file_path}）；可用方案：{available_hint}"
+        )
+
+    entry = raw_profiles[selected_name]
+    if not isinstance(entry, Mapping):
+        if not requested and allow_invalid_active_fallback:
+            return {}, file_data, None
+        raise ValueError(f"LLM 配置方案 {selected_name!r} 必须是 JSON 对象（{file_path}）")
+    return entry, file_data, selected_name
+
+
 def _build_llm_config(
     *,
     file_path: Path,
-    file_data: Mapping[str, object],
+    profile_data: Mapping[str, object],
+    defaults_data: Mapping[str, object],
     env_map: Mapping[str, str],
     base_url: str | None = None,
     api_key: str | None = None,
     model: str | None = None,
     timeout: float | None = None,
     reasoning_effort: str | None = None,
+    profile_name: str | None = None,
 ) -> LLMConfig:
     resolved_url = _normalize_base_url(
         _first_non_empty(
             base_url,
             env_map.get("LLM_API_BASE_URL"),
             env_map.get("OPENAI_BASE_URL"),
-            file_data.get("base_url"),
+            profile_data.get("base_url"),
         )
     )
     resolved_key = _first_non_empty(
         api_key,
         env_map.get("LLM_API_KEY"),
         env_map.get("OPENAI_API_KEY"),
-        file_data.get("api_key"),
+        profile_data.get("api_key"),
     )
     resolved_model = _first_non_empty(
         model,
         env_map.get("LLM_MODEL"),
         env_map.get("OPENAI_MODEL"),
-        file_data.get("model"),
+        profile_data.get("model"),
     )
     resolved_reasoning_effort = (
         _first_non_empty(
             reasoning_effort,
             env_map.get("LLM_REASONING_EFFORT"),
-            file_data.get("reasoning_effort"),
+            profile_data.get("reasoning_effort"),
         )
         or None
     )
@@ -195,8 +440,10 @@ def _build_llm_config(
         raw_timeout = timeout
     elif isinstance(env_timeout, str) and env_timeout.strip():
         raw_timeout = env_timeout.strip()
-    elif "timeout" in file_data and file_data["timeout"] is not None:
-        raw_timeout = file_data["timeout"]
+    elif "timeout" in profile_data and profile_data["timeout"] is not None:
+        raw_timeout = profile_data["timeout"]
+    elif "timeout" in defaults_data and defaults_data["timeout"] is not None:
+        raw_timeout = defaults_data["timeout"]
     else:
         raw_timeout = DEFAULT_TIMEOUT_SECONDS
 
@@ -210,8 +457,9 @@ def _build_llm_config(
     if not resolved_model:
         missing.append("model (--api-model / LLM_MODEL)")
     if missing:
+        profile_hint = f"（方案 {profile_name}）" if profile_name else ""
         raise ValueError(
-            "缺少 API 校订配置："
+            f"缺少 API 校订配置{profile_hint}："
             + "、".join(missing)
             + f"；也可配置在 {file_path}"
         )
@@ -222,6 +470,7 @@ def _build_llm_config(
         model=resolved_model,
         timeout=resolved_timeout,
         reasoning_effort=resolved_reasoning_effort,
+        profile=profile_name,
     )
 
 
@@ -232,40 +481,64 @@ def load_llm_config(
     model: str | None = None,
     timeout: float | None = None,
     reasoning_effort: str | None = None,
+    profile: str | None = None,
     config_path: Path | None = None,
     env: Mapping[str, str] | None = None,
 ) -> LLMConfig:
-    """Load OpenAI-compatible API config with precedence: explicit args > env > config file."""
+    """Load OpenAI-compatible API config with precedence: explicit args > env > selected profile > top-level defaults."""
     env_map = os.environ if env is None else env
     file_path = Path(config_path) if config_path is not None else default_llm_config_path()
     file_data = _read_config_file(file_path)
+    profile_data, defaults_data, resolved_profile = _resolve_profile_data(
+        file_path,
+        file_data,
+        profile=profile,
+        env_map=env_map,
+        allow_invalid_active_fallback=_has_complete_override_credentials(
+            env_map,
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+        ),
+    )
     return _build_llm_config(
         file_path=file_path,
-        file_data=file_data,
+        profile_data=profile_data,
+        defaults_data=defaults_data,
         env_map=env_map,
         base_url=base_url,
         api_key=api_key,
         model=model,
         timeout=timeout,
         reasoning_effort=reasoning_effort,
+        profile_name=resolved_profile,
     )
 
 
 def load_dictation_llm_config(
     *,
+    profile: str | None = None,
     config_path: Path | None = None,
     env: Mapping[str, str] | None = None,
     default_timeout: float = DEFAULT_DICTATION_TIMEOUT_SECONDS,
 ) -> LLMConfig:
     """Load LLM config tailored for low-latency voice dictation.
 
-    Uses LLM_DICTATION_TIMEOUT or llm.json's ``dictation_timeout`` when set;
-    otherwise caps the general timeout at ``default_timeout`` so stricter user
-    timeouts (e.g. 2s) are respected while long batch timeouts (e.g. 60s) stay fast.
+    Uses LLM_DICTATION_TIMEOUT, the selected profile's ``dictation_timeout``, or
+    top-level ``dictation_timeout`` when set; otherwise caps the general timeout
+    at ``default_timeout`` so stricter user timeouts (e.g. 2s) are respected while
+    long batch timeouts (e.g. 60s) stay fast.
     """
     env_map = os.environ if env is None else env
     file_path = Path(config_path) if config_path is not None else default_llm_config_path()
     file_data = _read_config_file(file_path)
+    profile_data, defaults_data, resolved_profile = _resolve_profile_data(
+        file_path,
+        file_data,
+        profile=profile,
+        env_map=env_map,
+        allow_invalid_active_fallback=_has_complete_override_credentials(env_map),
+    )
 
     explicit_dictation_timeout: float | None = None
     env_dict_timeout = env_map.get("LLM_DICTATION_TIMEOUT")
@@ -273,16 +546,22 @@ def load_dictation_llm_config(
         explicit_dictation_timeout = _parse_positive_timeout(
             env_dict_timeout.strip(), label="LLM_DICTATION_TIMEOUT"
         )
-    elif file_data.get("dictation_timeout") is not None:
+    elif profile_data.get("dictation_timeout") is not None:
         explicit_dictation_timeout = _parse_positive_timeout(
-            file_data["dictation_timeout"], label="dictation_timeout"
+            profile_data["dictation_timeout"], label="dictation_timeout"
+        )
+    elif defaults_data.get("dictation_timeout") is not None:
+        explicit_dictation_timeout = _parse_positive_timeout(
+            defaults_data["dictation_timeout"], label="dictation_timeout"
         )
 
     cfg = _build_llm_config(
         file_path=file_path,
-        file_data=file_data,
+        profile_data=profile_data,
+        defaults_data=defaults_data,
         env_map=env_map,
         timeout=explicit_dictation_timeout,
+        profile_name=resolved_profile,
     )
     if explicit_dictation_timeout is not None:
         return cfg
@@ -295,6 +574,7 @@ def load_dictation_llm_config(
         model=cfg.model,
         timeout=capped_timeout,
         reasoning_effort=cfg.reasoning_effort,
+        profile=cfg.profile,
     )
 
 
