@@ -29,35 +29,61 @@ class TestDictationSettings(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             settings_file = Path(tmp) / "settings.json"
 
-            # Missing file falls back to safe offline defaults.
+            # Missing file falls back to safe offline defaults (streaming enabled by default).
             initial = load_settings(settings_file)
-            self.assertEqual(initial, {"echo_cancel": False, "llm_polish": False})
+            self.assertEqual(
+                initial,
+                {"echo_cancel": False, "llm_polish": False, "streaming_dictation": True},
+            )
             self.assertFalse(DEFAULT_SETTINGS["llm_polish"])
+            self.assertTrue(DEFAULT_SETTINGS["streaming_dictation"])
 
             # Existing legacy settings file with only echo_cancel remains compatible.
             settings_file.write_text(json.dumps({"echo_cancel": True}), encoding="utf-8")
             legacy = load_settings(settings_file)
-            self.assertEqual(legacy, {"echo_cancel": True, "llm_polish": False})
+            self.assertEqual(
+                legacy,
+                {"echo_cancel": True, "llm_polish": False, "streaming_dictation": True},
+            )
 
             # Toggling llm_polish persists to disk and survives reload.
             new_state = toggle_setting(settings_file, legacy, "llm_polish")
             self.assertTrue(new_state)
-            self.assertEqual(load_settings(settings_file), {"echo_cancel": True, "llm_polish": True})
+            self.assertEqual(
+                load_settings(settings_file),
+                {"echo_cancel": True, "llm_polish": True, "streaming_dictation": True},
+            )
 
-            # Toggling off again returns to purely offline mode.
+            # Toggling streaming_dictation off persists across restarts (battery-saving mode).
+            self.assertFalse(toggle_setting(settings_file, legacy, "streaming_dictation"))
+            self.assertEqual(
+                load_settings(settings_file),
+                {"echo_cancel": True, "llm_polish": True, "streaming_dictation": False},
+            )
+
+            # Toggling llm_polish off again returns to purely offline mode while keeping streaming_dictation off.
             self.assertFalse(toggle_setting(settings_file, legacy, "llm_polish"))
-            self.assertEqual(load_settings(settings_file), {"echo_cancel": True, "llm_polish": False})
+            self.assertEqual(
+                load_settings(settings_file),
+                {"echo_cancel": True, "llm_polish": False, "streaming_dictation": False},
+            )
 
     def test_corrupt_or_non_dict_settings_file_falls_back_to_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             settings_file = Path(tmp) / "settings.json"
             for bad in ("{not valid json", "[]", '"hello"'):
                 settings_file.write_text(bad, encoding="utf-8")
-                self.assertEqual(load_settings(settings_file), {"echo_cancel": False, "llm_polish": False})
+                self.assertEqual(
+                    load_settings(settings_file),
+                    {"echo_cancel": False, "llm_polish": False, "streaming_dictation": True},
+                )
 
             nested = Path(tmp) / "sub" / "settings.json"
-            save_settings(nested, {"echo_cancel": False, "llm_polish": True})
-            self.assertEqual(load_settings(nested), {"echo_cancel": False, "llm_polish": True})
+            save_settings(nested, {"echo_cancel": False, "llm_polish": True, "streaming_dictation": False})
+            self.assertEqual(
+                load_settings(nested),
+                {"echo_cancel": False, "llm_polish": True, "streaming_dictation": False},
+            )
 
 
 class TestDictationPostprocessPipeline(unittest.TestCase):
