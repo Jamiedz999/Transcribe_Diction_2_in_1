@@ -38,17 +38,18 @@ qwen-transcribe ~/Downloads/recording.mp3 --local
 安装可选依赖 `yt-dlp`（`brew install yt-dlp` 或 `uv tool install yt-dlp`）后，可直接向 `qwen-transcribe` 传入 YouTube、B 站等网页链接，也支持与本地文件路径混传：
 
 ```bash
-# 后台静默仅拉取纯音轨，默认输出到 ~/Downloads/transcripts/，转写完成后自动删除临时音频
+# 后台静默仅拉取纯音轨，默认跳过时间轴对齐并只保留 .txt 到 ~/Downloads/transcripts/，转写完成后自动删除临时音频
 qwen-transcribe "https://www.youtube.com/watch?v=..." --polish api
 
-# 保留下载的纯音频文件，并自定义输出目录
-qwen-transcribe "https://www.youtube.com/watch?v=..." --keep-audio --output-dir ~/Notes/transcripts
+# 如需同时生成字幕（SRT / VTT / JSON / TSV）、保留纯音频或自定义输出目录
+qwen-transcribe "https://www.youtube.com/watch?v=..." --timestamps --keep-audio --output-dir ~/Notes/transcripts
 
 # 如遇需要登录或平台限流的视频，可静默借用本机浏览器已有的登录态
 qwen-transcribe "https://www.youtube.com/watch?v=..." --cookies-from-browser chrome
 ```
 
 - **静默且只拉纯音轨**：底层以 `--no-playlist -f bestaudio/best` 调用 `yt-dlp`，直接获取视频平台独立存储的纯音频流，不打开浏览器、不播放声音，且避免误下载整张播放列表。
+- **默认只留 `.txt` 且更省时**：转写网页链接时默认跳过耗时的时间轴对齐（Forced Aligner）并清理中间 `.json`，只保留干净的 `.txt`（开启 `--polish` 时仅保留 `.txt` 与 `.reviewed.txt`）；如需完整字幕与 JSON，传入 `--timestamps` 即可。本地文件也可传入 `--txt-only` 获得同样效果。
 - **默认清理与命名**：输出文件以 `视频标题 [视频ID]` 命名（自动控制字节长度防止 macOS 文件名超长）；默认下载到临时目录并在转写后自动清理，传入 `--keep-audio` 则将纯音频一并保存在输出目录。
 - **复用已有转写**：重复传入同一 YouTube 链接且未加 `--force` / `--keep-audio` 时，若输出目录已有对应转写稿，会直接跳过下载并沿用原稿（方便后续补跑 `--polish api`）。
 - **与语音输入共存**：默认自动复用正在运行的 `QwenDictation.app` 共享模型，且后台切片优先级低于实时语音输入，按 `Fn` 说话可随时插队；如需彻底独立加载模型，可加 `--local`。

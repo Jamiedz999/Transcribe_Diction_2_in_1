@@ -535,16 +535,23 @@ def write_reviewed(cues: list[tuple[int, str, str]], texts: list[str], base: Pat
     print(f"校订完成：{txt}；修改 {len(edits)} 条。请对照音频复核。")
 
 
-def write_reviewed_plain_text(doc: PlainTextDocument, texts: list[str], base: Path) -> None:
+def write_reviewed_plain_text(
+    doc: PlainTextDocument,
+    texts: list[str],
+    base: Path,
+    *,
+    write_changes: bool = True,
+) -> None:
     txt = base.with_name(base.name + ".reviewed.txt")
-    changes = base.with_name(base.name + ".reviewed.changes.json")
     txt_body = doc.render(texts)
     edits = [
         {"id": item.id, "before": item.text, "after": new}
         for item, new in zip(doc.items, texts) if item.text != new
     ]
     txt.write_text(txt_body, encoding="utf-8")
-    changes.write_text(json.dumps(edits, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if write_changes:
+        changes = base.with_name(base.name + ".reviewed.changes.json")
+        changes.write_text(json.dumps(edits, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"纯文本校订完成：{txt}；修改 {len(edits)} 处。请对照音频复核。")
 
 
@@ -840,6 +847,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, help="默认在源文件旁建 transcripts 文件夹；网页链接默认输出到 ~/Downloads/transcripts")
     parser.add_argument("--keep-audio", action="store_true", help="转写网页链接时将纯音频保留在输出目录（默认转写后自动删除）")
     parser.add_argument("--cookies-from-browser", help="可选：下载网页链接时静默借用本机浏览器登录态（如 chrome、safari、firefox，默认关闭）")
+    parser.add_argument("--timestamps", action="store_true", help="强制输出带时间轴的完整格式（TXT / JSON / SRT / VTT / TSV；网页链接默认只保留纯文本 .txt）")
+    parser.add_argument("--txt-only", action="store_true", help="仅保留纯文本 .txt（跳过时间轴对齐并清理中间 JSON；网页链接默认开启）")
     parser.add_argument("--no-timestamps", action="store_true", help="只写原始 TXT 和 JSON")
     parser.add_argument("--no-vad", action="store_true", help="关闭 Silero VAD 人声切分与跨段上下文，改用默认切分对比")
     parser.add_argument("--local", action="store_true", help="强制本地独立加载模型运行，跳过正在运行的语音输入共享服务")
@@ -866,12 +875,17 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--polish-workers 必须大于 0")
     if args.num_speakers and not args.diarize:
         parser.error("--num-speakers 需要 --diarize")
-    if args.backend == "moss" and (args.no_timestamps or args.num_speakers):
-        parser.error("MOSS 自带时间戳和说话人标签，不支持 --no-timestamps 或 --num-speakers")
+    if args.timestamps and args.no_timestamps:
+        parser.error("--timestamps 与 --no-timestamps 不能同时使用")
+    if args.timestamps and args.txt_only:
+        parser.error("--timestamps 与 --txt-only 不能同时使用")
+    if args.backend == "moss" and (args.no_timestamps or args.txt_only or args.num_speakers):
+        parser.error("MOSS 自带时间戳和说话人标签，不支持 --no-timestamps、--txt-only 或 --num-speakers")
     cookies_from_browser = args.cookies_from_browser.strip() if args.cookies_from_browser is not None else None
     if args.cookies_from_browser is not None and not cookies_from_browser:
         parser.error("--cookies-from-browser 不能为空")
     url_inputs = [item.strip() for item in args.files if is_url(item)]
+    url_no_timestamps = args.no_timestamps or args.txt_only or (args.backend == "qwen" and not args.timestamps)
     yt_dlp = shutil.which("yt-dlp") if url_inputs else None
     if url_inputs and yt_dlp is None:
         needs_download = False
@@ -884,7 +898,7 @@ def main(argv: list[str] | None = None) -> int:
                     url_out,
                     url,
                     backend=args.backend,
-                    no_timestamps=args.no_timestamps,
+                    no_timestamps=url_no_timestamps,
                 )
             )
             if cached is None:
@@ -936,7 +950,12 @@ def main(argv: list[str] | None = None) -> int:
     for raw_input in args.files:
         with ExitStack() as stack:
             source: Path | None
-            if is_url(raw_input):
+            input_is_url = is_url(raw_input)
+            item_txt_only = (args.backend == "qwen") and (
+                args.txt_only or (input_is_url and not args.timestamps)
+            )
+            item_no_timestamps = args.no_timestamps or item_txt_only
+            if input_is_url:
                 url = raw_input.strip()
                 out = (args.output_dir or default_url_output_dir()).expanduser().resolve()
                 out.mkdir(parents=True, exist_ok=True)
@@ -947,7 +966,7 @@ def main(argv: list[str] | None = None) -> int:
                         out,
                         url,
                         backend=args.backend,
-                        no_timestamps=args.no_timestamps,
+                        no_timestamps=item_no_timestamps,
                     )
                 )
                 if cached_stem is not None:
@@ -1027,13 +1046,13 @@ def main(argv: list[str] | None = None) -> int:
             raw_txt = out / f"{stem}.txt"
             raw_json = out / f"{stem}.json"
             raw_srt = out / f"{stem}.srt"
-            if args.force or not raw_txt.exists() or (not args.no_timestamps and not raw_srt.exists()):
+            if args.force or not raw_txt.exists() or (not item_no_timestamps and not raw_srt.exists()):
                 assert source is not None
                 qwen_options = _QwenRunOptions(
                     model_name=requested_model,
                     language=args.language,
                     merged_context=merged_context,
-                    no_timestamps=args.no_timestamps,
+                    no_timestamps=item_no_timestamps,
                     diarize=args.diarize,
                     num_speakers=args.num_speakers,
                     replacement_rules=replacement_rules,
@@ -1087,11 +1106,13 @@ def main(argv: list[str] | None = None) -> int:
                         out=out,
                         options=qwen_options,
                     )
-                if args.no_timestamps:
+                if item_no_timestamps:
                     payload = json.loads(raw_json.read_text(encoding="utf-8"))
                     raw_text = str(payload["text"]).rstrip()
                     final_text = apply_replacements(raw_text, replacement_rules) if replacement_rules else raw_text
                     raw_txt.write_text(final_text + "\n", encoding="utf-8")
+                    if item_txt_only:
+                        _unlink_if_exists(raw_json)
                 else:
                     _apply_replacements_to_txt(raw_txt, replacement_rules)
                     _apply_replacements_to_srt(raw_srt, replacement_rules)
@@ -1101,7 +1122,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"沿用已有原始转录：{raw_txt}")
             if polish_options is not None:
                 checkpoint = base.with_name(base.name + ".polish-cache.json")
-                if args.no_timestamps:
+                if item_no_timestamps:
                     doc = split_plain_text(raw_txt.read_text(encoding="utf-8"))
                     texts = _review_items(
                         doc.items,
@@ -1110,7 +1131,7 @@ def main(argv: list[str] | None = None) -> int:
                         checkpoint_path=checkpoint,
                     )
                     texts = [apply_replacements(t, replacement_rules) for t in texts]
-                    write_reviewed_plain_text(doc, texts, base)
+                    write_reviewed_plain_text(doc, texts, base, write_changes=not item_txt_only)
                     _unlink_if_exists(checkpoint)
                 else:
                     cues = read_srt(raw_srt)

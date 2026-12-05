@@ -1676,15 +1676,16 @@ class TestUrlTranscriptionViaYtDlp(unittest.TestCase):
             default_out = home / "Downloads" / "transcripts"
             expected_stem = "测试视频标题 [dQw4w9WgXcQ]"
             txt_file = default_out / f"{expected_stem}.txt"
-            srt_file = default_out / f"{expected_stem}.srt"
             self.assertTrue(txt_file.is_file())
-            self.assertTrue(srt_file.is_file())
+            # URL default is txt-only: skips timestamps and removes intermediate json.
+            self.assertEqual([p.name for p in default_out.iterdir()], [f"{expected_stem}.txt"])
             # Global replacement rule was applied to the URL transcript.
             self.assertIn("Claude", txt_file.read_text(encoding="utf-8"))
             self.assertNotIn("克劳德", txt_file.read_text(encoding="utf-8"))
 
             # Audio file was downloaded to a temp directory and deleted after transcription.
             qwen_argv = json.loads(qwen_log.read_text(encoding="utf-8"))["argv"]
+            self.assertNotIn("--timestamps", qwen_argv)
             downloaded_audio = Path(qwen_argv[0])
             self.assertFalse(downloaded_audio.exists())
             self.assertFalse(downloaded_audio.parent.exists())
@@ -1694,6 +1695,93 @@ class TestUrlTranscriptionViaYtDlp(unittest.TestCase):
             self.assertEqual(len(yt_calls), 1)
             self.assertIn("--no-playlist", yt_calls[0])
             self.assertEqual(yt_calls[0][yt_calls[0].index("-f") + 1], "bestaudio/best")
+
+    def test_url_timestamps_flag_and_local_txt_only_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, qwen_log, _, env = self._setup_url_env(root)
+            url = "https://youtu.be/dQw4w9WgXcQ"
+            url_out = root / "url_full"
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc = qwen_transcribe.main([
+                    url,
+                    "--local",
+                    "--no-vad",
+                    "--timestamps",
+                    "--output-dir",
+                    str(url_out),
+                ])
+            self.assertEqual(rc, 0)
+            qwen_argv = json.loads(qwen_log.read_text(encoding="utf-8"))["argv"]
+            self.assertIn("--timestamps", qwen_argv)
+            expected_stem = "测试视频标题 [dQw4w9WgXcQ]"
+            self.assertTrue((url_out / f"{expected_stem}.txt").is_file())
+            self.assertTrue((url_out / f"{expected_stem}.srt").is_file())
+            self.assertTrue((url_out / f"{expected_stem}.json").is_file())
+
+            # Local file with --txt-only keeps only .txt (no .json / .srt).
+            local_audio = root / "meeting.mp3"
+            local_audio.write_bytes(b"fake-audio")
+            local_out = root / "local_txt_only"
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc2 = qwen_transcribe.main([
+                    str(local_audio),
+                    "--local",
+                    "--no-vad",
+                    "--txt-only",
+                    "--output-dir",
+                    str(local_out),
+                ])
+            self.assertEqual(rc2, 0)
+            self.assertEqual([p.name for p in local_out.iterdir()], ["meeting.txt"])
+
+            # Conflicting flags rejected cleanly.
+            with mock.patch.dict(os.environ, env, clear=True):
+                with mock.patch("sys.stderr", io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx1:
+                        qwen_transcribe.main([url, "--local", "--timestamps", "--txt-only"])
+                    with self.assertRaises(SystemExit) as ctx2:
+                        qwen_transcribe.main([url, "--local", "--timestamps", "--no-timestamps"])
+            self.assertEqual(ctx1.exception.code, 2)
+            self.assertEqual(ctx2.exception.code, 2)
+
+    def test_url_polish_in_txt_only_mode_keeps_only_txt_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, _, _, env = self._setup_url_env(root)
+            out_dir = root / "polished"
+            url = "https://youtu.be/dQw4w9WgXcQ"
+            with mock.patch.dict(os.environ, env, clear=True):
+                with mock.patch.object(
+                    qwen_transcribe,
+                    "_review_items",
+                    return_value=["今天用 Claude 和 Agentic RAG 做演示。"],
+                ):
+                    rc = qwen_transcribe.main([
+                        url,
+                        "--local",
+                        "--no-vad",
+                        "--output-dir",
+                        str(out_dir),
+                        "--polish",
+                        "api",
+                        "--api-base-url",
+                        "https://example.com/v1",
+                        "--api-key",
+                        "sk-test",
+                        "--api-model",
+                        "test-model",
+                    ])
+            self.assertEqual(rc, 0)
+            expected_stem = "测试视频标题 [dQw4w9WgXcQ]"
+            self.assertEqual(
+                sorted(p.name for p in out_dir.iterdir()),
+                [f"{expected_stem}.reviewed.txt", f"{expected_stem}.txt"],
+            )
+            self.assertEqual(
+                (out_dir / f"{expected_stem}.reviewed.txt").read_text(encoding="utf-8").strip(),
+                "今天用 Claude 和 Agentic RAG 做演示。",
+            )
 
     def test_url_keep_audio_saves_audio_in_custom_output_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1714,8 +1802,10 @@ class TestUrlTranscriptionViaYtDlp(unittest.TestCase):
             self.assertEqual(rc, 0)
             kept_audio = custom_out / "测试视频标题 [dQw4w9WgXcQ].m4a"
             self.assertTrue(kept_audio.is_file())
-            self.assertTrue((custom_out / "测试视频标题 [dQw4w9WgXcQ].txt").is_file())
-            self.assertTrue((custom_out / "测试视频标题 [dQw4w9WgXcQ].srt").is_file())
+            self.assertEqual(
+                sorted(p.name for p in custom_out.iterdir()),
+                ["测试视频标题 [dQw4w9WgXcQ].m4a", "测试视频标题 [dQw4w9WgXcQ].txt"],
+            )
 
     def test_cookies_from_browser_forwarded_and_blank_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1852,11 +1942,13 @@ class TestUrlTranscriptionViaYtDlp(unittest.TestCase):
             # URL temp audio is cleaned up after server transcription; local file remains intact.
             self.assertFalse(seen_audio_paths[0].exists())
             self.assertTrue(local_audio.is_file())
-            # Outputs land in ~/Downloads/transcripts for URL and <local.parent>/transcripts for local file.
-            url_txt = home / "Downloads" / "transcripts" / "测试视频标题 [dQw4w9WgXcQ].txt"
+            # Outputs land in ~/Downloads/transcripts (txt-only for URL) and <local.parent>/transcripts (full for local).
+            url_out = home / "Downloads" / "transcripts"
+            url_txt = url_out / "测试视频标题 [dQw4w9WgXcQ].txt"
             local_txt = root / "transcripts" / "local_clip.txt"
-            self.assertTrue(url_txt.is_file())
+            self.assertEqual([p.name for p in url_out.iterdir()], ["测试视频标题 [dQw4w9WgXcQ].txt"])
             self.assertTrue(local_txt.is_file())
+            self.assertTrue((root / "transcripts" / "local_clip.srt").is_file())
             self.assertEqual(url_txt.read_text(encoding="utf-8").strip(), "server-ok:测试视频标题 [dQw4w9WgXcQ]")
             self.assertEqual(local_txt.read_text(encoding="utf-8").strip(), "server-ok:local_clip")
 
