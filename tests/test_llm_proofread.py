@@ -1,25 +1,40 @@
 """Tests for core.llm_proofread public proofreading interface."""
 from __future__ import annotations
 
+import http.server
 import io
 import json
+import os
 from pathlib import Path
+import shutil
+import socket
+import ssl
+import stat
+import subprocess
 import tempfile
 import threading
+import time
 import unittest
+import unittest.mock
 import urllib.error
 
 from core.llm_proofread import (
     LLMConfig,
+    LLMProfileInfo,
+    LLMProfilesState,
     OpenAICompatibleClient,
     PermanentProofreadError,
     ProofreadItem,
     TransientProofreadError,
     checked_corrections,
+    ensure_llm_config_file,
+    list_llm_profiles,
+    load_dictation_llm_config,
     load_llm_config,
     proofread_batches,
     proofread_dictation,
     proofread_with_api,
+    set_active_llm_profile,
     split_plain_text,
 )
 
@@ -109,6 +124,473 @@ class TestLLMConfig(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 load_llm_config(config_path=zero_timeout_file, env={})
+
+    def test_multi_profile_resolution_overrides_and_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "llm.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "active": "gemini",
+                        "timeout": 45,
+                        "dictation_timeout": 4.0,
+                        "profiles": {
+                            "gemini": {
+                                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+                                "api_key": "gem-key",
+                                "model": "gemini-2.5-flash-lite",
+                                "reasoning_effort": "",
+                            },
+                            "cerebras": {
+                                "base_url": "https://api.cerebras.ai/v1",
+                                "api_key": "csk-key",
+                                "model": "qwen-3-235b",
+                                "reasoning_effort": "none",
+                                "timeout": 20,
+                                "dictation_timeout": 2.5,
+                            },
+                            "groq": {
+                                "base_url": "https://api.groq.com/openai/v1",
+                                "api_key": "gsk-key",
+                                "model": "llama-3.3-70b-versatile",
+                                "timeout": 3.0,
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 1. Default loads active profile ("gemini") and inherits shared top-level timeouts.
+            cfg_active = load_llm_config(config_path=cfg_file, env={})
+            self.assertEqual(cfg_active.base_url, "https://generativelanguage.googleapis.com/v1beta/openai")
+            self.assertEqual(cfg_active.api_key, "gem-key")
+            self.assertEqual(cfg_active.model, "gemini-2.5-flash-lite")
+            self.assertEqual(cfg_active.timeout, 45.0)
+            self.assertIsNone(cfg_active.reasoning_effort)
+            self.assertEqual(cfg_active.profile, "gemini")
+
+            dict_active = load_dictation_llm_config(config_path=cfg_file, env={})
+            self.assertEqual(dict_active.model, "gemini-2.5-flash-lite")
+            self.assertEqual(dict_active.timeout, 4.0)
+            self.assertEqual(dict_active.profile, "gemini")
+
+            # 2. Explicit profile selects another profile with its own reasoning_effort & timeouts.
+            cfg_cerebras = load_llm_config(config_path=cfg_file, profile="cerebras", env={})
+            self.assertEqual(cfg_cerebras.base_url, "https://api.cerebras.ai/v1")
+            self.assertEqual(cfg_cerebras.api_key, "csk-key")
+            self.assertEqual(cfg_cerebras.model, "qwen-3-235b")
+            self.assertEqual(cfg_cerebras.reasoning_effort, "none")
+            self.assertEqual(cfg_cerebras.timeout, 20.0)
+            self.assertEqual(cfg_cerebras.profile, "cerebras")
+
+            dict_cerebras = load_dictation_llm_config(config_path=cfg_file, profile="cerebras", env={})
+            self.assertEqual(dict_cerebras.timeout, 2.5)
+            self.assertEqual(dict_cerebras.reasoning_effort, "none")
+
+            # 3. LLM_PROFILE env selects profile when explicit arg is not given; explicit arg wins over env.
+            cfg_env_profile = load_llm_config(config_path=cfg_file, env={"LLM_PROFILE": "groq"})
+            self.assertEqual(cfg_env_profile.model, "llama-3.3-70b-versatile")
+            self.assertEqual(cfg_env_profile.timeout, 3.0)
+            self.assertEqual(cfg_env_profile.profile, "groq")
+
+            cfg_explicit_over_env = load_llm_config(
+                config_path=cfg_file,
+                profile="cerebras",
+                env={"LLM_PROFILE": "groq"},
+            )
+            self.assertEqual(cfg_explicit_over_env.profile, "cerebras")
+
+            # 4. Env vars and CLI args still take highest precedence over the selected profile.
+            cfg_override = load_llm_config(
+                config_path=cfg_file,
+                profile="cerebras",
+                model="cli-model-override",
+                timeout=12.0,
+                env={
+                    "LLM_API_KEY": "env-key-override",
+                    "LLM_MODEL": "env-model-ignored",
+                    "LLM_REASONING_EFFORT": "low",
+                    "LLM_TIMEOUT": "99",
+                },
+            )
+            self.assertEqual(cfg_override.base_url, "https://api.cerebras.ai/v1")
+            self.assertEqual(cfg_override.api_key, "env-key-override")
+            self.assertEqual(cfg_override.model, "cli-model-override")
+            self.assertEqual(cfg_override.reasoning_effort, "low")
+            self.assertEqual(cfg_override.timeout, 12.0)
+
+            dict_env_override = load_dictation_llm_config(
+                config_path=cfg_file,
+                profile="cerebras",
+                env={"LLM_DICTATION_TIMEOUT": "1.5"},
+            )
+            self.assertEqual(dict_env_override.timeout, 1.5)
+
+    def test_dictation_timeout_precedence_env_profile_and_stricter_profile_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "llm.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "active": "strict_fast",
+                        "timeout": 60,
+                        "dictation_timeout": 5.0,
+                        "profiles": {
+                            "strict_fast": {
+                                "base_url": "https://a.example/v1",
+                                "api_key": "k1",
+                                "model": "m1",
+                                "timeout": 2.0,
+                            },
+                            "slow_batch": {
+                                "base_url": "https://b.example/v1",
+                                "api_key": "k2",
+                                "model": "m2",
+                                "timeout": 120.0,
+                            },
+                            "custom_long": {
+                                "base_url": "https://c.example/v1",
+                                "api_key": "k3",
+                                "model": "m3",
+                                "timeout": 60.0,
+                                "dictation_timeout": 8.0,
+                            },
+                            "custom_short": {
+                                "base_url": "https://d.example/v1",
+                                "api_key": "k4",
+                                "model": "m4",
+                                "timeout": 60.0,
+                                "dictation_timeout": 2.5,
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 1. Stricter per-profile timeout (2s) beats top-level dictation_timeout (5s).
+            cfg_strict = load_dictation_llm_config(config_path=cfg_file, profile="strict_fast", env={})
+            self.assertEqual(cfg_strict.timeout, 2.0)
+
+            # 2. Long batch per-profile timeout (120s) stays capped by top-level dictation_timeout (5s).
+            cfg_capped = load_dictation_llm_config(config_path=cfg_file, profile="slow_batch", env={})
+            self.assertEqual(cfg_capped.timeout, 5.0)
+
+            # 3. Per-profile dictation_timeout overrides top-level dictation_timeout both upward and downward.
+            cfg_up = load_dictation_llm_config(config_path=cfg_file, profile="custom_long", env={})
+            self.assertEqual(cfg_up.timeout, 8.0)
+            cfg_down = load_dictation_llm_config(config_path=cfg_file, profile="custom_short", env={})
+            self.assertEqual(cfg_down.timeout, 2.5)
+
+            # 4. LLM_TIMEOUT env var overrides config file's dictation_timeout (both shorter and longer).
+            cfg_env_short = load_dictation_llm_config(
+                config_path=cfg_file,
+                profile="slow_batch",
+                env={"LLM_TIMEOUT": "3.0"},
+            )
+            self.assertEqual(cfg_env_short.timeout, 3.0)
+            cfg_env_long = load_dictation_llm_config(
+                config_path=cfg_file,
+                profile="custom_short",
+                env={"LLM_TIMEOUT": "9.0"},
+            )
+            self.assertEqual(cfg_env_long.timeout, 9.0)
+
+            # 5. LLM_DICTATION_TIMEOUT still takes highest precedence over LLM_TIMEOUT.
+            cfg_env_dict = load_dictation_llm_config(
+                config_path=cfg_file,
+                profile="custom_long",
+                env={"LLM_TIMEOUT": "9.0", "LLM_DICTATION_TIMEOUT": "1.5"},
+            )
+            self.assertEqual(cfg_env_dict.timeout, 1.5)
+
+    def test_multi_profile_errors_clearly_on_missing_or_invalid_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Invalid active profile name lists available profiles.
+            bad_active = Path(tmp) / "bad_active.json"
+            bad_active.write_text(
+                json.dumps(
+                    {
+                        "active": "missing-one",
+                        "profiles": {
+                            "gemini": {"base_url": "https://a.example/v1", "api_key": "k1", "model": "m1"},
+                            "groq": {"base_url": "https://b.example/v1", "api_key": "k2", "model": "m2"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as cm:
+                load_llm_config(config_path=bad_active, env={})
+            self.assertIn("missing-one", str(cm.exception))
+            self.assertIn("gemini", str(cm.exception))
+            self.assertIn("groq", str(cm.exception))
+
+            # 2. Missing active key when profiles are defined.
+            no_active = Path(tmp) / "no_active.json"
+            no_active.write_text(
+                json.dumps(
+                    {
+                        "profiles": {
+                            "gemini": {"base_url": "https://a.example/v1", "api_key": "k1", "model": "m1"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as cm_no_active:
+                load_llm_config(config_path=no_active, env={})
+            self.assertIn("active", str(cm_no_active.exception))
+            self.assertIn("gemini", str(cm_no_active.exception))
+
+            # 3. Unknown explicit --profile name.
+            with self.assertRaises(ValueError) as cm_unknown:
+                load_llm_config(config_path=bad_active, profile="nope", env={})
+            self.assertIn("nope", str(cm_unknown.exception))
+            self.assertIn("gemini", str(cm_unknown.exception))
+
+            # 4. Explicit profile on legacy flat config fails clearly.
+            flat = Path(tmp) / "flat.json"
+            flat.write_text(
+                json.dumps({"base_url": "https://a.example/v1", "api_key": "k1", "model": "m1"}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as cm_flat:
+                load_llm_config(config_path=flat, profile="gemini", env={})
+            self.assertIn("profiles", str(cm_flat.exception))
+
+            # 5. Non-dict profiles value fails clearly.
+            bad_profiles = Path(tmp) / "bad_profiles.json"
+            bad_profiles.write_text(json.dumps({"active": "a", "profiles": ["a"]}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_llm_config(config_path=bad_profiles, env={})
+
+            # 6. Full explicit CLI or env credentials still work even if active in llm.json is invalid,
+            #    unless an invalid profile was explicitly requested.
+            cfg_override = load_llm_config(
+                config_path=bad_active,
+                base_url="https://override.example/v1",
+                api_key="override-key",
+                model="override-model",
+                env={},
+            )
+            self.assertEqual(cfg_override.model, "override-model")
+            self.assertIsNone(cfg_override.profile)
+            with self.assertRaises(ValueError):
+                load_llm_config(
+                    config_path=bad_active,
+                    profile="nope",
+                    base_url="https://override.example/v1",
+                    api_key="override-key",
+                    model="override-model",
+                    env={},
+                )
+
+            # 7. Non-dict profile entries are excluded from available profile hints across all APIs.
+            mixed_profiles = Path(tmp) / "mixed_profiles.json"
+            mixed_profiles.write_text(
+                json.dumps(
+                    {
+                        "active": "missing-one",
+                        "profiles": {
+                            "gemini": {"base_url": "https://a.example/v1", "api_key": "k1", "model": "m1"},
+                            "corrupt_entry": "not-a-dict",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as cm_mixed:
+                load_llm_config(config_path=mixed_profiles, env={})
+            self.assertIn("gemini", str(cm_mixed.exception))
+            self.assertNotIn("corrupt_entry", str(cm_mixed.exception))
+
+            with self.assertRaises(ValueError) as cm_corrupt_pick:
+                load_llm_config(config_path=mixed_profiles, profile="corrupt_entry", env={})
+            self.assertIn("JSON 对象", str(cm_corrupt_pick.exception))
+
+    def test_list_llm_profiles_covers_multi_profile_invalid_active_legacy_missing_and_corrupt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Missing file
+            missing = Path(tmp) / "missing.json"
+            state_missing = list_llm_profiles(missing)
+            self.assertIsInstance(state_missing, LLMProfilesState)
+            self.assertFalse(state_missing.exists)
+            self.assertFalse(state_missing.is_multi_profile)
+            self.assertEqual(state_missing.profiles, ())
+            self.assertIsNone(state_missing.error)
+
+            # 2. Legacy flat file
+            flat = Path(tmp) / "flat.json"
+            flat.write_text(
+                json.dumps(
+                    {
+                        "base_url": "https://api.example.com/v1",
+                        "api_key": "k",
+                        "model": "gemini-2.5-flash-lite",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state_flat = list_llm_profiles(flat)
+            self.assertTrue(state_flat.exists)
+            self.assertFalse(state_flat.is_multi_profile)
+            self.assertEqual(state_flat.legacy_model, "gemini-2.5-flash-lite")
+            self.assertEqual(state_flat.profiles, ())
+            self.assertIsNone(state_flat.error)
+
+            # 3. Multi-profile with valid active
+            multi = Path(tmp) / "multi.json"
+            multi.write_text(
+                json.dumps(
+                    {
+                        "active": "cerebras",
+                        "timeout": 60,
+                        "profiles": {
+                            "gemini": {
+                                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                                "api_key": "",
+                                "model": "gemini-2.5-flash-lite",
+                            },
+                            "cerebras": {
+                                "base_url": "https://api.cerebras.ai/v1",
+                                "api_key": "csk-secret",
+                                "model": "qwen-3-235b",
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state_multi = list_llm_profiles(multi)
+            self.assertTrue(state_multi.exists)
+            self.assertTrue(state_multi.is_multi_profile)
+            self.assertEqual(state_multi.active, "cerebras")
+            self.assertTrue(state_multi.active_valid)
+            self.assertEqual(
+                state_multi.profiles,
+                (
+                    LLMProfileInfo(
+                        name="gemini",
+                        model="gemini-2.5-flash-lite",
+                        base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+                        has_api_key=False,
+                        active=False,
+                    ),
+                    LLMProfileInfo(
+                        name="cerebras",
+                        model="qwen-3-235b",
+                        base_url="https://api.cerebras.ai/v1",
+                        has_api_key=True,
+                        active=True,
+                    ),
+                ),
+            )
+
+            # 4. Multi-profile with invalid active still exposes all profiles for recovery
+            bad_active = Path(tmp) / "bad_active.json"
+            bad_active.write_text(
+                json.dumps(
+                    {
+                        "active": "deleted-profile",
+                        "profiles": {
+                            "gemini": {"base_url": "https://a.example/v1", "api_key": "k1", "model": "m1"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state_bad = list_llm_profiles(bad_active)
+            self.assertTrue(state_bad.is_multi_profile)
+            self.assertEqual(state_bad.active, "deleted-profile")
+            self.assertFalse(state_bad.active_valid)
+            self.assertEqual([p.name for p in state_bad.profiles], ["gemini"])
+            self.assertFalse(state_bad.profiles[0].active)
+
+            # 5. Corrupt JSON returns structured error without crashing
+            corrupt = Path(tmp) / "corrupt.json"
+            corrupt.write_text("{invalid json", encoding="utf-8")
+            state_corrupt = list_llm_profiles(corrupt)
+            self.assertTrue(state_corrupt.exists)
+            self.assertTrue(state_corrupt.error)
+
+    def test_set_active_llm_profile_persists_atomically_preserves_keys_and_0600_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "llm.json"
+            original_payload = {
+                "active": "gemini",
+                "timeout": 45,
+                "dictation_timeout": 4,
+                "custom_note": "keep-me",
+                "profiles": {
+                    "gemini": {
+                        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                        "api_key": "gem-secret-123",
+                        "model": "gemini-2.5-flash-lite",
+                        "reasoning_effort": "",
+                    },
+                    "groq": {
+                        "base_url": "https://api.groq.com/openai/v1",
+                        "api_key": "gsk-secret-456",
+                        "model": "llama-3.3-70b-versatile",
+                        "dictation_timeout": 2.0,
+                    },
+                },
+            }
+            cfg_file.write_text(json.dumps(original_payload, indent=2) + "\n", encoding="utf-8")
+            if os.name == "posix":
+                cfg_file.chmod(0o644)
+
+            switched = set_active_llm_profile("groq", config_path=cfg_file)
+            self.assertEqual(switched.name, "groq")
+            self.assertEqual(switched.model, "llama-3.3-70b-versatile")
+            self.assertTrue(switched.has_api_key)
+            self.assertTrue(switched.active)
+
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(cfg_file.stat().st_mode), 0o600)
+
+            saved_text = cfg_file.read_text(encoding="utf-8")
+            saved = json.loads(saved_text)
+            self.assertEqual(saved["active"], "groq")
+            self.assertEqual(saved["timeout"], 45)
+            self.assertEqual(saved["dictation_timeout"], 4)
+            self.assertEqual(saved["custom_note"], "keep-me")
+            self.assertEqual(saved["profiles"], original_payload["profiles"])
+
+            # Next config load picks up the newly switched profile immediately.
+            loaded = load_llm_config(config_path=cfg_file, env={})
+            self.assertEqual(loaded.profile, "groq")
+            self.assertEqual(loaded.api_key, "gsk-secret-456")
+
+            # Invalid switch fails cleanly without mutating disk.
+            with self.assertRaises(ValueError) as cm:
+                set_active_llm_profile("nonexistent", config_path=cfg_file)
+            self.assertIn("nonexistent", str(cm.exception))
+            self.assertEqual(json.loads(cfg_file.read_text(encoding="utf-8"))["active"], "groq")
+
+            # Legacy flat config refuses switching cleanly.
+            flat = Path(tmp) / "flat.json"
+            flat.write_text(json.dumps({"base_url": "https://a/v1", "api_key": "k", "model": "m"}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                set_active_llm_profile("gemini", config_path=flat)
+
+    def test_ensure_llm_config_file_writes_multi_profile_template_with_0600_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "llm.json"
+            ensure_llm_config_file(target)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+            data = json.loads(target.read_text(encoding="utf-8"))
+            self.assertIn("active", data)
+            self.assertIn("profiles", data)
+            self.assertIsInstance(data["profiles"], dict)
+            self.assertIn(data["active"], data["profiles"])
+            active_profile = data["profiles"][data["active"]]
+            self.assertIn("base_url", active_profile)
+            self.assertIn("api_key", active_profile)
+            self.assertIn("model", active_profile)
 
 
 class TestCheckedCorrections(unittest.TestCase):
@@ -490,6 +972,482 @@ class TestDictationProofread(unittest.TestCase):
         self.assertEqual(proofread_dictation("原始测试句子", ok_client), "清理后的句子")
         self.assertNotIn("当前输入应用", seen_prompts[0])
         self.assertNotIn("参考热词", seen_prompts[0])
+
+    def test_dictation_prompt_guards_against_forcing_mismatched_hotwords_or_unrelated_jargon(self) -> None:
+        recorded_messages: list[tuple[str, str]] = []
+
+        def fake_post(
+            _url: str,
+            _headers: dict[str, str],
+            body: dict[str, object],
+            _timeout: float,
+        ) -> dict[str, object]:
+            messages = body["messages"]
+            assert isinstance(messages, list)
+            recorded_messages.append((str(messages[0]["content"]), str(messages[1]["content"])))
+            return {"choices": [{"message": {"content": '{"text": "给我 full access 权限"}'}}]}
+
+        cfg = LLMConfig(base_url="https://api.example.com/v1", api_key="k", model="m", timeout=5.0)
+        client = OpenAICompatibleClient(cfg, http_post=fake_post)
+        proofread_dictation(
+            "给我 full access 权限",
+            client,
+            hotwords=["福爱思", "Kubernetes", "Claude"],
+            app_name="Ghostty",
+        )
+
+        self.assertEqual(len(recorded_messages), 1)
+        system_msg, user_msg = recorded_messages[0]
+
+        # Must require BOTH phonetic similarity AND sentence meaning/context fit.
+        self.assertIn("读音相近", system_msg)
+        self.assertIn("句意", system_msg)
+        # Must explicitly forbid forcing hotwords onto semantically mismatched phrases.
+        self.assertIn("生搬硬套", system_msg)
+        self.assertIn("句意不符", system_msg)
+        # Must explicitly forbid replacing ordinary everyday words with unrelated technical jargon/brand names.
+        self.assertIn("普通", system_msg)
+        self.assertIn("技术术语", system_msg)
+        # Must instruct preserving original text when uncertain.
+        self.assertIn("不确定", system_msg)
+        self.assertIn("保留原文", system_msg)
+
+        # Hotwords instruction in user prompt must also reinforce conservative matching.
+        self.assertIn("句意上下文", user_msg)
+        self.assertIn("严禁强行套用", user_msg)
+        self.assertIn("普通用语", user_msg)
+
+
+class _KeepAliveTestServer:
+    """Real loopback HTTP/1.1 (or HTTPS) Keep-Alive server for testing connection reuse & recovery."""
+
+    def __init__(self, responder, *, ssl_context: ssl.SSLContext | None = None) -> None:
+        self.responder = responder
+        self.lock = threading.Lock()
+        self.accepted_connections = 0
+        self.request_count = 0
+        self.client_ports: list[int] = []
+        self.connection_headers: list[str] = []
+        self._active_sockets: list[socket.socket] = []
+
+        owner = self
+
+        class _Server(http.server.ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+            def get_request(self):
+                sock, addr = super().get_request()
+                with owner.lock:
+                    owner.accepted_connections += 1
+                    owner._active_sockets.append(sock)
+                return sock, addr
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_body = self.rfile.read(length) if length else b""
+                payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                conn_hdr = str(self.headers.get("Connection", ""))
+                port = int(self.client_address[1])
+                with owner.lock:
+                    owner.request_count += 1
+                    req_idx = owner.request_count
+                    owner.client_ports.append(port)
+                    owner.connection_headers.append(conn_hdr)
+
+                action = owner.responder(req_idx, self, payload)
+                if action is None:
+                    # Responder intentionally closed or aborted the connection.
+                    self.close_connection = True
+                    return
+                status, resp_obj, extra_headers, close_after = action
+                body_bytes = (
+                    resp_obj.encode("utf-8")
+                    if isinstance(resp_obj, str)
+                    else json.dumps(resp_obj, ensure_ascii=False).encode("utf-8")
+                )
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body_bytes)))
+                for k, v in (extra_headers or {}).items():
+                    self.send_header(k, v)
+                if close_after:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                self.end_headers()
+                self.wfile.write(body_bytes)
+                self.wfile.flush()
+
+        self._server = _Server(("127.0.0.1", 0), _Handler)
+        if ssl_context is not None:
+            self._server.socket = ssl_context.wrap_socket(self._server.socket, server_side=True)
+            scheme = "https"
+        else:
+            scheme = "http"
+        self.base_url = f"{scheme}://127.0.0.1:{self._server.server_port}/v1"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def force_close_all_sockets(self) -> None:
+        with self.lock:
+            sockets = list(self._active_sockets)
+            self._active_sockets.clear()
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        self.force_close_all_sockets()
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2.0)
+
+    def __enter__(self) -> _KeepAliveTestServer:
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
+
+
+class TestKeepAliveConnectionPool(unittest.TestCase):
+    def test_reuses_persistent_keep_alive_connection_across_sequential_requests(self) -> None:
+        def ok_responder(req_idx: int, _handler, _body):
+            return (
+                200,
+                {"choices": [{"message": {"content": json.dumps({"text": f"句{req_idx}"}, ensure_ascii=False)}}]},
+                None,
+                False,
+            )
+
+        with _KeepAliveTestServer(ok_responder) as server:
+            cfg = LLMConfig(base_url=server.base_url, api_key="k", model="m", timeout=5.0)
+            with OpenAICompatibleClient(cfg) as client:
+                out1 = proofread_dictation("第一句语音测试文本", client)
+                out2 = proofread_dictation("第二句语音测试文本", client)
+                out3 = proofread_dictation("第三句语音测试文本", client)
+
+            self.assertEqual([out1, out2, out3], ["句1", "句2", "句3"])
+            self.assertEqual(server.request_count, 3)
+            self.assertEqual(server.accepted_connections, 1)
+            self.assertEqual(len(set(server.client_ports)), 1)
+            self.assertTrue(
+                all(hdr.lower() == "keep-alive" for hdr in server.connection_headers),
+                msg=f"Expected Connection: keep-alive headers, got {server.connection_headers!r}",
+            )
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl binary required for local TLS cert")
+    def test_reuses_persistent_https_tls_connection_across_sequential_requests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cert_file = Path(tmp) / "cert.pem"
+            key_file = Path(tmp) / "key.pem"
+            proc = subprocess.run(
+                [
+                    "openssl",
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-keyout",
+                    str(key_file),
+                    "-out",
+                    str(cert_file),
+                    "-days",
+                    "1",
+                    "-nodes",
+                    "-subj",
+                    "/CN=127.0.0.1",
+                    "-addext",
+                    "subjectAltName=IP:127.0.0.1",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                self.skipTest(f"openssl cert generation failed: {proc.stderr}")
+
+            server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server_ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
+            client_ctx = ssl.create_default_context(cafile=str(cert_file))
+
+            def ok_responder(req_idx: int, _handler, _body):
+                return (
+                    200,
+                    {"choices": [{"message": {"content": json.dumps({"text": f"TLS句{req_idx}"}, ensure_ascii=False)}}]},
+                    None,
+                    False,
+                )
+
+            with _KeepAliveTestServer(ok_responder, ssl_context=server_ctx) as server:
+                cfg = LLMConfig(base_url=server.base_url, api_key="k", model="m", timeout=5.0)
+                with OpenAICompatibleClient(cfg, ssl_context=client_ctx) as client:
+                    out1 = proofread_dictation("第一句加密测试语音", client)
+                    out2 = proofread_dictation("第二句加密测试语音", client)
+
+                self.assertEqual([out1, out2], ["TLS句1", "TLS句2"])
+                self.assertEqual(server.request_count, 2)
+                self.assertEqual(server.accepted_connections, 1)
+                self.assertEqual(len(set(server.client_ports)), 1)
+
+    def test_recovers_transparently_when_server_drops_idle_or_reused_keep_alive_socket(self) -> None:
+        # Case A: Server force-closes idle socket between request 1 and request 2.
+        def ok_responder(req_idx: int, _handler, _body):
+            return (
+                200,
+                {"choices": [{"message": {"content": json.dumps({"text": f"恢复{req_idx}"}, ensure_ascii=False)}}]},
+                None,
+                False,
+            )
+
+        with _KeepAliveTestServer(ok_responder) as server:
+            cfg = LLMConfig(base_url=server.base_url, api_key="k", model="m", timeout=5.0)
+            with OpenAICompatibleClient(cfg) as client:
+                self.assertEqual(proofread_dictation("第一句语音测试文本", client), "恢复1")
+                self.assertEqual(server.accepted_connections, 1)
+
+                # Simulate server closing idle keep-alive socket without telling the client.
+                server.force_close_all_sockets()
+                time.sleep(0.05)
+
+                self.assertEqual(proofread_dictation("第二句语音测试文本", client), "恢复2")
+                self.assertEqual(server.accepted_connections, 2)
+
+                # Subsequent request reuses the freshly established connection #2.
+                self.assertEqual(proofread_dictation("第三句语音测试文本", client), "恢复3")
+                self.assertEqual(server.accepted_connections, 2)
+
+        # Case B: Server aborts mid-request (RemoteDisconnected) on a reused connection.
+        dropped_once = False
+
+        def drop_on_second_responder(req_idx: int, _handler, _body):
+            nonlocal dropped_once
+            if req_idx == 2 and not dropped_once:
+                dropped_once = True
+                return None  # Drop socket without sending status line
+            return (
+                200,
+                {"choices": [{"message": {"content": json.dumps({"text": f"重试后{req_idx}"}, ensure_ascii=False)}}]},
+                None,
+                False,
+            )
+
+        with _KeepAliveTestServer(drop_on_second_responder) as server:
+            cfg = LLMConfig(base_url=server.base_url, api_key="k", model="m", timeout=5.0)
+            with OpenAICompatibleClient(cfg) as client:
+                self.assertEqual(proofread_dictation("第一句正常请求文本", client), "重试后1")
+                self.assertEqual(proofread_dictation("第二句遇到断开重连", client), "重试后3")
+                self.assertTrue(dropped_once)
+                self.assertEqual(server.accepted_connections, 2)
+
+    def test_does_not_mask_http_errors_or_timeouts_on_reused_connection(self) -> None:
+        def error_responder(req_idx: int, _handler, _body):
+            if req_idx == 1:
+                return (
+                    200,
+                    {"choices": [{"message": {"content": '{"text": "热身成功"}'}}]},
+                    None,
+                    False,
+                )
+            if req_idx == 2:
+                return (401, {"error": "bad key"}, None, False)
+            if req_idx == 3:
+                return (500, {"error": "server boom"}, None, False)
+            if req_idx == 4:
+                return (
+                    200,
+                    {"choices": [{"message": {"content": '{"text": "再次热身"}'}}]},
+                    None,
+                    False,
+                )
+            # Slow response to trigger read timeout on reused connection
+            time.sleep(0.4)
+            return (
+                200,
+                {"choices": [{"message": {"content": '{"text": "太慢了"}'}}]},
+                None,
+                False,
+            )
+
+        with _KeepAliveTestServer(error_responder) as server:
+            cfg = LLMConfig(base_url=server.base_url, api_key="k", model="m", timeout=0.15)
+            with OpenAICompatibleClient(cfg) as client:
+                self.assertEqual(proofread_dictation("第一句热身请求文本", client), "热身成功")
+
+                # 401 -> PermanentProofreadError, NOT retried by pool
+                with self.assertRaises(PermanentProofreadError):
+                    proofread_dictation("第二句认证失败文本", client)
+                self.assertEqual(server.request_count, 2)
+
+                # 500 -> TransientProofreadError, NOT retried by pool
+                with self.assertRaises(TransientProofreadError):
+                    proofread_dictation("第三句服务端错误文本", client)
+                self.assertEqual(server.request_count, 3)
+
+                # Warm up again so req #5 runs on a reused keep-alive connection, then times out
+                self.assertEqual(proofread_dictation("第四句再次热身文本", client), "再次热身")
+                with self.assertRaises(TransientProofreadError):
+                    proofread_dictation("第五句超时请求文本", client)
+                # Timeout must NOT be silently retried on a fresh connection.
+                self.assertEqual(server.request_count, 5)
+
+    def test_thread_safe_concurrent_batch_proofreading_reuses_connections_and_closes_cleanly(self) -> None:
+        in_flight = 0
+        peak_in_flight = 0
+        state_lock = threading.Lock()
+        # Require at least 2 workers overlapping to prove real concurrency.
+        overlap_event = threading.Event()
+
+        def batch_responder(_req_idx: int, _handler, body):
+            nonlocal in_flight, peak_in_flight
+            with state_lock:
+                in_flight += 1
+                peak_in_flight = max(peak_in_flight, in_flight)
+                if in_flight >= 2:
+                    overlap_event.set()
+            overlap_event.wait(timeout=0.15)
+            time.sleep(0.02)
+            with state_lock:
+                in_flight -= 1
+            user_msg = str(body["messages"][1]["content"])
+            batch = json.loads(user_msg.splitlines()[-1])
+            corrections = [{"id": item["id"], "text": f"OK:{item['text']}"} for item in batch]
+            return (
+                200,
+                {"choices": [{"message": {"content": json.dumps({"corrections": corrections}, ensure_ascii=False)}}]},
+                None,
+                False,
+            )
+
+        items = [ProofreadItem(i, f"第{i}句") for i in range(1, 25)]
+        with _KeepAliveTestServer(batch_responder) as server:
+            cfg = LLMConfig(base_url=server.base_url, api_key="k", model="m", timeout=5.0)
+            with OpenAICompatibleClient(cfg) as client:
+                out = proofread_with_api(
+                    items,
+                    client,
+                    batch_size=2,
+                    overlap=1,
+                    max_workers=4,
+                    max_retries=1,
+                )
+                self.assertEqual(out, [f"OK:第{i}句" for i in range(1, 25)])
+                self.assertEqual(server.request_count, 12)
+                self.assertGreaterEqual(peak_in_flight, 2)
+                self.assertLessEqual(server.accepted_connections, 4)
+
+                # Explicit close() releases pooled idle sockets so a subsequent call opens a fresh connection.
+                before_close_conns = server.accepted_connections
+                client.close()
+                after_close = proofread_with_api(
+                    [ProofreadItem(1, "关闭后测试")],
+                    client,
+                    batch_size=1,
+                    overlap=0,
+                    max_workers=1,
+                    max_retries=1,
+                )
+                self.assertEqual(after_close, ["OK:关闭后测试"])
+                self.assertEqual(server.accepted_connections, before_close_conns + 1)
+
+    def test_unsupported_proxy_scheme_falls_back_cleanly_to_urllib(self) -> None:
+        cfg = LLMConfig(base_url="https://api.example.com/v1", api_key="k", model="m", timeout=5.0)
+        fallback_calls: list[str] = []
+
+        def fake_default_post(url: str, _h: dict[str, str], _b: dict[str, object], _t: float) -> dict[str, object]:
+            fallback_calls.append(url)
+            return {"choices": [{"message": {"content": '{"text": "代理回退成功"}'}}]}
+
+        with unittest.mock.patch("urllib.request.proxy_bypass", return_value=False):
+            with unittest.mock.patch("urllib.request.getproxies", return_value={"https": "socks5://127.0.0.1:1080"}):
+                with unittest.mock.patch("core.llm_proofread._default_http_post", side_effect=fake_default_post):
+                    with OpenAICompatibleClient(cfg) as client:
+                        out = proofread_dictation("测试不支持的代理协议回退", client)
+
+        self.assertEqual(out, "代理回退成功")
+        self.assertEqual(fallback_calls, ["https://api.example.com/v1/chat/completions"])
+
+    def test_follows_307_and_308_redirects_preserving_post_body_and_stripping_cross_origin_auth(self) -> None:
+        # 1. Same-origin relative 307 redirect preserves POST body and Authorization header.
+        seen_paths: list[str] = []
+        seen_auths: list[str | None] = []
+        seen_models: list[object] = []
+
+        def same_origin_307(_req_idx: int, handler, body):
+            seen_paths.append(handler.path)
+            seen_auths.append(handler.headers.get("Authorization"))
+            seen_models.append(body.get("model"))
+            if handler.path == "/v1/chat/completions":
+                return (307, {"redirect": True}, {"Location": "/v2/chat/completions"}, False)
+            return (
+                200,
+                {"choices": [{"message": {"content": '{"text": "同源307成功"}'}}]},
+                None,
+                False,
+            )
+
+        with _KeepAliveTestServer(same_origin_307) as server:
+            cfg = LLMConfig(base_url=server.base_url, api_key="secret-token", model="m-307", timeout=5.0)
+            with OpenAICompatibleClient(cfg) as client:
+                out = proofread_dictation("测试同源三零七跳转", client)
+
+        self.assertEqual(out, "同源307成功")
+        self.assertEqual(seen_paths, ["/v1/chat/completions", "/v2/chat/completions"])
+        self.assertEqual(seen_auths, ["Bearer secret-token", "Bearer secret-token"])
+        self.assertEqual(seen_models, ["m-307", "m-307"])
+
+        # 2. Cross-origin 308 redirect (different port) preserves POST body but strips Authorization.
+        target_auths: list[str | None] = []
+        target_bodies: list[dict[str, object]] = []
+
+        def target_responder(_req_idx: int, handler, body):
+            target_auths.append(handler.headers.get("Authorization"))
+            target_bodies.append(dict(body))
+            return (
+                200,
+                {"choices": [{"message": {"content": '{"text": "跨源308成功"}'}}]},
+                None,
+                False,
+            )
+
+        with _KeepAliveTestServer(target_responder) as target_server:
+            target_endpoint = f"{target_server.base_url}/chat/completions"
+
+            def origin_308(_req_idx: int, _handler, _body):
+                return (308, {"redirect": True}, {"Location": target_endpoint}, False)
+
+            with _KeepAliveTestServer(origin_308) as origin_server:
+                cfg = LLMConfig(base_url=origin_server.base_url, api_key="top-secret", model="m-308", timeout=5.0)
+                with OpenAICompatibleClient(cfg) as client:
+                    out2 = proofread_dictation("测试跨源三零八跳转", client)
+
+        self.assertEqual(out2, "跨源308成功")
+        self.assertEqual(target_auths, [None])
+        self.assertEqual(len(target_bodies), 1)
+        self.assertEqual(target_bodies[0].get("model"), "m-308")
+
+        # 3. Exceeding max 3 redirect hops fails cleanly instead of looping infinitely.
+        def infinite_307(_req_idx: int, _handler, _body):
+            return (307, {"loop": True}, {"Location": "/v1/chat/completions"}, False)
+
+        with _KeepAliveTestServer(infinite_307) as loop_server:
+            cfg = LLMConfig(base_url=loop_server.base_url, api_key="k", model="m", timeout=5.0)
+            with OpenAICompatibleClient(cfg) as client:
+                with self.assertRaises(PermanentProofreadError):
+                    proofread_dictation("测试重定向次数上限", client)
+            # Initial attempt + 3 redirect hops = 4 requests total.
+            self.assertEqual(loop_server.request_count, 4)
 
 
 if __name__ == "__main__":

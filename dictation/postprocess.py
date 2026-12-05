@@ -1,6 +1,7 @@
 """Pure-Python dictation settings persistence and optional LLM post-correction pipeline."""
 from __future__ import annotations
 
+import atexit
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import json
@@ -22,11 +23,15 @@ except ImportError:
     import textproc as _textproc  # type: ignore[no-redef]
 
 LLMConfig = _llm.LLMConfig
+LLMProfileInfo = _llm.LLMProfileInfo
+LLMProfilesState = _llm.LLMProfilesState
 OpenAICompatibleClient = _llm.OpenAICompatibleClient
 DEFAULT_DICTATION_TIMEOUT = _llm.DEFAULT_DICTATION_TIMEOUT_SECONDS
 ensure_llm_config_file = _llm.ensure_llm_config_file
+list_llm_profiles = _llm.list_llm_profiles
 load_dictation_llm_config = _llm.load_dictation_llm_config
 proofread_dictation = _llm.proofread_dictation
+_set_active_llm_profile_file = _llm.set_active_llm_profile
 
 apply_replacements = _textproc.apply_replacements
 clean_fillers = _textproc.clean_fillers
@@ -34,8 +39,80 @@ clean_fillers = _textproc.clean_fillers
 DEFAULT_SETTINGS: dict[str, bool] = {
     "echo_cancel": False,
     "llm_polish": False,
+    "streaming_dictation": True,
 }
 DEFAULT_LLM_MIN_CHARS = 6
+
+_CLIENT_CACHE_LOCK = threading.Lock()
+_cached_client_key: tuple[LLMConfig, object] | None = None
+_cached_client: OpenAICompatibleClient | None = None
+
+
+def _close_client_quietly(client: object | None) -> None:
+    if client is None:
+        return
+    close_fn = getattr(client, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def close_dictation_llm_client() -> None:
+    """Close and clear the cached dictation LLM client and its persistent connections."""
+    global _cached_client_key, _cached_client
+    with _CLIENT_CACHE_LOCK:
+        old_client = _cached_client
+        _cached_client = None
+        _cached_client_key = None
+    _close_client_quietly(old_client)
+
+
+def set_active_llm_profile(profile: str, config_path: Path | None = None) -> LLMProfileInfo:
+    """Switch the active LLM profile in llm.json and close any cached Keep-Alive client."""
+    info = _set_active_llm_profile_file(profile, config_path=config_path)
+    close_dictation_llm_client()
+    return info
+
+
+def _get_or_create_dictation_client(
+    cfg: LLMConfig,
+    client_factory: Callable[[LLMConfig], OpenAICompatibleClient] | None,
+) -> OpenAICompatibleClient:
+    global _cached_client_key, _cached_client
+    effective_factory = client_factory or OpenAICompatibleClient
+    with _CLIENT_CACHE_LOCK:
+        if (
+            _cached_client is not None
+            and _cached_client_key is not None
+            and _cached_client_key[0] == cfg
+            and _cached_client_key[1] is effective_factory
+        ):
+            return _cached_client
+
+    new_client = effective_factory(cfg)
+    old_client: OpenAICompatibleClient | None = None
+    with _CLIENT_CACHE_LOCK:
+        if (
+            _cached_client is not None
+            and _cached_client_key is not None
+            and _cached_client_key[0] == cfg
+            and _cached_client_key[1] is effective_factory
+        ):
+            # Another thread initialized the exact same client concurrently.
+            old_client = new_client
+            result = _cached_client
+        else:
+            old_client = _cached_client
+            _cached_client = new_client
+            _cached_client_key = (cfg, effective_factory)
+            result = new_client
+    _close_client_quietly(old_client)
+    return result
+
+
+atexit.register(close_dictation_llm_client)
 
 
 @dataclass(frozen=True)
@@ -142,8 +219,12 @@ def postprocess_utterance(
 
     t0 = time.monotonic()
     try:
-        cfg = load_dictation_llm_config(config_path=config_path, env=env)
-        client = (client_factory or OpenAICompatibleClient)(cfg)
+        try:
+            cfg = load_dictation_llm_config(config_path=config_path, env=env)
+        except Exception:
+            close_dictation_llm_client()
+            raise
+        client = _get_or_create_dictation_client(cfg, client_factory)
         corrected = proofread_dictation(
             cleaned,
             client,
@@ -250,3 +331,91 @@ def deliver_text(
             flash_seconds=3.5,
             flash_mode="info",
         )
+
+
+@dataclass(frozen=True)
+class ProfileMenuEntry:
+    """Menu item descriptor for the macOS LLM profile switcher submenu."""
+
+    title: str
+    profile_name: str | None
+    checked: bool = False
+    enabled: bool = False
+
+
+def build_profile_menu_entries(config_path: Path | None = None) -> tuple[str, list[ProfileMenuEntry]]:
+    """Build submenu title and entries reflecting current llm.json state without crashing."""
+    state = list_llm_profiles(config_path)
+    if state.error:
+        return (
+            "切换校对模型（配置有误）",
+            [ProfileMenuEntry(title=f"配置解析失败：{state.error}", profile_name=None, enabled=False)],
+        )
+    if not state.exists:
+        return (
+            "切换校对模型",
+            [
+                ProfileMenuEntry(
+                    title="尚未创建 llm.json（点击“编辑大模型配置…”初始化）",
+                    profile_name=None,
+                    enabled=False,
+                )
+            ],
+        )
+    if not state.is_multi_profile:
+        model_label = state.legacy_model or "未填写 model"
+        submenu_title = (
+            f"切换校对模型（单模型：{state.legacy_model}）"
+            if state.legacy_model
+            else "切换校对模型（单模型配置）"
+        )
+        return (
+            submenu_title,
+            [
+                ProfileMenuEntry(title=f"当前使用单模型配置：{model_label}", profile_name=None, enabled=False),
+                ProfileMenuEntry(
+                    title="在 llm.json 中添加 profiles 字段即可一键切换",
+                    profile_name=None,
+                    enabled=False,
+                ),
+            ],
+        )
+
+    entries: list[ProfileMenuEntry] = []
+    if state.active and not state.active_valid:
+        submenu_title = "切换校对模型（当前方案无效）"
+        entries.append(
+            ProfileMenuEntry(
+                title=f"当前 active「{state.active}」无效，请重新选择",
+                profile_name=None,
+                enabled=False,
+            )
+        )
+    elif state.active_valid and state.active:
+        submenu_title = f"切换校对模型（当前：{state.active}）"
+    else:
+        submenu_title = "切换校对模型（未选择方案）"
+
+    if not state.profiles:
+        entries.append(
+            ProfileMenuEntry(
+                title="llm.json 中尚未配置任何模型方案",
+                profile_name=None,
+                enabled=False,
+            )
+        )
+        return submenu_title, entries
+
+    for info in state.profiles:
+        label = f"{info.name}（{info.model}）" if info.model else info.name
+        if not info.has_api_key:
+            label += " · 未填密钥"
+        entries.append(
+            ProfileMenuEntry(
+                title=label,
+                profile_name=info.name,
+                checked=info.active,
+                enabled=True,
+            )
+        )
+    return submenu_title, entries

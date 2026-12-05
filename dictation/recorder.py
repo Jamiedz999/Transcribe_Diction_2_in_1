@@ -98,29 +98,55 @@ class _Chunks:
             self.sr = sr
             self.frames.append((now, arr))
 
+    @classmethod
+    def _assemble_frames(
+        cls,
+        frames: list[tuple[float, np.ndarray]],
+        sr: int,
+        *,
+        start_index: int = 0,
+    ) -> tuple[np.ndarray, float | None, int]:
+        """按统一累计时间线拼接音频块，返回 (从 start_index 起的音频, t0, 该切片补齐的静音样本数)。"""
+        if not frames or sr <= 0:
+            return np.zeros(0, dtype=np.float32), None, 0
+        t0 = frames[0][0] - len(frames[0][1]) / sr
+        parts: list[np.ndarray] = []
+        filled = 0
+        pos = 0  # 从 t0 起的累计已输出样本数
+        for idx, (arrival, arr) in enumerate(frames):
+            start = arrival - len(arr) / sr  # 这一块第一个样本的大致时间
+            gap = start - (t0 + pos / sr)
+            if gap > cls.GAP_FILL_MIN_SEC:
+                z = int(round(gap * sr))
+                if idx >= start_index:
+                    parts.append(np.zeros(z, dtype=np.float32))
+                    filled += z
+                pos += z
+            if idx >= start_index:
+                parts.append(arr)
+            pos += len(arr)
+        audio = np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
+        return audio, t0, filled
+
+    def read_from(self, cursor: int) -> tuple[np.ndarray, int, int]:
+        """非破坏性地读取从 cursor 开始的新到达音频块，与 take() 共用完全一致的累计时间线。"""
+        with self.lock:
+            total = len(self.frames)
+            sr = self.sr
+            if cursor >= total:
+                return np.zeros(0, dtype=np.float32), sr, total
+            frames_snapshot = list(self.frames[:total])
+        audio, _, _ = self._assemble_frames(frames_snapshot, sr, start_index=max(0, cursor))
+        return audio, sr, total
+
     def take(self) -> tuple[np.ndarray, float | None]:
         with self.lock:
             frames, self.frames = self.frames, []
             sr = self.sr
-        if not frames:
-            return np.zeros(0, dtype=np.float32), None
-        t0 = frames[0][0] - len(frames[0][1]) / sr
-        parts: list[np.ndarray] = []
-        filled = 0
-        pos = 0  # 已输出的样本数
-        for arrival, arr in frames:
-            start = arrival - len(arr) / sr  # 这一块第一个样本的大致时间
-            gap = start - (t0 + pos / sr)
-            if gap > self.GAP_FILL_MIN_SEC:
-                z = int(round(gap * sr))
-                parts.append(np.zeros(z, dtype=np.float32))
-                pos += z
-                filled += z
-            parts.append(arr)
-            pos += len(arr)
-        if filled:
+        audio, t0, filled = self._assemble_frames(frames, sr, start_index=0)
+        if filled and sr > 0:
             log.info("录音中断 %.2fs，已用静音补齐", filled / sr)
-        return np.concatenate(parts), t0
+        return audio, t0
 
 
 class RawRecorder:
@@ -161,6 +187,13 @@ class RawRecorder:
         audio, t0 = self.chunks.take()
         _in_background(self._stop_stream, "关闭原始录音")
         return audio, self.sr, t0
+
+    @property
+    def streaming_supported(self) -> bool:
+        return True
+
+    def read_new(self, cursor: int) -> tuple[np.ndarray, int, int]:
+        return self.chunks.read_from(cursor)
 
     def stop(self) -> tuple[np.ndarray, int]:
         # 关麦克风放到后台：macOS 上 PortAudio 的 stream.stop() 偶尔会和音频 IO 线程死锁，
@@ -243,6 +276,13 @@ class VoiceProcessingRecorder:
         _in_background(self._stop_engine, "关闭语音处理")
         return audio, self.sr, t0
 
+    @property
+    def streaming_supported(self) -> bool:
+        return True
+
+    def read_new(self, cursor: int) -> tuple[np.ndarray, int, int]:
+        return self.chunks.read_from(cursor)
+
     def stop(self) -> tuple[np.ndarray, int]:
         audio, sr, _ = self.stop_timed()
         return audio, sr
@@ -286,6 +326,16 @@ class HybridRecorder:
 
         self._thread = threading.Thread(target=bg, daemon=True, name="vp-start")
         self._thread.start()
+
+    @property
+    def streaming_supported(self) -> bool:
+        return bool(self.warm)
+
+    def read_new(self, cursor: int) -> tuple[np.ndarray, int, int]:
+        """增量读取当前主音频源：暖启动直接读语音处理，冷启动持续读原始录音以保证时间线连续。"""
+        if self.warm and self.vp is not None:
+            return self.vp.read_new(cursor)
+        return self.raw.read_new(cursor)
 
     def stop(self) -> tuple[np.ndarray, int]:
         if self.warm and self.vp is not None:

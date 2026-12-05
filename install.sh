@@ -149,6 +149,7 @@ install_dictation() {
   copy_file "$REPO_DIR/dictation/app.py" "$DICTATION_DIR/app.py"
   copy_file "$REPO_DIR/dictation/postprocess.py" "$DICTATION_DIR/postprocess.py"
   copy_file "$REPO_DIR/dictation/recorder.py" "$DICTATION_DIR/recorder.py"
+  copy_file "$REPO_DIR/dictation/streaming.py" "$DICTATION_DIR/streaming.py"
   copy_file "$REPO_DIR/core/textproc.py" "$DICTATION_DIR/textproc.py"
   copy_file "$REPO_DIR/core/llm_proofread.py" "$DICTATION_DIR/llm_proofread.py"
   copy_file "$REPO_DIR/core/vad_transcribe.py" "$DICTATION_DIR/vad_transcribe.py"

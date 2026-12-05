@@ -72,6 +72,10 @@ try:
 except ImportError:
     import postprocess as _postprocess
 try:
+    import dictation.streaming as _streaming
+except ImportError:
+    import streaming as _streaming
+try:
     import core.asr_server as _asr_server
 except ImportError:
     import asr_server as _asr_server
@@ -96,9 +100,20 @@ sanitize_hotword = _textproc.sanitize_hotword
 
 _load_settings_file = _postprocess.load_settings
 _toggle_setting = _postprocess.toggle_setting
+build_profile_menu_entries = _postprocess.build_profile_menu_entries
+close_dictation_llm_client = _postprocess.close_dictation_llm_client
 deliver_text = _postprocess.deliver_text
 ensure_llm_config_file = _postprocess.ensure_llm_config_file
 postprocess_utterance = _postprocess.postprocess_utterance
+set_active_llm_profile = _postprocess.set_active_llm_profile
+
+DEFAULT_STREAM_POLL_SEC = _streaming.DEFAULT_STREAM_POLL_SEC
+StreamingDictationSession = _streaming.StreamingDictationSession
+StreamingRuntime = _streaming.StreamingRuntime
+compute_hud_width = _streaming.compute_hud_width
+format_hud_caption = _streaming.format_hud_caption
+load_mlx_streaming_runtime = _streaming.load_mlx_streaming_runtime
+should_start_streaming = _streaming.should_start_streaming
 
 ASRJobCoordinator = _asr_server.ASRJobCoordinator
 DEFAULT_SERVER_PORT = _asr_server.DEFAULT_SERVER_PORT
@@ -384,15 +399,27 @@ class HUD:
         self.panel = panel
         self.bg = bg
         self._token = 0
+        self._live_width: int | None = None
 
-    def _fit_width(self) -> None:
-        """按文字长度调整提示框宽度。"""
+    def _fit_width(self, *, monotonic: bool = False) -> bool:
+        """按文字长度调整提示框宽度；返回宽度是否发生变化。"""
         tw = float(self.label.attributedStringValue().size().width)
-        w = int(max(140, min(520, 42 + tw + 24)))
-        self.W = w
-        self.panel.setContentSize_((w, self.H))
-        self.bg.setFrame_(NSMakeRect(0, 0, w, self.H))
-        self.label.setFrame_(NSMakeRect(42, (self.H - 18) / 2, w - 52, 18))
+        w = compute_hud_width(
+            tw,
+            prev_width=self._live_width if monotonic else None,
+            min_width=140,
+            max_width=520,
+            padding=66,
+            monotonic=monotonic,
+        )
+        self._live_width = w if monotonic else None
+        changed = w != self.W
+        if changed:
+            self.W = w
+            self.panel.setContentSize_((w, self.H))
+            self.bg.setFrame_(NSMakeRect(0, 0, w, self.H))
+            self.label.setFrame_(NSMakeRect(42, (self.H - 18) / 2, w - 52, 18))
+        return changed
 
     def _place(self) -> None:
         mouse = NSEvent.mouseLocation()
@@ -408,6 +435,7 @@ class HUD:
 
     def show(self, mode: str, text: str) -> int:
         self._token += 1
+        self._live_width = None
         colors = {
             "rec": NSColor.systemRedColor(),
             "busy": NSColor.systemOrangeColor(),
@@ -426,13 +454,21 @@ class HUD:
             anim.setRepeatCount_(1e9)
             layer.addAnimation_forKey_(anim, "pulse")
         self.label.setStringValue_(text)
-        self._fit_width()
+        self._fit_width(monotonic=(mode == "rec"))
         self._place()
         self.panel.orderFrontRegardless()
         return self._token
 
+    def update_live_text(self, text: str) -> None:
+        """平滑更新录音期间的实时字幕：保持红点脉动不重启，单调扩容避免左右抖动。"""
+        caption = format_hud_caption(text)
+        self.label.setStringValue_(caption)
+        if self._fit_width(monotonic=True):
+            self._place()
+
     def hide(self) -> None:
         self._token += 1
+        self._live_width = None
         self.dot.layer().removeAllAnimations()
         self.panel.orderOut_(None)
 
@@ -453,6 +489,8 @@ class _ASRJob:
     sr: int
     app_name: str
     llm_enabled: bool
+    streaming_session: StreamingDictationSession | None = None
+    streaming_tail_16k: object = None
 
 
 class Dictation:
@@ -475,6 +513,11 @@ class Dictation:
         self.pending = 0  # 正在排队/识别的任务数
         self.settings = load_settings()
         self.recorder = None
+        self.stream_session: StreamingDictationSession | None = None
+        self._stream_cursor = 0
+        self._stream_runtime_lock = threading.Lock()
+        self._stream_runtime: StreamingRuntime | None = None
+        self._stream_runtime_loaded = False
         self.starting = False  # 录音引擎启动中（回声消除需要约 0.8 秒）
         self.cancel_start = False
         self.rec_id = 0
@@ -542,6 +585,30 @@ class Dictation:
         if not self.ready:
             self.coordinator.warmup()  # 边录音边加载模型
 
+        self._stream_cursor = 0
+        self.stream_session = None
+        streaming_enabled = bool(self.settings.get("streaming_dictation", True))
+        if should_start_streaming(streaming_enabled, rec):
+            hotwords_ctx = " ".join(load_hotwords_file(HOTWORDS_FILE))
+            with self._stream_runtime_lock:
+                runtime_loaded = self._stream_runtime_loaded
+                runtime = self._stream_runtime
+            session = StreamingDictationSession(
+                coordinator=self.coordinator,
+                model_id=MODEL,
+                context=hotwords_ctx,
+                runtime=runtime,
+                runtime_provider=None if runtime_loaded else self._resolve_streaming_runtime_on_worker,
+                on_partial=lambda text, _rid=rid: AppHelper.callAfter(self._on_streaming_partial, _rid, text),
+                priority=PRIORITY_DICTATION,
+                logger=log,
+            )
+            self.stream_session = session
+            if session.active:
+                AppHelper.callLater(DEFAULT_STREAM_POLL_SEC, lambda: self._poll_streaming(rid))
+        elif streaming_enabled:
+            log.info("回声消除冷启动拼接中，本次使用整段识别以保留回声消除效果")
+
         def _auto_stop() -> None:
             if self.recording and self.rec_id == rid:
                 log.info("达到最长录音时间，自动结束")
@@ -549,23 +616,68 @@ class Dictation:
 
         AppHelper.callLater(MAX_RECORD_SEC, _auto_stop)
 
+    def _poll_streaming(self, rid: int) -> None:
+        if not self.recording or self.rec_id != rid:
+            return
+        rec = self.recorder
+        session = self.stream_session
+        if rec is None or session is None or not session.active:
+            return
+        try:
+            chunk, sr, next_cursor = rec.read_new(self._stream_cursor)
+            self._stream_cursor = next_cursor
+            session.push_audio(chunk, sr)
+        except Exception:  # noqa: BLE001
+            log.exception("流式录音轮询出错，将自动回退到整段识别")
+            session.abort()
+            self.stream_session = None
+            return
+        if self.recording and self.rec_id == rid and session.active:
+            AppHelper.callLater(DEFAULT_STREAM_POLL_SEC, lambda: self._poll_streaming(rid))
+
+    def _on_streaming_partial(self, rid: int, text: str) -> None:
+        if self.recording and self.rec_id == rid:
+            self.hud.update_live_text(text)
+
     def stop_recording(self) -> None:
         self.recording = False
         rec, self.recorder = self.recorder, None
+        session, self.stream_session = self.stream_session, None
+        tail_audio = np.zeros(0, dtype=np.float32)
+        tail_sr = 16000
+        if rec is not None and session is not None and session.active:
+            try:
+                tail_audio, tail_sr, self._stream_cursor = rec.read_new(self._stream_cursor)
+            except Exception:  # noqa: BLE001
+                log.exception("读取流式尾部音频出错，将回退到整段识别")
+                session.abort()
+                session = None
         audio, sr = rec.stop() if rec is not None else (np.zeros(0, dtype=np.float32), 16000)
         dur = len(audio) / sr if sr else 0
         log.info("结束录音 %.2fs", dur)
         if dur < MIN_RECORD_SEC:
+            if session is not None:
+                session.abort()
             self.hud.hide()
             return
         if float(np.max(np.abs(audio))) < 1e-4:
+            if session is not None:
+                session.abort()
             self.hud.flash("没录到声音，请检查麦克风权限", 2.5)
             return
+        tail_16k = session.prepare_finalize(tail_audio, tail_sr) if session is not None else None
         self.pending += 1
         app_name = frontmost_app_name()
         llm_enabled = bool(self.settings.get("llm_polish"))
         self.hud.show("busy", "识别中…" if self.ready else "加载模型并识别…")
-        job = _ASRJob(audio=audio, sr=sr, app_name=app_name, llm_enabled=llm_enabled)
+        job = _ASRJob(
+            audio=audio,
+            sr=sr,
+            app_name=app_name,
+            llm_enabled=llm_enabled,
+            streaming_session=session,
+            streaming_tail_16k=tail_16k,
+        )
         fut = self.coordinator.submit(
             lambda model_obj, _job=job: self._run_dictation_job(model_obj, _job),
             priority=PRIORITY_DICTATION,
@@ -583,6 +695,17 @@ class Dictation:
         fut.add_done_callback(_on_done)
 
     # ---- 识别（单独线程，串行执行，并与本地 HTTP 转写服务共享同一份模型权重）
+    def _resolve_streaming_runtime_on_worker(self) -> StreamingRuntime | None:
+        """在 asr-worker 线程上懒加载 MLX 流式运行时，避免在 AppKit 主线程导入 MLX。"""
+        with self._stream_runtime_lock:
+            if self._stream_runtime_loaded:
+                return self._stream_runtime
+        rt = load_mlx_streaming_runtime()
+        with self._stream_runtime_lock:
+            self._stream_runtime = rt
+            self._stream_runtime_loaded = True
+        return rt
+
     def _load_model(self):
         import mlx.core as mx
         from mlx_qwen3_asr import transcribe
@@ -593,6 +716,7 @@ class Dictation:
         try:
             model_obj, _ = _ModelHolder.get(MODEL, dtype=mx.float16)
             transcribe((np.zeros(16000, dtype=np.float32), 16000), model=model_obj)
+            self._resolve_streaming_runtime_on_worker()
         except Exception:  # noqa: BLE001
             log.exception("模型加载失败")
             AppHelper.callAfter(self.set_status, "模型加载失败，见日志")
@@ -616,11 +740,27 @@ class Dictation:
     def _run_dictation_job(self, model_obj, job: _ASRJob) -> str:
         from mlx_qwen3_asr import transcribe
 
-        t = time.time()
         hotwords_list = load_hotwords_file(HOTWORDS_FILE)
-        result = transcribe((job.audio, job.sr), model=model_obj, context=" ".join(hotwords_list))
-        raw = (result.text or "").strip()
-        log.info("识别 %.2fs 音频用时 %.2fs", len(job.audio) / job.sr, time.time() - t)
+        context_str = " ".join(hotwords_list)
+        audio_dur = len(job.audio) / job.sr if job.sr else 0.0
+
+        def _batch_transcribe(m) -> str:
+            result = transcribe((job.audio, job.sr), model=m, context=context_str)
+            return (result.text or "").strip()
+
+        if job.streaming_session is not None:
+            fin = job.streaming_session.finalize_on_worker(
+                model_obj,
+                job.streaming_tail_16k,
+                batch_transcribe=_batch_transcribe,
+                audio_duration_sec=audio_dur,
+            )
+            raw = fin.raw_text
+        else:
+            t = time.time()
+            raw = _batch_transcribe(model_obj)
+            log.info("识别 %.2fs 音频用时 %.2fs", audio_dur, time.time() - t)
+
         outcome = postprocess_utterance(
             raw,
             hotwords=hotwords_list,
@@ -754,6 +894,9 @@ class Dictation:
             log.exception("启动本地共享 ASR 服务失败（不影响语音输入）")
 
     def stop_services(self) -> None:
+        session, self.stream_session = self.stream_session, None
+        if session is not None:
+            session.abort()
         server, self.server = self.server, None
         if server is not None:
             try:
@@ -764,6 +907,10 @@ class Dictation:
             self.coordinator.stop(timeout=2.0)
         except Exception:  # noqa: BLE001
             log.exception("停止 ASR 工作线程出错")
+        try:
+            close_dictation_llm_client()
+        except Exception:  # noqa: BLE001
+            log.exception("关闭大模型校对连接出错")
 
     def on_result(self, text: str) -> None:
         self.pending -= 1
@@ -1021,6 +1168,53 @@ def copy_selection(callback) -> None:
 
 
 class MenuController(NSObject):
+    def _refresh_profile_menu(self) -> None:
+        menu_item = getattr(self, "profile_menu_item", None)
+        submenu = getattr(self, "profile_submenu", None)
+        if menu_item is None or submenu is None:
+            return
+        submenu_title, entries = build_profile_menu_entries(LLM_CONFIG_FILE)
+        menu_item.setTitle_(submenu_title)
+        submenu.removeAllItems()
+        for entry in entries:
+            if entry.enabled and entry.profile_name is not None:
+                mi = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                    entry.title, "selectLLMProfile:", ""
+                )
+                mi.setTarget_(self)
+                mi.setRepresentedObject_(entry.profile_name)
+                mi.setState_(1 if entry.checked else 0)
+                mi.setEnabled_(True)
+            else:
+                mi = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                    entry.title, None, ""
+                )
+                mi.setEnabled_(False)
+            submenu.addItem_(mi)
+
+    def menuWillOpen_(self, menu) -> None:
+        try:
+            self._refresh_profile_menu()
+        except Exception:  # noqa: BLE001
+            log.exception("刷新大模型方案菜单失败")
+
+    def selectLLMProfile_(self, sender) -> None:
+        profile_name = str(sender.representedObject() or "").strip()
+        try:
+            info = set_active_llm_profile(profile_name, config_path=LLM_CONFIG_FILE)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("切换大模型校对方案失败：%s", profile_name)
+            DICT.hud.flash(f"切换模型失败：{exc}", 2.8)
+            self._refresh_profile_menu()
+            return
+        self._refresh_profile_menu()
+        log.info("切换大模型校对方案：%s（%s）", info.name, info.model or "未填写模型")
+        if info.has_api_key:
+            label = f"{info.name}（{info.model}）" if info.model else info.name
+            DICT.hud.flash(f"已切换校对模型：{label}", 2.2, mode="ok")
+        else:
+            DICT.hud.flash(f"已切换到 {info.name}（尚未填写 api_key）", 2.8, mode="info")
+
     def openHotwords_(self, sender) -> None:
         NSWorkspace.sharedWorkspace().openFile_withApplication_(str(HOTWORDS_FILE), "TextEdit")
 
@@ -1046,7 +1240,14 @@ class MenuController(NSObject):
     def toggleLLMPolish_(self, sender) -> None:
         on = _toggle_setting(SETTINGS_FILE, DICT.settings, "llm_polish")
         sender.setState_(1 if on else 0)
+        if not on:
+            close_dictation_llm_client()
         log.info("大模型校对：%s", "开" if on else "关")
+
+    def toggleStreamingDictation_(self, sender) -> None:
+        on = _toggle_setting(SETTINGS_FILE, DICT.settings, "streaming_dictation")
+        sender.setState_(1 if on else 0)
+        log.info("流式实时识别：%s", "开" if on else "关")
 
     def copyLast_(self, sender) -> None:
         if DICT.last_text:
@@ -1135,6 +1336,7 @@ def main() -> None:
         status_item.button().setTitle_("🎙")
     controller = MenuController.alloc().init()
     menu = NSMenu.alloc().init()
+    menu.setDelegate_(controller)
     DICT.status_menu_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
         "Qwen 语音输入：模型加载中…", None, ""
     )
@@ -1153,6 +1355,23 @@ def main() -> None:
     llm_item.setTarget_(controller)
     llm_item.setState_(1 if DICT.settings.get("llm_polish") else 0)
     menu.addItem_(llm_item)
+    profile_menu_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+        "切换校对模型", None, ""
+    )
+    profile_submenu = NSMenu.alloc().init()
+    profile_submenu.setAutoenablesItems_(False)
+    profile_submenu.setDelegate_(controller)
+    profile_menu_item.setSubmenu_(profile_submenu)
+    controller.profile_menu_item = profile_menu_item
+    controller.profile_submenu = profile_submenu
+    controller._refresh_profile_menu()
+    menu.addItem_(profile_menu_item)
+    stream_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+        "流式实时识别（边说边出字）", "toggleStreamingDictation:", ""
+    )
+    stream_item.setTarget_(controller)
+    stream_item.setState_(1 if DICT.settings.get("streaming_dictation", True) else 0)
+    menu.addItem_(stream_item)
     menu.addItem_(NSMenuItem.separatorItem())
     for title, action in (
         ("复制上一次识别结果", "copyLast:"),
@@ -1170,7 +1389,7 @@ def main() -> None:
         mi.setTarget_(controller)
         menu.addItem_(mi)
     status_item.setMenu_(menu)
-    _KEEP = (status_item, controller, menu)  # 防止被回收
+    _KEEP = (status_item, controller, menu, profile_submenu)  # 防止被回收
 
     # 权限：输入监控（监听 Fn）、辅助功能（模拟粘贴、读输入框）
     if not Quartz.CGPreflightListenEventAccess():
