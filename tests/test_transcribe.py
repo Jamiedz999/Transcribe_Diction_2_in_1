@@ -1563,8 +1563,11 @@ if os.environ.get("FAKE_YTDLP_FAIL"):
     print("ERROR: Sign in to confirm you're not a bot", file=sys.stderr)
     raise SystemExit(int(os.environ["FAKE_YTDLP_FAIL"]))
 
-template = args[args.index("-o") + 1]
-out_dir = Path(template).parent
+if "-P" in args:
+    out_dir = Path(args[args.index("-P") + 1])
+else:
+    template = args[args.index("-o") + 1]
+    out_dir = Path(template).parent
 out_dir.mkdir(parents=True, exist_ok=True)
 title = os.environ.get("FAKE_YTDLP_TITLE", "测试视频标题")
 vid = os.environ.get("FAKE_YTDLP_ID", "dQw4w9WgXcQ")
@@ -1575,7 +1578,8 @@ dest.write_bytes(b"fake-m4a-audio-stream")
 if "--print-to-file" in args:
     idx = args.index("--print-to-file")
     manifest = Path(args[idx + 2])
-    manifest.write_text(str(dest) + "\n", encoding="utf-8")
+    override_manifest = os.environ.get("FAKE_YTDLP_MANIFEST_PATH")
+    manifest.write_text((override_manifest or str(dest)) + "\n", encoding="utf-8")
 """
 
 
@@ -1644,7 +1648,7 @@ class TestUrlTranscriptionViaYtDlp(unittest.TestCase):
         cmd = qwen_transcribe.build_yt_dlp_command(
             "/opt/homebrew/bin/yt-dlp",
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-            Path("/tmp/dl"),
+            Path("/tmp/100%_notes"),
             Path("/tmp/manifest.txt"),
         )
         self.assertIn("--no-playlist", cmd)
@@ -1652,7 +1656,9 @@ class TestUrlTranscriptionViaYtDlp(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-f") + 1], "bestaudio/best")
         self.assertIn("--print-to-file", cmd)
         self.assertIn("after_move:filepath", cmd)
-        self.assertIn("%(title).120B [%(id)s].%(ext)s", cmd[cmd.index("-o") + 1])
+        # Directory goes through -P (not -o) so '%' in paths is never parsed as yt-dlp template syntax.
+        self.assertEqual(cmd[cmd.index("-P") + 1], "/tmp/100%_notes")
+        self.assertEqual(cmd[cmd.index("-o") + 1], "%(title).120B [%(id)s].%(ext)s")
         self.assertNotIn("--cookies-from-browser", cmd)
         self.assertEqual(cmd[-2:], ["--", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"])
 
@@ -1742,8 +1748,94 @@ class TestUrlTranscriptionViaYtDlp(unittest.TestCase):
                         qwen_transcribe.main([url, "--local", "--timestamps", "--txt-only"])
                     with self.assertRaises(SystemExit) as ctx2:
                         qwen_transcribe.main([url, "--local", "--timestamps", "--no-timestamps"])
+                    with self.assertRaises(SystemExit) as ctx3:
+                        qwen_transcribe.main([url, "--local", "--txt-only", "--no-timestamps"])
+                    with self.assertRaises(SystemExit) as ctx4:
+                        qwen_transcribe.main([url, "--local", "--txt-only", "--diarize"])
             self.assertEqual(ctx1.exception.code, 2)
             self.assertEqual(ctx2.exception.code, 2)
+            self.assertEqual(ctx3.exception.code, 2)
+            self.assertEqual(ctx4.exception.code, 2)
+
+    def test_url_no_timestamps_keeps_json_and_diarize_keeps_full_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, qwen_log, _, env = self._setup_url_env(root)
+            url = "https://youtu.be/dQw4w9WgXcQ"
+            expected_stem = "测试视频标题 [dQw4w9WgXcQ]"
+
+            # Explicit --no-timestamps on a URL preserves .json alongside .txt (and changes json if polished).
+            out_no_ts = root / "url_no_ts"
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc1 = qwen_transcribe.main([
+                    url,
+                    "--local",
+                    "--no-vad",
+                    "--no-timestamps",
+                    "--output-dir",
+                    str(out_no_ts),
+                ])
+            self.assertEqual(rc1, 0)
+            self.assertEqual(
+                sorted(p.name for p in out_no_ts.iterdir()),
+                [f"{expected_stem}.json", f"{expected_stem}.txt"],
+            )
+
+            # --diarize on a URL preserves full outputs (including .json with speaker_segments) instead of txt-only.
+            out_diarize = root / "url_diarize"
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc2 = qwen_transcribe.main([
+                    url,
+                    "--local",
+                    "--no-vad",
+                    "--diarize",
+                    "--output-dir",
+                    str(out_diarize),
+                ])
+            self.assertEqual(rc2, 0)
+            qwen_argv = json.loads(qwen_log.read_text(encoding="utf-8"))["argv"]
+            self.assertIn("--diarize", qwen_argv)
+            self.assertIn("--timestamps", qwen_argv)
+            self.assertTrue((out_diarize / f"{expected_stem}.json").is_file())
+            self.assertTrue((out_diarize / f"{expected_stem}.srt").is_file())
+
+    def test_leading_dot_title_sanitized_and_manifest_escape_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Leading-dot video title must not become a hidden dotfile in macOS Finder.
+            _, _, _, env_dot = self._setup_url_env(
+                root / "dot_case",
+                fake_yt_dlp_env={"FAKE_YTDLP_TITLE": ".NET Conf 2026"},
+            )
+            out_dot = root / "out_100%_dir"
+            url = "https://youtu.be/dQw4w9WgXcQ"
+            with mock.patch.dict(os.environ, env_dot, clear=True):
+                rc = qwen_transcribe.main([
+                    url,
+                    "--local",
+                    "--no-vad",
+                    "--keep-audio",
+                    "--output-dir",
+                    str(out_dot),
+                ])
+            self.assertEqual(rc, 0)
+            names = sorted(p.name for p in out_dot.iterdir())
+            self.assertEqual(names, ["NET Conf 2026 [dQw4w9WgXcQ].m4a", "NET Conf 2026 [dQw4w9WgXcQ].txt"])
+
+            # A manifest path pointing outside download_dir must be rejected (path-traversal defense).
+            escaped = root / "outside.m4a"
+            escaped.write_bytes(b"outside")
+            manifest = root / "manifest.txt"
+            manifest.write_text(str(escaped) + "\n", encoding="utf-8")
+            dl_dir = root / "dl_only"
+            dl_dir.mkdir()
+            self.assertIsNone(
+                qwen_transcribe._resolve_downloaded_audio_path(
+                    manifest,
+                    dl_dir,
+                    allow_dir_scan=False,
+                )
+            )
 
     def test_url_polish_in_txt_only_mode_keeps_only_txt_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
