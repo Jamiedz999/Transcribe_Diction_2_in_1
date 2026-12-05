@@ -1,12 +1,19 @@
 """Tests for core.llm_proofread public proofreading interface."""
 from __future__ import annotations
 
+import http.server
 import io
 import json
 from pathlib import Path
+import shutil
+import socket
+import ssl
+import subprocess
 import tempfile
 import threading
+import time
 import unittest
+import unittest.mock
 import urllib.error
 
 from core.llm_proofread import (
@@ -490,6 +497,411 @@ class TestDictationProofread(unittest.TestCase):
         self.assertEqual(proofread_dictation("原始测试句子", ok_client), "清理后的句子")
         self.assertNotIn("当前输入应用", seen_prompts[0])
         self.assertNotIn("参考热词", seen_prompts[0])
+
+    def test_dictation_prompt_guards_against_forcing_mismatched_hotwords_or_unrelated_jargon(self) -> None:
+        recorded_messages: list[tuple[str, str]] = []
+
+        def fake_post(
+            _url: str,
+            _headers: dict[str, str],
+            body: dict[str, object],
+            _timeout: float,
+        ) -> dict[str, object]:
+            messages = body["messages"]
+            assert isinstance(messages, list)
+            recorded_messages.append((str(messages[0]["content"]), str(messages[1]["content"])))
+            return {"choices": [{"message": {"content": '{"text": "给我 full access 权限"}'}}]}
+
+        cfg = LLMConfig(base_url="https://api.example.com/v1", api_key="k", model="m", timeout=5.0)
+        client = OpenAICompatibleClient(cfg, http_post=fake_post)
+        proofread_dictation(
+            "给我 full access 权限",
+            client,
+            hotwords=["福爱思", "Kubernetes", "Claude"],
+            app_name="Ghostty",
+        )
+
+        self.assertEqual(len(recorded_messages), 1)
+        system_msg, user_msg = recorded_messages[0]
+
+        # Must require BOTH phonetic similarity AND sentence meaning/context fit.
+        self.assertIn("读音相近", system_msg)
+        self.assertIn("句意", system_msg)
+        # Must explicitly forbid forcing hotwords onto semantically mismatched phrases.
+        self.assertIn("生搬硬套", system_msg)
+        self.assertIn("句意不符", system_msg)
+        # Must explicitly forbid replacing ordinary everyday words with unrelated technical jargon/brand names.
+        self.assertIn("普通", system_msg)
+        self.assertIn("技术术语", system_msg)
+        # Must instruct preserving original text when uncertain.
+        self.assertIn("不确定", system_msg)
+        self.assertIn("保留原文", system_msg)
+
+        # Hotwords instruction in user prompt must also reinforce conservative matching.
+        self.assertIn("句意上下文", user_msg)
+        self.assertIn("严禁强行套用", user_msg)
+        self.assertIn("普通用语", user_msg)
+
+
+class _KeepAliveTestServer:
+    """Real loopback HTTP/1.1 (or HTTPS) Keep-Alive server for testing connection reuse & recovery."""
+
+    def __init__(self, responder, *, ssl_context: ssl.SSLContext | None = None) -> None:
+        self.responder = responder
+        self.lock = threading.Lock()
+        self.accepted_connections = 0
+        self.request_count = 0
+        self.client_ports: list[int] = []
+        self.connection_headers: list[str] = []
+        self._active_sockets: list[socket.socket] = []
+
+        owner = self
+
+        class _Server(http.server.ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+            def get_request(self):
+                sock, addr = super().get_request()
+                with owner.lock:
+                    owner.accepted_connections += 1
+                    owner._active_sockets.append(sock)
+                return sock, addr
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_body = self.rfile.read(length) if length else b""
+                payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                conn_hdr = str(self.headers.get("Connection", ""))
+                port = int(self.client_address[1])
+                with owner.lock:
+                    owner.request_count += 1
+                    req_idx = owner.request_count
+                    owner.client_ports.append(port)
+                    owner.connection_headers.append(conn_hdr)
+
+                action = owner.responder(req_idx, self, payload)
+                if action is None:
+                    # Responder intentionally closed or aborted the connection.
+                    self.close_connection = True
+                    return
+                status, resp_obj, extra_headers, close_after = action
+                body_bytes = (
+                    resp_obj.encode("utf-8")
+                    if isinstance(resp_obj, str)
+                    else json.dumps(resp_obj, ensure_ascii=False).encode("utf-8")
+                )
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body_bytes)))
+                for k, v in (extra_headers or {}).items():
+                    self.send_header(k, v)
+                if close_after:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                self.end_headers()
+                self.wfile.write(body_bytes)
+                self.wfile.flush()
+
+        self._server = _Server(("127.0.0.1", 0), _Handler)
+        if ssl_context is not None:
+            self._server.socket = ssl_context.wrap_socket(self._server.socket, server_side=True)
+            scheme = "https"
+        else:
+            scheme = "http"
+        self.base_url = f"{scheme}://127.0.0.1:{self._server.server_port}/v1"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def force_close_all_sockets(self) -> None:
+        with self.lock:
+            sockets = list(self._active_sockets)
+            self._active_sockets.clear()
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        self.force_close_all_sockets()
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2.0)
+
+    def __enter__(self) -> _KeepAliveTestServer:
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
+
+
+class TestKeepAliveConnectionPool(unittest.TestCase):
+    def test_reuses_persistent_keep_alive_connection_across_sequential_requests(self) -> None:
+        def ok_responder(req_idx: int, _handler, _body):
+            return (
+                200,
+                {"choices": [{"message": {"content": json.dumps({"text": f"句{req_idx}"}, ensure_ascii=False)}}]},
+                None,
+                False,
+            )
+
+        with _KeepAliveTestServer(ok_responder) as server:
+            cfg = LLMConfig(base_url=server.base_url, api_key="k", model="m", timeout=5.0)
+            with OpenAICompatibleClient(cfg) as client:
+                out1 = proofread_dictation("第一句语音测试文本", client)
+                out2 = proofread_dictation("第二句语音测试文本", client)
+                out3 = proofread_dictation("第三句语音测试文本", client)
+
+            self.assertEqual([out1, out2, out3], ["句1", "句2", "句3"])
+            self.assertEqual(server.request_count, 3)
+            self.assertEqual(server.accepted_connections, 1)
+            self.assertEqual(len(set(server.client_ports)), 1)
+            self.assertTrue(
+                all(hdr.lower() == "keep-alive" for hdr in server.connection_headers),
+                msg=f"Expected Connection: keep-alive headers, got {server.connection_headers!r}",
+            )
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl binary required for local TLS cert")
+    def test_reuses_persistent_https_tls_connection_across_sequential_requests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cert_file = Path(tmp) / "cert.pem"
+            key_file = Path(tmp) / "key.pem"
+            proc = subprocess.run(
+                [
+                    "openssl",
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-keyout",
+                    str(key_file),
+                    "-out",
+                    str(cert_file),
+                    "-days",
+                    "1",
+                    "-nodes",
+                    "-subj",
+                    "/CN=127.0.0.1",
+                    "-addext",
+                    "subjectAltName=IP:127.0.0.1",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                self.skipTest(f"openssl cert generation failed: {proc.stderr}")
+
+            server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server_ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
+            client_ctx = ssl.create_default_context(cafile=str(cert_file))
+
+            def ok_responder(req_idx: int, _handler, _body):
+                return (
+                    200,
+                    {"choices": [{"message": {"content": json.dumps({"text": f"TLS句{req_idx}"}, ensure_ascii=False)}}]},
+                    None,
+                    False,
+                )
+
+            with _KeepAliveTestServer(ok_responder, ssl_context=server_ctx) as server:
+                cfg = LLMConfig(base_url=server.base_url, api_key="k", model="m", timeout=5.0)
+                with OpenAICompatibleClient(cfg, ssl_context=client_ctx) as client:
+                    out1 = proofread_dictation("第一句加密测试语音", client)
+                    out2 = proofread_dictation("第二句加密测试语音", client)
+
+                self.assertEqual([out1, out2], ["TLS句1", "TLS句2"])
+                self.assertEqual(server.request_count, 2)
+                self.assertEqual(server.accepted_connections, 1)
+                self.assertEqual(len(set(server.client_ports)), 1)
+
+    def test_recovers_transparently_when_server_drops_idle_or_reused_keep_alive_socket(self) -> None:
+        # Case A: Server force-closes idle socket between request 1 and request 2.
+        def ok_responder(req_idx: int, _handler, _body):
+            return (
+                200,
+                {"choices": [{"message": {"content": json.dumps({"text": f"恢复{req_idx}"}, ensure_ascii=False)}}]},
+                None,
+                False,
+            )
+
+        with _KeepAliveTestServer(ok_responder) as server:
+            cfg = LLMConfig(base_url=server.base_url, api_key="k", model="m", timeout=5.0)
+            with OpenAICompatibleClient(cfg) as client:
+                self.assertEqual(proofread_dictation("第一句语音测试文本", client), "恢复1")
+                self.assertEqual(server.accepted_connections, 1)
+
+                # Simulate server closing idle keep-alive socket without telling the client.
+                server.force_close_all_sockets()
+                time.sleep(0.05)
+
+                self.assertEqual(proofread_dictation("第二句语音测试文本", client), "恢复2")
+                self.assertEqual(server.accepted_connections, 2)
+
+                # Subsequent request reuses the freshly established connection #2.
+                self.assertEqual(proofread_dictation("第三句语音测试文本", client), "恢复3")
+                self.assertEqual(server.accepted_connections, 2)
+
+        # Case B: Server aborts mid-request (RemoteDisconnected) on a reused connection.
+        dropped_once = False
+
+        def drop_on_second_responder(req_idx: int, _handler, _body):
+            nonlocal dropped_once
+            if req_idx == 2 and not dropped_once:
+                dropped_once = True
+                return None  # Drop socket without sending status line
+            return (
+                200,
+                {"choices": [{"message": {"content": json.dumps({"text": f"重试后{req_idx}"}, ensure_ascii=False)}}]},
+                None,
+                False,
+            )
+
+        with _KeepAliveTestServer(drop_on_second_responder) as server:
+            cfg = LLMConfig(base_url=server.base_url, api_key="k", model="m", timeout=5.0)
+            with OpenAICompatibleClient(cfg) as client:
+                self.assertEqual(proofread_dictation("第一句正常请求文本", client), "重试后1")
+                self.assertEqual(proofread_dictation("第二句遇到断开重连", client), "重试后3")
+                self.assertTrue(dropped_once)
+                self.assertEqual(server.accepted_connections, 2)
+
+    def test_does_not_mask_http_errors_or_timeouts_on_reused_connection(self) -> None:
+        def error_responder(req_idx: int, _handler, _body):
+            if req_idx == 1:
+                return (
+                    200,
+                    {"choices": [{"message": {"content": '{"text": "热身成功"}'}}]},
+                    None,
+                    False,
+                )
+            if req_idx == 2:
+                return (401, {"error": "bad key"}, None, False)
+            if req_idx == 3:
+                return (500, {"error": "server boom"}, None, False)
+            if req_idx == 4:
+                return (
+                    200,
+                    {"choices": [{"message": {"content": '{"text": "再次热身"}'}}]},
+                    None,
+                    False,
+                )
+            # Slow response to trigger read timeout on reused connection
+            time.sleep(0.4)
+            return (
+                200,
+                {"choices": [{"message": {"content": '{"text": "太慢了"}'}}]},
+                None,
+                False,
+            )
+
+        with _KeepAliveTestServer(error_responder) as server:
+            cfg = LLMConfig(base_url=server.base_url, api_key="k", model="m", timeout=0.15)
+            with OpenAICompatibleClient(cfg) as client:
+                self.assertEqual(proofread_dictation("第一句热身请求文本", client), "热身成功")
+
+                # 401 -> PermanentProofreadError, NOT retried by pool
+                with self.assertRaises(PermanentProofreadError):
+                    proofread_dictation("第二句认证失败文本", client)
+                self.assertEqual(server.request_count, 2)
+
+                # 500 -> TransientProofreadError, NOT retried by pool
+                with self.assertRaises(TransientProofreadError):
+                    proofread_dictation("第三句服务端错误文本", client)
+                self.assertEqual(server.request_count, 3)
+
+                # Warm up again so req #5 runs on a reused keep-alive connection, then times out
+                self.assertEqual(proofread_dictation("第四句再次热身文本", client), "再次热身")
+                with self.assertRaises(TransientProofreadError):
+                    proofread_dictation("第五句超时请求文本", client)
+                # Timeout must NOT be silently retried on a fresh connection.
+                self.assertEqual(server.request_count, 5)
+
+    def test_thread_safe_concurrent_batch_proofreading_reuses_connections_and_closes_cleanly(self) -> None:
+        in_flight = 0
+        peak_in_flight = 0
+        state_lock = threading.Lock()
+        # Require at least 2 workers overlapping to prove real concurrency.
+        overlap_event = threading.Event()
+
+        def batch_responder(_req_idx: int, _handler, body):
+            nonlocal in_flight, peak_in_flight
+            with state_lock:
+                in_flight += 1
+                peak_in_flight = max(peak_in_flight, in_flight)
+                if in_flight >= 2:
+                    overlap_event.set()
+            overlap_event.wait(timeout=0.15)
+            time.sleep(0.02)
+            with state_lock:
+                in_flight -= 1
+            user_msg = str(body["messages"][1]["content"])
+            batch = json.loads(user_msg.splitlines()[-1])
+            corrections = [{"id": item["id"], "text": f"OK:{item['text']}"} for item in batch]
+            return (
+                200,
+                {"choices": [{"message": {"content": json.dumps({"corrections": corrections}, ensure_ascii=False)}}]},
+                None,
+                False,
+            )
+
+        items = [ProofreadItem(i, f"第{i}句") for i in range(1, 25)]
+        with _KeepAliveTestServer(batch_responder) as server:
+            cfg = LLMConfig(base_url=server.base_url, api_key="k", model="m", timeout=5.0)
+            with OpenAICompatibleClient(cfg) as client:
+                out = proofread_with_api(
+                    items,
+                    client,
+                    batch_size=2,
+                    overlap=1,
+                    max_workers=4,
+                    max_retries=1,
+                )
+                self.assertEqual(out, [f"OK:第{i}句" for i in range(1, 25)])
+                self.assertEqual(server.request_count, 12)
+                self.assertGreaterEqual(peak_in_flight, 2)
+                self.assertLessEqual(server.accepted_connections, 4)
+
+                # Explicit close() releases pooled idle sockets so a subsequent call opens a fresh connection.
+                before_close_conns = server.accepted_connections
+                client.close()
+                after_close = proofread_with_api(
+                    [ProofreadItem(1, "关闭后测试")],
+                    client,
+                    batch_size=1,
+                    overlap=0,
+                    max_workers=1,
+                    max_retries=1,
+                )
+                self.assertEqual(after_close, ["OK:关闭后测试"])
+                self.assertEqual(server.accepted_connections, before_close_conns + 1)
+
+    def test_unsupported_proxy_scheme_falls_back_cleanly_to_urllib(self) -> None:
+        cfg = LLMConfig(base_url="https://api.example.com/v1", api_key="k", model="m", timeout=5.0)
+        fallback_calls: list[str] = []
+
+        def fake_default_post(url: str, _h: dict[str, str], _b: dict[str, object], _t: float) -> dict[str, object]:
+            fallback_calls.append(url)
+            return {"choices": [{"message": {"content": '{"text": "代理回退成功"}'}}]}
+
+        with unittest.mock.patch("urllib.request.proxy_bypass", return_value=False):
+            with unittest.mock.patch("urllib.request.getproxies", return_value={"https": "socks5://127.0.0.1:1080"}):
+                with unittest.mock.patch("core.llm_proofread._default_http_post", side_effect=fake_default_post):
+                    with OpenAICompatibleClient(cfg) as client:
+                        out = proofread_dictation("测试不支持的代理协议回退", client)
+
+        self.assertEqual(out, "代理回退成功")
+        self.assertEqual(fallback_calls, ["https://api.example.com/v1/chat/completions"])
 
 
 if __name__ == "__main__":

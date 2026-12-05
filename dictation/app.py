@@ -96,6 +96,7 @@ sanitize_hotword = _textproc.sanitize_hotword
 
 _load_settings_file = _postprocess.load_settings
 _toggle_setting = _postprocess.toggle_setting
+close_dictation_llm_client = _postprocess.close_dictation_llm_client
 deliver_text = _postprocess.deliver_text
 ensure_llm_config_file = _postprocess.ensure_llm_config_file
 postprocess_utterance = _postprocess.postprocess_utterance
@@ -764,6 +765,10 @@ class Dictation:
             self.coordinator.stop(timeout=2.0)
         except Exception:  # noqa: BLE001
             log.exception("停止 ASR 工作线程出错")
+        try:
+            close_dictation_llm_client()
+        except Exception:  # noqa: BLE001
+            log.exception("关闭大模型校对连接出错")
 
     def on_result(self, text: str) -> None:
         self.pending -= 1

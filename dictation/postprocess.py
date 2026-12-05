@@ -1,6 +1,7 @@
 """Pure-Python dictation settings persistence and optional LLM post-correction pipeline."""
 from __future__ import annotations
 
+import atexit
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import json
@@ -36,6 +37,70 @@ DEFAULT_SETTINGS: dict[str, bool] = {
     "llm_polish": False,
 }
 DEFAULT_LLM_MIN_CHARS = 6
+
+_CLIENT_CACHE_LOCK = threading.Lock()
+_cached_client_key: tuple[LLMConfig, object] | None = None
+_cached_client: OpenAICompatibleClient | None = None
+
+
+def _close_client_quietly(client: object | None) -> None:
+    if client is None:
+        return
+    close_fn = getattr(client, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def close_dictation_llm_client() -> None:
+    """Close and clear the cached dictation LLM client and its persistent connections."""
+    global _cached_client_key, _cached_client
+    with _CLIENT_CACHE_LOCK:
+        old_client = _cached_client
+        _cached_client = None
+        _cached_client_key = None
+    _close_client_quietly(old_client)
+
+
+def _get_or_create_dictation_client(
+    cfg: LLMConfig,
+    client_factory: Callable[[LLMConfig], OpenAICompatibleClient] | None,
+) -> OpenAICompatibleClient:
+    global _cached_client_key, _cached_client
+    effective_factory = client_factory or OpenAICompatibleClient
+    with _CLIENT_CACHE_LOCK:
+        if (
+            _cached_client is not None
+            and _cached_client_key is not None
+            and _cached_client_key[0] == cfg
+            and _cached_client_key[1] is effective_factory
+        ):
+            return _cached_client
+
+    new_client = effective_factory(cfg)
+    old_client: OpenAICompatibleClient | None = None
+    with _CLIENT_CACHE_LOCK:
+        if (
+            _cached_client is not None
+            and _cached_client_key is not None
+            and _cached_client_key[0] == cfg
+            and _cached_client_key[1] is effective_factory
+        ):
+            # Another thread initialized the exact same client concurrently.
+            old_client = new_client
+            result = _cached_client
+        else:
+            old_client = _cached_client
+            _cached_client = new_client
+            _cached_client_key = (cfg, effective_factory)
+            result = new_client
+    _close_client_quietly(old_client)
+    return result
+
+
+atexit.register(close_dictation_llm_client)
 
 
 @dataclass(frozen=True)
@@ -143,7 +208,7 @@ def postprocess_utterance(
     t0 = time.monotonic()
     try:
         cfg = load_dictation_llm_config(config_path=config_path, env=env)
-        client = (client_factory or OpenAICompatibleClient)(cfg)
+        client = _get_or_create_dictation_client(cfg, client_factory)
         corrected = proofread_dictation(
             cleaned,
             client,
