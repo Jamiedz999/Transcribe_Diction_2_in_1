@@ -34,6 +34,7 @@ clean_fillers = _textproc.clean_fillers
 DEFAULT_SETTINGS: dict[str, bool] = {
     "echo_cancel": False,
     "llm_polish": False,
+    "streaming_dictation": True,
 }
 DEFAULT_LLM_MIN_CHARS = 6
 
