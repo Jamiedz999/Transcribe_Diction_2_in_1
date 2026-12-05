@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 import json
 import os
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SHARED_DIR = Path.home() / ".local" / "share" / "qwen-dictation"
@@ -93,6 +95,235 @@ SCHEMA = {
 TIMING = re.compile(r"^\d\d:\d\d:\d\d,\d{3} --> \d\d:\d\d:\d\d,\d{3}$")
 VTT_TIMING = re.compile(r"^(?:\d{2}:)?\d{2}:\d{2}\.\d{3} --> (?:\d{2}:)?\d{2}:\d{2}\.\d{3}")
 MOSS_SPEAKER = re.compile(r"^(S\d+:\s*)")
+YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+DEFAULT_URL_AUDIO_FORMAT = "bestaudio/best"
+DEFAULT_URL_FILENAME_TEMPLATE = "%(title).120B [%(id)s].%(ext)s"
+
+
+def is_url(value: str) -> bool:
+    """Return True if *value* is an http(s) URL with a non-empty network host."""
+    parsed = urlsplit(value.strip())
+    return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
+
+
+def default_url_output_dir() -> Path:
+    """Default transcript output directory when transcribing web URLs."""
+    return (Path.home() / "Downloads" / "transcripts").expanduser().resolve()
+
+
+def extract_youtube_video_id(url: str) -> str | None:
+    """Extract the 11-character YouTube video ID from common YouTube URL formats."""
+    parsed = urlsplit(url.strip())
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return None
+    host = (parsed.hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+
+    candidate: str | None = None
+    segments = [seg for seg in parsed.path.split("/") if seg]
+    if host == "youtu.be":
+        if segments:
+            candidate = segments[0]
+    elif host in {"youtube.com", "m.youtube.com", "music.youtube.com", "youtube-nocookie.com"}:
+        if parsed.path == "/watch":
+            values = parse_qs(parsed.query).get("v")
+            if values:
+                candidate = values[0]
+        elif len(segments) >= 2 and segments[0] in {"shorts", "live", "embed", "v"}:
+            candidate = segments[1]
+
+    if candidate and YOUTUBE_ID_RE.fullmatch(candidate):
+        return candidate
+    return None
+
+
+def _find_existing_url_transcript_stem(
+    out: Path,
+    url: str,
+    *,
+    backend: str,
+    timestamps: bool,
+) -> str | None:
+    """Find a unique already-transcribed stem for a known video ID in *out*."""
+    video_id = extract_youtube_video_id(url)
+    if not video_id or not out.is_dir():
+        return None
+    marker = f"[{video_id}]"
+    matches: list[str] = []
+    if backend == "moss":
+        for entry in out.iterdir():
+            if not entry.is_dir() or not entry.name.endswith(".moss"):
+                continue
+            stem = entry.name[: -len(".moss")]
+            if stem.endswith(marker) and (entry / "subtitle.srt").is_file():
+                matches.append(stem)
+    else:
+        for entry in out.iterdir():
+            if not entry.is_file() or entry.suffix != ".txt":
+                continue
+            if entry.name.endswith(".reviewed.txt"):
+                continue
+            stem = entry.stem
+            if not stem.endswith(marker):
+                continue
+            if timestamps and not (out / f"{stem}.srt").is_file():
+                continue
+            matches.append(stem)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _resolve_url_output_and_cache(
+    url: str,
+    *,
+    output_dir: Path | None,
+    backend: str,
+    timestamps: bool,
+    force: bool,
+    keep_audio: bool,
+) -> tuple[Path, str | None]:
+    out = (output_dir or default_url_output_dir()).expanduser().resolve()
+    cached = (
+        None
+        if (force or keep_audio)
+        else _find_existing_url_transcript_stem(out, url, backend=backend, timestamps=timestamps)
+    )
+    return out, cached
+
+
+def build_yt_dlp_command(
+    yt_dlp: str,
+    url: str,
+    download_dir: Path,
+    manifest_path: Path,
+    *,
+    cookies_from_browser: str | None = None,
+) -> list[str]:
+    """Build the headless audio-only yt-dlp invocation."""
+    cmd = [
+        yt_dlp,
+        "--no-playlist",
+        "--no-simulate",
+        "-f",
+        DEFAULT_URL_AUDIO_FORMAT,
+        "--print-to-file",
+        "after_move:filepath",
+        str(manifest_path),
+        "-P",
+        str(download_dir),
+        "-o",
+        DEFAULT_URL_FILENAME_TEMPLATE,
+    ]
+    if cookies_from_browser:
+        cmd += ["--cookies-from-browser", cookies_from_browser]
+    cmd += ["--", url]
+    return cmd
+
+
+def _sanitize_leading_dot_filename(path: Path, download_dir: Path) -> Path:
+    """Rename files whose video title starts with '.' so outputs are never hidden dotfiles on macOS."""
+    if not path.name.startswith("."):
+        return path
+    cleaned_stem = path.stem.lstrip(".").strip() or "_"
+    candidate = download_dir / f"{cleaned_stem}{path.suffix}"
+    if candidate == path:
+        return path
+    if candidate.exists():
+        # Avoid clobbering an existing file while staying inside download_dir.
+        counter = 1
+        while True:
+            alt = download_dir / f"{cleaned_stem}_{counter}{path.suffix}"
+            if not alt.exists():
+                candidate = alt
+                break
+            counter += 1
+    path.rename(candidate)
+    return candidate.resolve()
+
+
+def _resolve_downloaded_audio_path(
+    manifest_path: Path,
+    download_dir: Path,
+    *,
+    allow_dir_scan: bool,
+) -> Path | None:
+    resolved_dir = download_dir.resolve()
+    if manifest_path.is_file():
+        lines = [
+            line.strip()
+            for line in manifest_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            if line.strip()
+        ]
+        for raw_path in reversed(lines):
+            candidate = Path(raw_path).expanduser()
+            if not candidate.is_absolute():
+                candidate = resolved_dir / candidate
+            resolved = candidate.resolve()
+            if resolved.is_file() and resolved.is_relative_to(resolved_dir):
+                return _sanitize_leading_dot_filename(resolved, resolved_dir)
+    if allow_dir_scan and resolved_dir.is_dir():
+        candidates = [
+            p
+            for p in resolved_dir.iterdir()
+            if p.is_file()
+            and p.name != ".DS_Store"
+            and p.suffix.lower() not in {".part", ".ytdl"}
+        ]
+        if len(candidates) == 1:
+            resolved = candidates[0].resolve()
+            if resolved.is_relative_to(resolved_dir):
+                return _sanitize_leading_dot_filename(resolved, resolved_dir)
+    return None
+
+
+def download_url_audio(
+    url: str,
+    *,
+    yt_dlp: str,
+    download_dir: Path,
+    cookies_from_browser: str | None = None,
+    allow_dir_scan: bool = False,
+) -> Path:
+    """Silently download only the audio track for *url* into *download_dir* via yt-dlp."""
+    download_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            prefix="qwen-ytdlp-",
+            suffix=".txt",
+            encoding="utf-8",
+            delete=False,
+        ) as tf:
+            manifest_path = Path(tf.name)
+        cmd = build_yt_dlp_command(
+            yt_dlp,
+            url,
+            download_dir,
+            manifest_path,
+            cookies_from_browser=cookies_from_browser,
+        )
+        proc = subprocess.run(cmd, check=False)
+        if proc.returncode != 0:
+            if cookies_from_browser:
+                hint = "请检查链接是否有效、浏览器登录状态，或更新 yt-dlp（brew upgrade yt-dlp）。"
+            else:
+                hint = (
+                    "如视频需要登录或触发平台限制，可尝试传入 --cookies-from-browser chrome"
+                    "（或 safari），或更新 yt-dlp（brew upgrade yt-dlp）。"
+                )
+            raise RuntimeError(f"yt-dlp 下载纯音频失败（退出码 {proc.returncode}）：{url}。{hint}")
+        downloaded = _resolve_downloaded_audio_path(
+            manifest_path,
+            download_dir,
+            allow_dir_scan=allow_dir_scan,
+        )
+        if downloaded is None:
+            raise RuntimeError(f"yt-dlp 执行成功但未找到下载的音频文件：{url}")
+        return downloaded
+    finally:
+        if manifest_path is not None:
+            _unlink_if_exists(manifest_path)
 
 
 def _format_srt(cues: list[tuple[int, str, str]]) -> str:
@@ -643,14 +874,21 @@ def _select_local_server(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="在现有 Qwen3-ASR MLX 流程上增加时间轴、说话人和可选 Agent 校订")
-    parser.add_argument("files", nargs="+", type=Path, help="音频或视频文件")
+    parser.add_argument(
+        "sources",
+        nargs="+",
+        metavar="SOURCE",
+        help="本地音频/视频文件路径，或网页链接（如 YouTube URL，自动静默拉取纯音轨）",
+    )
     parser.add_argument("--backend", choices=["qwen", "moss"], default="qwen")
     parser.add_argument("--language", help="例如 Chinese；默认自动识别")
     parser.add_argument("--context", help="人名、财经术语等本次额外识别提示（默认与全局热词表合并）")
     parser.add_argument("--no-global-hotwords", action="store_true", help="忽略全局热词表（~/.config/qwen-dictation/hotwords.txt）")
     parser.add_argument("--no-replacements", action="store_true", help="跳过全局替换规则（~/.config/qwen-dictation/replacements.txt），保留模型原始文本")
     parser.add_argument("--model", help=f"模型 ID 或本地路径；Qwen 默认 {DEFAULT_QWEN_MODEL}")
-    parser.add_argument("--output-dir", type=Path, help="默认在源文件旁建 transcripts 文件夹")
+    parser.add_argument("--output-dir", type=Path, help="默认在源文件旁建 transcripts 文件夹；网页链接默认输出到 ~/Downloads/transcripts")
+    parser.add_argument("--keep-audio", action="store_true", help="转写网页链接时将纯音频保留在输出目录（默认转写后自动删除）")
+    parser.add_argument("--cookies-from-browser", help="可选：下载网页链接时静默借用本机浏览器登录态（如 chrome、safari、firefox，默认关闭）")
     ts_group = parser.add_mutually_exclusive_group()
     ts_group.add_argument(
         "--timestamps",
@@ -689,6 +927,29 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--num-speakers 需要 --diarize")
     if args.backend == "moss" and (args.no_timestamps or args.num_speakers):
         parser.error("MOSS 自带时间戳和说话人标签，不支持 --no-timestamps 或 --num-speakers")
+    cookies_from_browser = args.cookies_from_browser.strip() if args.cookies_from_browser is not None else None
+    if args.cookies_from_browser is not None and not cookies_from_browser:
+        parser.error("--cookies-from-browser 不能为空")
+    with_timestamps = bool(args.timestamps)
+    url_inputs = [item.strip() for item in args.sources if is_url(item)]
+    yt_dlp = shutil.which("yt-dlp") if url_inputs else None
+    if url_inputs and yt_dlp is None:
+        needs_download = any(
+            _resolve_url_output_and_cache(
+                url,
+                output_dir=args.output_dir,
+                backend=args.backend,
+                timestamps=with_timestamps,
+                force=args.force,
+                keep_audio=args.keep_audio,
+            )[1]
+            is None
+            for url in url_inputs
+        )
+        if needs_download:
+            raise RuntimeError(
+                "没有找到 yt-dlp 命令；转写网页链接需要先安装：brew install yt-dlp（或 uv tool install yt-dlp）"
+            )
     requested_model = args.model or DEFAULT_QWEN_MODEL
     active_server = _select_local_server(
         backend=args.backend,
@@ -728,162 +989,204 @@ def main(argv: list[str] | None = None) -> int:
         if args.polish
         else None
     )
-    for source in args.files:
-        source = source.expanduser().resolve()
-        if not source.is_file():
-            print(f"文件不存在：{source}", file=sys.stderr)
-            return 2
-        out = (args.output_dir or source.parent / "transcripts").expanduser().resolve()
-        out.mkdir(parents=True, exist_ok=True)
-        if args.backend == "moss":
-            moss_out = out / f"{source.stem}.moss"
-            raw_srt = moss_out / "subtitle.srt"
-            if args.force or not raw_srt.exists():
-                command = [
-                    engine, str(source), "--backend", "mlx", "--model",
-                    args.model or "vanch007/mlx-MOSS-Transcribe-Diarize-8bit",
-                    "--out-dir", str(moss_out), "--max-new-tokens", str(args.max_new_tokens),
-                ]
-                if merged_context or args.language:
-                    language_hint = f"语言：{args.language}。" if args.language else ""
-                    hotword_hint = "热词提示：" + merged_context if merged_context else ""
-                    command += ["--prompt", "请将音频转写为带时间戳和说话人编号的文本。" + language_hint + hotword_hint]
-                print(f"MOSS 转录：{source}", flush=True)
-                subprocess.run(command, check=True)
-                _apply_replacements_to_srt(raw_srt, replacement_rules, preserve_speaker=True)
-                _apply_replacements_to_txt(moss_out / "subtitle.txt", replacement_rules, preserve_speaker=True)
-            else:
-                print(f"沿用已有 MOSS 转录：{raw_srt}")
-            if polish_options is not None:
-                cues = read_srt(raw_srt)
-                moss_base = moss_out / "subtitle"
-                checkpoint = moss_base.with_name(moss_base.name + ".polish-cache.json")
-                texts = _review_items(
-                    _to_proofread_items(cues),
-                    polish_options,
-                    work_dir=moss_out,
-                    checkpoint_path=checkpoint,
-                    validate_batch=_validate_moss_speakers,
+    for raw_input in args.sources:
+        with ExitStack() as stack:
+            source: Path | None
+            if is_url(raw_input):
+                url = raw_input.strip()
+                out, cached_stem = _resolve_url_output_and_cache(
+                    url,
+                    output_dir=args.output_dir,
+                    backend=args.backend,
+                    timestamps=with_timestamps,
+                    force=args.force,
+                    keep_audio=args.keep_audio,
                 )
-                texts = [
-                    "\n".join(_replace_preserving_speaker(line, replacement_rules, preserve_speaker=True) for line in t.splitlines())
-                    for t in texts
-                ]
-                write_reviewed(cues, texts, moss_base)
-                _unlink_if_exists(checkpoint)
-            print(f"MOSS 原始结果：{moss_out}")
-            continue
-        base = out / source.stem
-        raw_txt = out / f"{source.stem}.txt"
-        raw_srt = out / f"{source.stem}.srt"
-        with_timestamps = bool(args.timestamps)
-        if args.force or not raw_txt.exists() or (with_timestamps and not raw_srt.exists()):
-            qwen_options = _QwenRunOptions(
-                model_name=requested_model,
-                language=args.language,
-                merged_context=merged_context,
-                timestamps=with_timestamps,
-                diarize=args.diarize,
-                num_speakers=args.num_speakers,
-                replacement_rules=replacement_rules,
-                use_vad=not args.no_vad,
-            )
-            used_server = False
-            if active_server is not None:
-                print(f"转录（复用本地语音输入服务 {active_server.url}）：{source}", flush=True)
-                try:
-                    server_payload = transcribe_via_server(
-                        active_server.url,
-                        audio_path=source,
-                        model=qwen_options.model_name,
-                        language=qwen_options.language,
-                        context=qwen_options.merged_context,
-                        return_timestamps=qwen_options.timestamps,
-                        use_vad=qwen_options.use_vad,
-                        diarize=qwen_options.diarize,
-                        num_speakers=qwen_options.num_speakers,
-                        replacement_rules=qwen_options.replacement_rules,
-                    )
-                except LocalASRServerError as exc:
-                    if not engine:
-                        raise RuntimeError(f"本地语音输入共享服务失败且未找到本地 {engine_name}：{exc}") from exc
-                    print(
-                        f"警告：本地语音输入共享服务不可用（{exc}），已自动回退到本地独立运行。",
-                        file=sys.stderr,
-                    )
-                    active_server = None
+                out.mkdir(parents=True, exist_ok=True)
+                if cached_stem is not None:
+                    source = None
+                    stem = cached_stem
                 else:
-                    vad_fallback = server_payload.get("vad_fallback_reason")
-                    if vad_fallback and qwen_options.use_vad:
+                    assert yt_dlp is not None
+                    if args.keep_audio:
+                        download_dir = out
+                        allow_dir_scan = False
+                    else:
+                        download_dir = Path(
+                            stack.enter_context(tempfile.TemporaryDirectory(prefix="qwen-url-audio-"))
+                        )
+                        allow_dir_scan = True
+                    print(f"拉取纯音轨：{url}", flush=True)
+                    source = download_url_audio(
+                        url,
+                        yt_dlp=yt_dlp,
+                        download_dir=download_dir,
+                        cookies_from_browser=cookies_from_browser,
+                        allow_dir_scan=allow_dir_scan,
+                    )
+                    stem = source.stem
+                    if args.keep_audio:
+                        print(f"已保留音频：{source}", flush=True)
+            else:
+                source = Path(raw_input).expanduser().resolve()
+                if not source.is_file():
+                    print(f"文件不存在：{source}", file=sys.stderr)
+                    return 2
+                out = (args.output_dir or source.parent / "transcripts").expanduser().resolve()
+                out.mkdir(parents=True, exist_ok=True)
+                stem = source.stem
+
+            if args.backend == "moss":
+                moss_out = out / f"{stem}.moss"
+                raw_srt = moss_out / "subtitle.srt"
+                if args.force or not raw_srt.exists():
+                    assert source is not None
+                    command = [
+                        engine, str(source), "--backend", "mlx", "--model",
+                        args.model or "vanch007/mlx-MOSS-Transcribe-Diarize-8bit",
+                        "--out-dir", str(moss_out), "--max-new-tokens", str(args.max_new_tokens),
+                    ]
+                    if merged_context or args.language:
+                        language_hint = f"语言：{args.language}。" if args.language else ""
+                        hotword_hint = "热词提示：" + merged_context if merged_context else ""
+                        command += ["--prompt", "请将音频转写为带时间戳和说话人编号的文本。" + language_hint + hotword_hint]
+                    print(f"MOSS 转录：{source}", flush=True)
+                    subprocess.run(command, check=True)
+                    _apply_replacements_to_srt(raw_srt, replacement_rules, preserve_speaker=True)
+                    _apply_replacements_to_txt(moss_out / "subtitle.txt", replacement_rules, preserve_speaker=True)
+                else:
+                    print(f"沿用已有 MOSS 转录：{raw_srt}")
+                if polish_options is not None:
+                    cues = read_srt(raw_srt)
+                    moss_base = moss_out / "subtitle"
+                    checkpoint = moss_base.with_name(moss_base.name + ".polish-cache.json")
+                    texts = _review_items(
+                        _to_proofread_items(cues),
+                        polish_options,
+                        work_dir=moss_out,
+                        checkpoint_path=checkpoint,
+                        validate_batch=_validate_moss_speakers,
+                    )
+                    texts = [
+                        "\n".join(_replace_preserving_speaker(line, replacement_rules, preserve_speaker=True) for line in t.splitlines())
+                        for t in texts
+                    ]
+                    write_reviewed(cues, texts, moss_base)
+                    _unlink_if_exists(checkpoint)
+                print(f"MOSS 原始结果：{moss_out}")
+                continue
+
+            base = out / stem
+            raw_txt = out / f"{stem}.txt"
+            raw_srt = out / f"{stem}.srt"
+            if args.force or not raw_txt.exists() or (with_timestamps and not raw_srt.exists()):
+                assert source is not None
+                qwen_options = _QwenRunOptions(
+                    model_name=requested_model,
+                    language=args.language,
+                    merged_context=merged_context,
+                    timestamps=with_timestamps,
+                    diarize=args.diarize,
+                    num_speakers=args.num_speakers,
+                    replacement_rules=replacement_rules,
+                    use_vad=not args.no_vad,
+                )
+                used_server = False
+                if active_server is not None:
+                    print(f"转录（复用本地语音输入服务 {active_server.url}）：{source}", flush=True)
+                    try:
+                        server_payload = transcribe_via_server(
+                            active_server.url,
+                            audio_path=source,
+                            model=qwen_options.model_name,
+                            language=qwen_options.language,
+                            context=qwen_options.merged_context,
+                            return_timestamps=qwen_options.timestamps,
+                            use_vad=qwen_options.use_vad,
+                            diarize=qwen_options.diarize,
+                            num_speakers=qwen_options.num_speakers,
+                            replacement_rules=qwen_options.replacement_rules,
+                        )
+                    except LocalASRServerError as exc:
+                        if not engine:
+                            raise RuntimeError(f"本地语音输入共享服务失败且未找到本地 {engine_name}：{exc}") from exc
                         print(
-                            f"警告：本地服务的 Silero VAD 不可用（{vad_fallback}），已自动回退到默认切分流程继续转写。",
+                            f"警告：本地语音输入共享服务不可用（{exc}），已自动回退到本地独立运行。",
                             file=sys.stderr,
                         )
-                    _write_server_outputs(
-                        server_payload,
-                        out,
-                        source.stem,
-                        timestamps=qwen_options.timestamps,
-                    )
-                    used_server = True
+                        active_server = None
+                    else:
+                        vad_fallback = server_payload.get("vad_fallback_reason")
+                        if vad_fallback and qwen_options.use_vad:
+                            print(
+                                f"警告：本地服务的 Silero VAD 不可用（{vad_fallback}），已自动回退到默认切分流程继续转写。",
+                                file=sys.stderr,
+                            )
+                        _write_server_outputs(
+                            server_payload,
+                            out,
+                            stem,
+                            timestamps=qwen_options.timestamps,
+                        )
+                        used_server = True
 
-            if not used_server:
-                assert engine is not None
-                print(f"转录：{source}", flush=True)
-                if with_timestamps:
-                    _run_qwen_with_vad_or_fallback(
-                        engine=engine,
-                        source=source,
-                        out=out,
-                        options=qwen_options,
-                    )
-                else:
-                    with tempfile.TemporaryDirectory(prefix="qwen-plain-out-") as tmp_name:
-                        tmp_out = Path(tmp_name)
+                if not used_server:
+                    assert engine is not None
+                    print(f"转录：{source}", flush=True)
+                    if with_timestamps:
                         _run_qwen_with_vad_or_fallback(
                             engine=engine,
                             source=source,
-                            out=tmp_out,
+                            out=out,
                             options=qwen_options,
                         )
-                        payload = json.loads((tmp_out / f"{source.stem}.json").read_text(encoding="utf-8"))
-                        raw_text = str(payload["text"]).rstrip()
-                        raw_txt.write_text(raw_text + "\n", encoding="utf-8")
+                    else:
+                        with tempfile.TemporaryDirectory(prefix="qwen-plain-out-") as tmp_name:
+                            tmp_out = Path(tmp_name)
+                            _run_qwen_with_vad_or_fallback(
+                                engine=engine,
+                                source=source,
+                                out=tmp_out,
+                                options=qwen_options,
+                            )
+                            payload = json.loads((tmp_out / f"{stem}.json").read_text(encoding="utf-8"))
+                            raw_text = str(payload["text"]).rstrip()
+                            raw_txt.write_text(raw_text + "\n", encoding="utf-8")
 
-            if with_timestamps:
-                _apply_replacements_to_txt(raw_txt, replacement_rules)
-                _apply_replacements_to_srt(raw_srt, replacement_rules)
-                _apply_replacements_to_vtt(out / f"{source.stem}.vtt", replacement_rules)
-                _apply_replacements_to_tsv(out / f"{source.stem}.tsv", replacement_rules)
+                if with_timestamps:
+                    _apply_replacements_to_txt(raw_txt, replacement_rules)
+                    _apply_replacements_to_srt(raw_srt, replacement_rules)
+                    _apply_replacements_to_vtt(out / f"{stem}.vtt", replacement_rules)
+                    _apply_replacements_to_tsv(out / f"{stem}.tsv", replacement_rules)
+                else:
+                    _apply_replacements_to_txt(raw_txt, replacement_rules)
             else:
-                _apply_replacements_to_txt(raw_txt, replacement_rules)
-        else:
-            print(f"沿用已有原始转录：{raw_txt}")
-        if polish_options is not None:
-            checkpoint = base.with_name(base.name + ".polish-cache.json")
-            if not with_timestamps:
-                doc = split_plain_text(raw_txt.read_text(encoding="utf-8"))
-                texts = _review_items(
-                    doc.items,
-                    polish_options,
-                    work_dir=out,
-                    checkpoint_path=checkpoint,
-                )
-                texts = [apply_replacements(t, replacement_rules) for t in texts]
-                write_reviewed_plain_text(doc, texts, base)
-                _unlink_if_exists(checkpoint)
-            else:
-                cues = read_srt(raw_srt)
-                texts = _review_items(
-                    _to_proofread_items(cues),
-                    polish_options,
-                    work_dir=out,
-                    checkpoint_path=checkpoint,
-                )
-                texts = [apply_replacements(t, replacement_rules) for t in texts]
-                write_reviewed(cues, texts, base)
-                _unlink_if_exists(checkpoint)
-        print(f"原始结果：{out}")
+                print(f"沿用已有原始转录：{raw_txt}")
+            if polish_options is not None:
+                checkpoint = base.with_name(base.name + ".polish-cache.json")
+                if not with_timestamps:
+                    doc = split_plain_text(raw_txt.read_text(encoding="utf-8"))
+                    texts = _review_items(
+                        doc.items,
+                        polish_options,
+                        work_dir=out,
+                        checkpoint_path=checkpoint,
+                    )
+                    texts = [apply_replacements(t, replacement_rules) for t in texts]
+                    write_reviewed_plain_text(doc, texts, base)
+                    _unlink_if_exists(checkpoint)
+                else:
+                    cues = read_srt(raw_srt)
+                    texts = _review_items(
+                        _to_proofread_items(cues),
+                        polish_options,
+                        work_dir=out,
+                        checkpoint_path=checkpoint,
+                    )
+                    texts = [apply_replacements(t, replacement_rules) for t in texts]
+                    write_reviewed(cues, texts, base)
+                    _unlink_if_exists(checkpoint)
+            print(f"原始结果：{out}")
     return 0
 
 

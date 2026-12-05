@@ -12,6 +12,7 @@
 - macOS 14+（Apple Silicon，M 系列芯片）
 - [uv](https://docs.astral.sh/uv/)（`brew install uv`）
 - `ffmpeg`（转写 mp3/mp4/m4a 等音视频需要：`brew install ffmpeg`）
+- `yt-dlp`（可选；直接转写 YouTube 等网页链接需要：`brew install yt-dlp` 或 `uv tool install yt-dlp`）
 - 安装语音输入 App 需 Xcode Command Line Tools（`xcode-select --install`，用于编译原生启动器）
 
 ---
@@ -59,6 +60,12 @@ cd Transcribe_Diction_2_in_1
 默认使用 `moona3k/mlx-qwen3-asr-1.7b-8bit`（与语音输入共用同一 8-bit 轻量模型，可用 `--model` 覆盖），自动读取全局热词表（`~/.config/qwen-dictation/hotwords.txt`）与替换规则（`~/.config/qwen-dictation/replacements.txt`），输出到素材旁的 `transcripts/`（默认只生成纯文字稿 `TXT`；加上 `--timestamps` 时同时生成 `SRT / VTT / TSV / JSON`）：
 
 ```bash
+# 直接粘贴 YouTube 等网页链接（后台静默只拉取纯音轨，默认只生成纯文字稿 TXT 到 ~/Downloads/transcripts/，转写后自动删除临时音频）
+qwen-transcribe "https://www.youtube.com/watch?v=..." --polish api
+
+# 如需同时保留纯音频、带时间轴字幕，或静默借用本机浏览器登录态应对限流/需登录视频
+qwen-transcribe "https://www.youtube.com/watch?v=..." --timestamps --keep-audio --cookies-from-browser chrome
+
 # 默认只生成纯文字稿 TXT（不跑时间轴对齐，速度更快，直接喂给大模型总结最清爽）
 qwen-transcribe ~/Downloads/meeting.mp4 --language Chinese --context "术语1 术语2"
 
