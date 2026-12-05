@@ -180,6 +180,62 @@ class TestResamplingAndRecorderIncrementalRead(unittest.TestCase):
         self.assertEqual(w_cur, 1)
         self.assertTrue(np.allclose(w_audio, c))
 
+    def test_chunks_read_from_matches_take_cumulative_timeline_without_drift(self) -> None:
+        assert np is not None
+        from dictation.recorder import _Chunks
+
+        sr = 1000  # 1 sample = 1ms for exact deterministic timeline math
+        chunks = _Chunks()
+        chunks.sr = sr
+
+        # Each frame is 100ms (100 samples), separated by 20ms (< GAP_FILL_MIN_SEC=30ms) jitter.
+        # Frame 0: [1.000, 1.100) arrival=1.100 -> t0=1.000, pos=100
+        # Frame 1: [1.120, 1.220) arrival=1.220 -> gap=0.020 (<= 0.030, no fill yet), pos=200
+        # Frame 2: [1.240, 1.340) arrival=1.340 -> cumulative gap=1.240 - 1.200 = 0.040 (> 0.030 -> fill 40 samples!)
+        # Frame 3: [1.340, 1.440) arrival=1.440 -> gap=0.000, pos=440
+        f0 = np.full(100, 0.1, dtype=np.float32)
+        f1 = np.full(100, 0.2, dtype=np.float32)
+        f2 = np.full(100, 0.3, dtype=np.float32)
+        f3 = np.full(100, 0.4, dtype=np.float32)
+
+        incremental_parts: list[np.ndarray] = []
+        cursor = 0
+        for arrival, frame in ((1.100, f0), (1.220, f1), (1.340, f2), (1.440, f3)):
+            chunks.frames.append((arrival, frame))
+            part, out_sr, cursor = chunks.read_from(cursor)
+            self.assertEqual(out_sr, sr)
+            incremental_parts.append(part)
+
+        streamed = np.concatenate(incremental_parts)
+        taken, t0 = chunks.take()
+        self.assertAlmostEqual(t0 or 0.0, 1.0, places=6)
+        self.assertEqual(len(taken), 440)
+        self.assertEqual(len(streamed), len(taken))
+        self.assertTrue(np.array_equal(streamed, taken))
+
+    def test_recorder_streaming_supported_disables_streaming_for_cold_hybrid_only(self) -> None:
+        from dictation.recorder import HybridRecorder, RawRecorder, VoiceProcessingRecorder
+        from dictation.streaming import should_start_streaming
+
+        raw = RawRecorder()
+        vp = VoiceProcessingRecorder()
+        cold_hybrid = HybridRecorder()
+        warm_hybrid = HybridRecorder()
+        warm_hybrid.vp = vp
+        warm_hybrid.warm = True
+
+        self.assertTrue(raw.streaming_supported)
+        self.assertTrue(vp.streaming_supported)
+        self.assertFalse(cold_hybrid.streaming_supported)
+        self.assertTrue(warm_hybrid.streaming_supported)
+
+        self.assertTrue(should_start_streaming(True, raw))
+        self.assertTrue(should_start_streaming(True, vp))
+        self.assertFalse(should_start_streaming(True, cold_hybrid))
+        self.assertTrue(should_start_streaming(True, warm_hybrid))
+        self.assertFalse(should_start_streaming(False, warm_hybrid))
+        self.assertFalse(should_start_streaming(False, raw))
+
 
 @dataclass
 class _FakeStreamState:
@@ -604,6 +660,111 @@ class TestStreamingDictationSession(unittest.TestCase):
         repo_root = Path(__file__).resolve().parent.parent
         install_sh = (repo_root / "install.sh").read_text(encoding="utf-8")
         self.assertIn('copy_file "$REPO_DIR/dictation/streaming.py" "$DICTATION_DIR/streaming.py"', install_sh)
+
+    def test_lazy_runtime_provider_resolves_only_on_worker_thread_and_handles_unavailable(self) -> None:
+        coord = self._make_coordinator()
+        rt, calls = _make_fake_runtime()
+        caller_tid = threading.get_ident()
+        provider_tids: list[int] = []
+
+        def provider() -> StreamingRuntime | None:
+            provider_tids.append(threading.get_ident())
+            return rt
+
+        session = StreamingDictationSession(
+            coordinator=coord,
+            model_id="m",
+            runtime=None,
+            runtime_provider=provider,
+            chunk_size_sec=1.0,
+        )
+        # Must NOT resolve MLX streaming runtime on the caller/main thread!
+        self.assertEqual(provider_tids, [])
+        self.assertTrue(session.active)
+
+        fut = session.push_audio(_make_audio(48000), 48000)
+        self.assertIsNotNone(fut)
+        assert fut is not None
+        fut.result(timeout=5.0)
+        self.assertEqual(len(provider_tids), 1)
+        self.assertNotEqual(provider_tids[0], caller_tid)
+        self.assertEqual(calls["feed_count"], 1)
+
+        tail = session.prepare_finalize(_make_audio(16000), 48000)
+        res = coord.submit(
+            lambda m: session.finalize_on_worker(m, tail, batch_transcribe=lambda _m: "batch"),
+            priority=PRIORITY_DICTATION,
+        ).result(timeout=5.0)
+        self.assertTrue(res.used_streaming)
+        self.assertEqual(res.raw_text, "嗯，第1段实时语音内容收尾完成")
+
+        # Provider returning None on worker thread falls back cleanly to batch transcription.
+        unavailable_calls: list[int] = []
+
+        def missing_provider() -> StreamingRuntime | None:
+            unavailable_calls.append(threading.get_ident())
+            return None
+
+        session2 = StreamingDictationSession(
+            coordinator=coord,
+            model_id="m",
+            runtime=None,
+            runtime_provider=missing_provider,
+            chunk_size_sec=1.0,
+        )
+        self.assertEqual(unavailable_calls, [])
+        tail2 = session2.prepare_finalize(_make_audio(16000), 48000)
+        res2 = coord.submit(
+            lambda m: session2.finalize_on_worker(m, tail2, batch_transcribe=lambda _m: "懒加载回退结果"),
+            priority=PRIORITY_DICTATION,
+        ).result(timeout=5.0)
+        self.assertEqual(len(unavailable_calls), 1)
+        self.assertNotEqual(unavailable_calls[0], caller_tid)
+        self.assertFalse(res2.used_streaming)
+        self.assertEqual(res2.fallback_reason, "streaming_runtime_unavailable")
+        self.assertEqual(res2.raw_text, "懒加载回退结果")
+
+    def test_dictation_app_defers_mlx_streaming_runtime_to_worker_gates_cold_hybrid_and_deduplicates_close(self) -> None:
+        import ast
+
+        repo_root = Path(__file__).resolve().parent.parent
+        source = (repo_root / "dictation" / "app.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+
+        def _method_calls(class_name: str, method_name: str) -> set[str]:
+            names: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ClassDef) and node.name == class_name:
+                    for item in node.body:
+                        if isinstance(item, ast.FunctionDef) and item.name == method_name:
+                            for sub in ast.walk(item):
+                                if isinstance(sub, ast.Call):
+                                    if isinstance(sub.func, ast.Name):
+                                        names.add(sub.func.id)
+                                    elif isinstance(sub.func, ast.Attribute):
+                                        names.add(sub.func.attr)
+            return names
+
+        # 1. Dictation.__init__ must never import MLX on the AppKit main thread.
+        init_calls = _method_calls("Dictation", "__init__")
+        self.assertNotIn("load_mlx_streaming_runtime", init_calls)
+
+        # 2. Dictation._load_model resolves streaming runtime on the asr-worker thread.
+        load_calls = _method_calls("Dictation", "_load_model")
+        self.assertTrue(
+            "load_mlx_streaming_runtime" in load_calls
+            or "_resolve_streaming_runtime_on_worker" in load_calls,
+            msg=f"Expected _load_model to resolve streaming runtime, saw calls: {sorted(load_calls)}",
+        )
+
+        # 3. Dictation._do_start gates streaming on recorder support (e.g. cold HybridRecorder).
+        start_calls = _method_calls("Dictation", "_do_start")
+        self.assertIn("should_start_streaming", start_calls)
+
+        # 4. MenuController.selectLLMProfile_ must not call close_dictation_llm_client() redundantly.
+        select_calls = _method_calls("MenuController", "selectLLMProfile_")
+        self.assertIn("set_active_llm_profile", select_calls)
+        self.assertNotIn("close_dictation_llm_client", select_calls)
 
 
 if __name__ == "__main__":

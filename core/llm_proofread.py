@@ -135,8 +135,16 @@ DEFAULT_LLM_CONFIG_TEMPLATE: dict[str, object] = {
 }
 
 
-def _write_private_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
-    """Atomically write a JSON object to disk with 0600 permissions."""
+def _write_private_json_atomic(
+    path: Path,
+    payload: Mapping[str, object],
+    *,
+    overwrite: bool = True,
+) -> bool:
+    """Atomically write a JSON object to disk with 0600 permissions.
+
+    When ``overwrite`` is False, existing files are left untouched and False is returned.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     content = json.dumps(dict(payload), ensure_ascii=False, indent=2) + "\n"
     tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
@@ -148,7 +156,19 @@ def _write_private_json_atomic(path: Path, payload: Mapping[str, object]) -> Non
             pass
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(content)
-        os.replace(tmp_path, path)
+        if overwrite:
+            os.replace(tmp_path, path)
+            return True
+        try:
+            os.link(tmp_path, path)
+        except FileExistsError:
+            return False
+        finally:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        return True
     except Exception:
         try:
             tmp_path.unlink()
@@ -160,25 +180,30 @@ def _write_private_json_atomic(path: Path, payload: Mapping[str, object]) -> Non
 def ensure_llm_config_file(path: Path | None = None) -> Path:
     """Create a starter llm.json (mode 0600) if missing and return its path."""
     target = Path(path) if path is not None else default_llm_config_path()
-    if target.exists():
-        return target
-    target.parent.mkdir(parents=True, exist_ok=True)
-    content = json.dumps(DEFAULT_LLM_CONFIG_TEMPLATE, ensure_ascii=False, indent=2) + "\n"
-    fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        try:
-            os.chmod(target, 0o600)
-        except OSError:
-            pass
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-    except Exception:
-        try:
-            target.unlink()
-        except OSError:
-            pass
-        raise
+    if not target.exists():
+        _write_private_json_atomic(target, DEFAULT_LLM_CONFIG_TEMPLATE, overwrite=False)
     return target
+
+
+def _parse_multi_profile_section(
+    raw: Mapping[str, object],
+) -> tuple[dict[str, Mapping[str, object]], str | None]:
+    """Validate a multi-profile config's ``profiles`` mapping and return (valid_profiles, active_name).
+
+    Non-dict profile entries are excluded from ``valid_profiles``.
+    Raises ValueError if ``profiles`` is absent or not a mapping.
+    """
+    raw_profiles = raw.get("profiles")
+    if "profiles" not in raw or not isinstance(raw_profiles, Mapping):
+        raise ValueError("profiles 字段必须是 JSON 对象")
+    valid_profiles: dict[str, Mapping[str, object]] = {
+        name: entry
+        for name, entry in raw_profiles.items()
+        if isinstance(name, str) and isinstance(entry, Mapping)
+    }
+    raw_active = raw.get("active")
+    active_name = raw_active.strip() if isinstance(raw_active, str) and raw_active.strip() else None
+    return valid_profiles, active_name
 
 
 def _profile_info_from_entry(name: str, entry: Mapping[str, object], *, active: bool) -> LLMProfileInfo:
@@ -239,8 +264,9 @@ def list_llm_profiles(config_path: Path | None = None) -> LLMProfilesState:
             profiles=(),
             legacy_model=legacy_model,
         )
-    raw_profiles = raw.get("profiles")
-    if not isinstance(raw_profiles, dict):
+    try:
+        valid_profiles, active_name = _parse_multi_profile_section(raw)
+    except ValueError as exc:
         return LLMProfilesState(
             config_path=target,
             exists=True,
@@ -248,23 +274,18 @@ def list_llm_profiles(config_path: Path | None = None) -> LLMProfilesState:
             active=None,
             active_valid=False,
             profiles=(),
-            error="profiles 字段必须是 JSON 对象",
+            error=str(exc),
         )
-    raw_active = raw.get("active")
-    active_name = raw_active.strip() if isinstance(raw_active, str) and raw_active.strip() else None
-    infos: list[LLMProfileInfo] = []
-    valid_names: set[str] = set()
-    for name, entry in raw_profiles.items():
-        if not isinstance(name, str) or not isinstance(entry, dict):
-            continue
-        valid_names.add(name)
-        infos.append(_profile_info_from_entry(name, entry, active=(name == active_name)))
+    infos = [
+        _profile_info_from_entry(name, entry, active=(name == active_name))
+        for name, entry in valid_profiles.items()
+    ]
     return LLMProfilesState(
         config_path=target,
         exists=True,
         is_multi_profile=True,
         active=active_name,
-        active_valid=bool(active_name and active_name in valid_names),
+        active_valid=bool(active_name and active_name in valid_profiles),
         profiles=tuple(infos),
     )
 
@@ -278,20 +299,19 @@ def set_active_llm_profile(profile: str, config_path: Path | None = None) -> LLM
     if not target.exists():
         raise ValueError(f"LLM 配置文件不存在：{target}")
     raw = _read_config_file(target)
-    if "profiles" not in raw or not isinstance(raw.get("profiles"), dict):
-        raise ValueError(f"LLM 配置文件 {target} 未定义有效的 profiles 对象，无法切换方案")
-    raw_profiles = raw["profiles"]
-    assert isinstance(raw_profiles, dict)
-    if selected not in raw_profiles or not isinstance(raw_profiles[selected], dict):
-        valid_names = [str(k) for k, v in raw_profiles.items() if isinstance(v, dict)]
-        available_hint = "、".join(valid_names) if valid_names else "（空）"
+    try:
+        valid_profiles, _ = _parse_multi_profile_section(raw)
+    except ValueError as exc:
+        raise ValueError(f"LLM 配置文件 {target} 未定义有效的 profiles 对象，无法切换方案") from exc
+    if selected not in valid_profiles:
+        available_hint = "、".join(valid_profiles) if valid_profiles else "（空）"
         raise ValueError(
             f"未找到名为 {selected!r} 的 LLM 配置方案（{target}）；可用方案：{available_hint}"
         )
     updated = dict(raw)
     updated["active"] = selected
     _write_private_json_atomic(target, updated)
-    return _profile_info_from_entry(selected, raw_profiles[selected], active=True)
+    return _profile_info_from_entry(selected, valid_profiles[selected], active=True)
 
 
 def _normalize_base_url(url: str) -> str:
@@ -362,18 +382,17 @@ def _resolve_profile_data(
             )
         return file_data, file_data, None
 
-    raw_profiles = file_data.get("profiles")
-    if not isinstance(raw_profiles, Mapping):
+    try:
+        valid_profiles, active_name = _parse_multi_profile_section(file_data)
+    except ValueError as exc:
         if not requested and allow_invalid_active_fallback:
             return {}, file_data, None
-        raise ValueError(f"LLM 配置文件 {file_path} 的 profiles 字段必须是 JSON 对象")
+        raise ValueError(f"LLM 配置文件 {file_path} 的 profiles 字段必须是 JSON 对象") from exc
 
-    valid_names = [str(k) for k in raw_profiles.keys()]
-    available_hint = "、".join(valid_names) if valid_names else "（空）"
-
-    raw_active = file_data.get("active")
-    active_name = raw_active.strip() if isinstance(raw_active, str) else ""
-    selected_name = requested or active_name
+    raw_profiles = file_data["profiles"]
+    assert isinstance(raw_profiles, Mapping)
+    available_hint = "、".join(valid_profiles) if valid_profiles else "（空）"
+    selected_name = requested or (active_name or "")
 
     if not selected_name:
         if not raw_profiles or (not requested and allow_invalid_active_fallback):
@@ -382,19 +401,16 @@ def _resolve_profile_data(
             f"LLM 配置文件 {file_path} 缺少有效的 active 方案；可用方案：{available_hint}"
         )
 
-    if selected_name not in raw_profiles:
+    if selected_name not in valid_profiles:
         if not requested and allow_invalid_active_fallback:
             return {}, file_data, None
+        if selected_name in raw_profiles:
+            raise ValueError(f"LLM 配置方案 {selected_name!r} 必须是 JSON 对象（{file_path}）")
         raise ValueError(
             f"未找到名为 {selected_name!r} 的 LLM 配置方案（{file_path}）；可用方案：{available_hint}"
         )
 
-    entry = raw_profiles[selected_name]
-    if not isinstance(entry, Mapping):
-        if not requested and allow_invalid_active_fallback:
-            return {}, file_data, None
-        raise ValueError(f"LLM 配置方案 {selected_name!r} 必须是 JSON 对象（{file_path}）")
-    return entry, file_data, selected_name
+    return valid_profiles[selected_name], file_data, selected_name
 
 
 def _build_llm_config(
@@ -529,10 +545,12 @@ def load_dictation_llm_config(
 ) -> LLMConfig:
     """Load LLM config tailored for low-latency voice dictation.
 
-    Uses LLM_DICTATION_TIMEOUT, the selected profile's ``dictation_timeout``, or
-    top-level ``dictation_timeout`` when set; otherwise caps the general timeout
-    at ``default_timeout`` so stricter user timeouts (e.g. 2s) are respected while
-    long batch timeouts (e.g. 60s) stay fast.
+    Timeout precedence:
+    1. ``LLM_DICTATION_TIMEOUT`` env var
+    2. ``LLM_TIMEOUT`` env var
+    3. Selected profile's ``dictation_timeout`` (or flat config's ``dictation_timeout``)
+    4. Top-level ``dictation_timeout``, bounded by a stricter per-profile ``timeout`` if set
+    5. General resolved timeout capped at ``default_timeout``
     """
     env_map = os.environ if env is None else env
     file_path = Path(config_path) if config_path is not None else default_llm_config_path()
@@ -547,18 +565,30 @@ def load_dictation_llm_config(
 
     explicit_dictation_timeout: float | None = None
     env_dict_timeout = env_map.get("LLM_DICTATION_TIMEOUT")
+    env_timeout = env_map.get("LLM_TIMEOUT")
     if isinstance(env_dict_timeout, str) and env_dict_timeout.strip():
         explicit_dictation_timeout = _parse_positive_timeout(
             env_dict_timeout.strip(), label="LLM_DICTATION_TIMEOUT"
+        )
+    elif isinstance(env_timeout, str) and env_timeout.strip():
+        explicit_dictation_timeout = _parse_positive_timeout(
+            env_timeout.strip(), label="LLM_TIMEOUT"
         )
     elif profile_data.get("dictation_timeout") is not None:
         explicit_dictation_timeout = _parse_positive_timeout(
             profile_data["dictation_timeout"], label="dictation_timeout"
         )
     elif defaults_data.get("dictation_timeout") is not None:
-        explicit_dictation_timeout = _parse_positive_timeout(
+        top_dict_timeout = _parse_positive_timeout(
             defaults_data["dictation_timeout"], label="dictation_timeout"
         )
+        if profile_data is not defaults_data and profile_data.get("timeout") is not None:
+            profile_timeout = _parse_positive_timeout(
+                profile_data["timeout"], label="LLM timeout"
+            )
+            explicit_dictation_timeout = min(profile_timeout, top_dict_timeout)
+        else:
+            explicit_dictation_timeout = top_dict_timeout
 
     cfg = _build_llm_config(
         file_path=file_path,
@@ -838,10 +868,20 @@ def _close_connection_quietly(conn: http.client.HTTPConnection) -> None:
         pass
 
 
-_UNSUPPORTED_PROXY = object()
+@dataclass(frozen=True)
+class _ProxyConfig:
+    """Resolved HTTP proxy endpoint for `_HTTPConnectionPool`."""
+
+    host: str = ""
+    port: int = 0
+    auth: str | None = None
+    supported: bool = True
 
 
-def _resolve_http_proxy(scheme: str, host: str) -> tuple[str, int, str | None] | None | object:
+_MAX_POST_REDIRECTS = 3
+
+
+def _resolve_http_proxy(scheme: str, host: str) -> _ProxyConfig | None:
     """Resolve an HTTP/HTTPS proxy for (scheme, host), respecting no_proxy / bypass rules."""
     if urllib.request.proxy_bypass(host):
         return None
@@ -853,7 +893,7 @@ def _resolve_http_proxy(scheme: str, host: str) -> tuple[str, int, str | None] |
     parsed = urllib.parse.urlsplit(normalized)
     proxy_scheme = parsed.scheme.lower()
     if proxy_scheme != "http" or not parsed.hostname:
-        return _UNSUPPORTED_PROXY
+        return _ProxyConfig(supported=False)
     proxy_port = parsed.port or 80
     proxy_auth: str | None = None
     if parsed.username is not None or parsed.password is not None:
@@ -861,7 +901,7 @@ def _resolve_http_proxy(scheme: str, host: str) -> tuple[str, int, str | None] |
         password = urllib.parse.unquote(parsed.password or "")
         token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
         proxy_auth = f"Basic {token}"
-    return (parsed.hostname, proxy_port, proxy_auth)
+    return _ProxyConfig(host=parsed.hostname, port=proxy_port, auth=proxy_auth)
 
 
 class _HTTPConnectionPool:
@@ -878,7 +918,7 @@ class _HTTPConnectionPool:
         self._ssl_context = ssl_context
         self._max_idle_per_host = max_idle_per_host
         self._lock = threading.Lock()
-        self._idle: dict[tuple[object, ...], list[http.client.HTTPConnection]] = {}
+        self._idle: dict[tuple[str, str, int, _ProxyConfig | None], list[http.client.HTTPConnection]] = {}
         self._closed = False
 
     def _get_ssl_context(self) -> ssl.SSLContext:
@@ -893,10 +933,10 @@ class _HTTPConnectionPool:
         scheme: str,
         host: str,
         port: int,
-        proxy_info: tuple[str, int, str | None] | None,
+        proxy: _ProxyConfig | None,
         timeout: float,
     ) -> http.client.HTTPConnection:
-        if proxy_info is None:
+        if proxy is None:
             if scheme == "https":
                 return http.client.HTTPSConnection(
                     host,
@@ -906,26 +946,25 @@ class _HTTPConnectionPool:
                 )
             return http.client.HTTPConnection(host, port, timeout=timeout)
 
-        proxy_host, proxy_port, proxy_auth = proxy_info
         if scheme == "https":
             conn = http.client.HTTPSConnection(
-                proxy_host,
-                proxy_port,
+                proxy.host,
+                proxy.port,
                 timeout=timeout,
                 context=self._get_ssl_context(),
             )
-            tunnel_headers = {"Proxy-Authorization": proxy_auth} if proxy_auth else None
+            tunnel_headers = {"Proxy-Authorization": proxy.auth} if proxy.auth else None
             conn.set_tunnel(host, port, headers=tunnel_headers)
             return conn
-        return http.client.HTTPConnection(proxy_host, proxy_port, timeout=timeout)
+        return http.client.HTTPConnection(proxy.host, proxy.port, timeout=timeout)
 
     def _acquire(
         self,
-        key: tuple[object, ...],
+        key: tuple[str, str, int, _ProxyConfig | None],
         scheme: str,
         host: str,
         port: int,
-        proxy_info: tuple[str, int, str | None] | None,
+        proxy: _ProxyConfig | None,
         timeout: float,
     ) -> tuple[http.client.HTTPConnection, bool]:
         with self._lock:
@@ -944,9 +983,9 @@ class _HTTPConnectionPool:
                         _close_connection_quietly(conn)
                         continue
                     return conn, True
-        return self._new_connection(scheme, host, port, proxy_info, timeout), False
+        return self._new_connection(scheme, host, port, proxy, timeout), False
 
-    def _release(self, key: tuple[object, ...], conn: http.client.HTTPConnection) -> None:
+    def _release(self, key: tuple[str, str, int, _ProxyConfig | None], conn: http.client.HTTPConnection) -> None:
         if conn.sock is None:
             _close_connection_quietly(conn)
             return
@@ -970,51 +1009,23 @@ class _HTTPConnectionPool:
         for conn in stale:
             _close_connection_quietly(conn)
 
-    def post_json(
+    def _send_post_hop(
         self,
-        url: str,
-        headers: dict[str, str],
-        body: dict[str, object],
+        key: tuple[str, str, int, _ProxyConfig | None],
+        scheme: str,
+        host: str,
+        port: int,
+        proxy: _ProxyConfig | None,
+        target: str,
+        data: bytes,
+        req_headers: dict[str, str],
         timeout: float,
-    ) -> dict[str, object]:
-        if urllib.request.urlopen is not _STDLIB_URLOPEN:
-            return _default_http_post(url, headers, body, timeout)
-        parsed = urllib.parse.urlsplit(url)
-        scheme = parsed.scheme.lower()
-        host = parsed.hostname
-        if scheme not in ("http", "https") or not host:
-            return _default_http_post(url, headers, body, timeout)
-
-        proxy_info = _resolve_http_proxy(scheme, host)
-        if proxy_info is _UNSUPPORTED_PROXY:
-            return _default_http_post(url, headers, body, timeout)
-        assert proxy_info is None or isinstance(proxy_info, tuple)
-
-        port = parsed.port or (443 if scheme == "https" else 80)
-        key: tuple[object, ...] = (scheme, host, port, proxy_info)
-
-        if proxy_info is not None and scheme == "http":
-            target = urllib.parse.urlunsplit(
-                (parsed.scheme, parsed.netloc, parsed.path or "/", parsed.query, "")
-            )
-        else:
-            target = parsed.path or "/"
-            if parsed.query:
-                target = f"{target}?{parsed.query}"
-
-        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        req_headers = dict(headers)
-        if not any(k.lower() == "connection" for k in req_headers):
-            req_headers["Connection"] = "keep-alive"
-        if proxy_info is not None and scheme == "http" and proxy_info[2]:
-            if not any(k.lower() == "proxy-authorization" for k in req_headers):
-                req_headers["Proxy-Authorization"] = proxy_info[2]
-
+    ) -> tuple[int, str, http.client.HTTPMessage, bytes]:
         for attempt in range(2):
             if attempt == 0:
-                conn, reused = self._acquire(key, scheme, host, port, proxy_info, timeout)
+                conn, reused = self._acquire(key, scheme, host, port, proxy, timeout)
             else:
-                conn, reused = self._new_connection(scheme, host, port, proxy_info, timeout), False
+                conn, reused = self._new_connection(scheme, host, port, proxy, timeout), False
             try:
                 conn.request("POST", target, body=data, headers=req_headers)
                 resp = conn.getresponse()
@@ -1036,10 +1047,81 @@ class _HTTPConnectionPool:
                 self._release(key, conn)
             else:
                 _close_connection_quietly(conn)
+            return status, reason, resp_headers, raw_bytes
+
+        raise TransientProofreadError("LLM API 持久连接重试失败")
+
+    def post_json(
+        self,
+        url: str,
+        headers: dict[str, str],
+        body: dict[str, object],
+        timeout: float,
+    ) -> dict[str, object]:
+        if urllib.request.urlopen is not _STDLIB_URLOPEN:
+            return _default_http_post(url, headers, body, timeout)
+
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        current_url = url
+        current_headers = dict(headers)
+
+        for hop in range(_MAX_POST_REDIRECTS + 1):
+            parsed = urllib.parse.urlsplit(current_url)
+            scheme = parsed.scheme.lower()
+            host = parsed.hostname
+            if scheme not in ("http", "https") or not host:
+                return _default_http_post(current_url, current_headers, body, timeout)
+
+            proxy = _resolve_http_proxy(scheme, host)
+            if proxy is not None and not proxy.supported:
+                return _default_http_post(current_url, current_headers, body, timeout)
+
+            port = parsed.port or (443 if scheme == "https" else 80)
+            origin = (scheme, host.lower(), port)
+            key = (scheme, host, port, proxy)
+
+            if proxy is not None and scheme == "http":
+                target = urllib.parse.urlunsplit(
+                    (parsed.scheme, parsed.netloc, parsed.path or "/", parsed.query, "")
+                )
+            else:
+                target = parsed.path or "/"
+                if parsed.query:
+                    target = f"{target}?{parsed.query}"
+
+            req_headers = dict(current_headers)
+            if not any(k.lower() == "connection" for k in req_headers):
+                req_headers["Connection"] = "keep-alive"
+            if proxy is not None and scheme == "http" and proxy.auth:
+                if not any(k.lower() == "proxy-authorization" for k in req_headers):
+                    req_headers["Proxy-Authorization"] = proxy.auth
+
+            status, reason, resp_headers, raw_bytes = self._send_post_hop(
+                key, scheme, host, port, proxy, target, data, req_headers, timeout
+            )
+
+            if status in (307, 308) and hop < _MAX_POST_REDIRECTS:
+                location = resp_headers.get("Location")
+                if location and location.strip():
+                    next_url = urllib.parse.urljoin(current_url, location.strip())
+                    next_parsed = urllib.parse.urlsplit(next_url)
+                    next_scheme = next_parsed.scheme.lower()
+                    next_host = next_parsed.hostname
+                    if next_scheme in ("http", "https") and next_host:
+                        next_port = next_parsed.port or (443 if next_scheme == "https" else 80)
+                        next_origin = (next_scheme, next_host.lower(), next_port)
+                        if next_origin != origin:
+                            current_headers = {
+                                k: v
+                                for k, v in current_headers.items()
+                                if k.lower() != "authorization"
+                            }
+                        current_url = next_url
+                        continue
 
             if status < 200 or status >= 300:
                 raise urllib.error.HTTPError(
-                    url,
+                    current_url,
                     status,
                     reason,
                     resp_headers,
@@ -1051,7 +1133,7 @@ class _HTTPConnectionPool:
                 raise TransientProofreadError("API 响应不是 JSON 对象")
             return parsed_json
 
-        raise TransientProofreadError("LLM API 持久连接重试失败")
+        raise TransientProofreadError("LLM API 重定向次数超限")
 
 
 def _parse_json_content(content: str) -> object:

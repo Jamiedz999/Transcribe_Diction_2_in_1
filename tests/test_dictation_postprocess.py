@@ -1071,6 +1071,54 @@ class TestDictationLLMConnectionReuse(unittest.TestCase):
             self.assertEqual(r2.final_text, "by:cerebras")
             self.assertEqual(len(created_clients), 2)
 
+    def test_invalid_config_edit_closes_previously_cached_client_immediately(self) -> None:
+        created_clients: list[object] = []
+        closed_clients: list[object] = []
+
+        class _TrackingClient(OpenAICompatibleClient):
+            def close(self) -> None:
+                closed_clients.append(self)
+                super().close()
+
+        def factory(cfg: LLMConfig) -> OpenAICompatibleClient:
+            client = _TrackingClient(
+                cfg,
+                http_post=lambda _u, _h, _b, _t: {"choices": [{"message": {"content": '{"text": "校对成功结果"}'}}]},
+            )
+            created_clients.append(client)
+            return client
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "llm.json"
+            cfg_file.write_text(
+                json.dumps({"base_url": "https://api.example.com/v1", "api_key": "k", "model": "m1"}),
+                encoding="utf-8",
+            )
+            r1 = postprocess_utterance(
+                "第一句配置正常时的长语音测试",
+                llm_enabled=True,
+                config_path=cfg_file,
+                env={},
+                client_factory=factory,
+            )
+            self.assertTrue(r1.used_llm)
+            self.assertEqual(len(created_clients), 1)
+            self.assertEqual(closed_clients, [])
+
+            # Externally break llm.json -> next utterance falls back AND immediately closes old client.
+            cfg_file.write_text("{broken json", encoding="utf-8")
+            r2 = postprocess_utterance(
+                "第二句配置损坏后的长语音测试",
+                llm_enabled=True,
+                config_path=cfg_file,
+                env={},
+                client_factory=factory,
+            )
+            self.assertFalse(r2.used_llm)
+            self.assertEqual(r2.final_text, "第二句配置损坏后的长语音测试")
+            self.assertTrue(r2.fallback_reason)
+            self.assertEqual(closed_clients, [created_clients[0]])
+
 
 if __name__ == "__main__":
     unittest.main()

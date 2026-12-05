@@ -219,7 +219,11 @@ def postprocess_utterance(
 
     t0 = time.monotonic()
     try:
-        cfg = load_dictation_llm_config(config_path=config_path, env=env)
+        try:
+            cfg = load_dictation_llm_config(config_path=config_path, env=env)
+        except Exception:
+            close_dictation_llm_client()
+            raise
         client = _get_or_create_dictation_client(cfg, client_factory)
         corrected = proofread_dictation(
             cleaned,

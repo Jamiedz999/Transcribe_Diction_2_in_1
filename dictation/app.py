@@ -109,9 +109,11 @@ set_active_llm_profile = _postprocess.set_active_llm_profile
 
 DEFAULT_STREAM_POLL_SEC = _streaming.DEFAULT_STREAM_POLL_SEC
 StreamingDictationSession = _streaming.StreamingDictationSession
+StreamingRuntime = _streaming.StreamingRuntime
 compute_hud_width = _streaming.compute_hud_width
 format_hud_caption = _streaming.format_hud_caption
 load_mlx_streaming_runtime = _streaming.load_mlx_streaming_runtime
+should_start_streaming = _streaming.should_start_streaming
 
 ASRJobCoordinator = _asr_server.ASRJobCoordinator
 DEFAULT_SERVER_PORT = _asr_server.DEFAULT_SERVER_PORT
@@ -513,7 +515,9 @@ class Dictation:
         self.recorder = None
         self.stream_session: StreamingDictationSession | None = None
         self._stream_cursor = 0
-        self._stream_runtime = load_mlx_streaming_runtime()
+        self._stream_runtime_lock = threading.Lock()
+        self._stream_runtime: StreamingRuntime | None = None
+        self._stream_runtime_loaded = False
         self.starting = False  # 录音引擎启动中（回声消除需要约 0.8 秒）
         self.cancel_start = False
         self.rec_id = 0
@@ -583,13 +587,18 @@ class Dictation:
 
         self._stream_cursor = 0
         self.stream_session = None
-        if bool(self.settings.get("streaming_dictation", True)):
+        streaming_enabled = bool(self.settings.get("streaming_dictation", True))
+        if should_start_streaming(streaming_enabled, rec):
             hotwords_ctx = " ".join(load_hotwords_file(HOTWORDS_FILE))
+            with self._stream_runtime_lock:
+                runtime_loaded = self._stream_runtime_loaded
+                runtime = self._stream_runtime
             session = StreamingDictationSession(
                 coordinator=self.coordinator,
                 model_id=MODEL,
                 context=hotwords_ctx,
-                runtime=self._stream_runtime,
+                runtime=runtime,
+                runtime_provider=None if runtime_loaded else self._resolve_streaming_runtime_on_worker,
                 on_partial=lambda text, _rid=rid: AppHelper.callAfter(self._on_streaming_partial, _rid, text),
                 priority=PRIORITY_DICTATION,
                 logger=log,
@@ -597,6 +606,8 @@ class Dictation:
             self.stream_session = session
             if session.active:
                 AppHelper.callLater(DEFAULT_STREAM_POLL_SEC, lambda: self._poll_streaming(rid))
+        elif streaming_enabled:
+            log.info("回声消除冷启动拼接中，本次使用整段识别以保留回声消除效果")
 
         def _auto_stop() -> None:
             if self.recording and self.rec_id == rid:
@@ -684,6 +695,17 @@ class Dictation:
         fut.add_done_callback(_on_done)
 
     # ---- 识别（单独线程，串行执行，并与本地 HTTP 转写服务共享同一份模型权重）
+    def _resolve_streaming_runtime_on_worker(self) -> StreamingRuntime | None:
+        """在 asr-worker 线程上懒加载 MLX 流式运行时，避免在 AppKit 主线程导入 MLX。"""
+        with self._stream_runtime_lock:
+            if self._stream_runtime_loaded:
+                return self._stream_runtime
+        rt = load_mlx_streaming_runtime()
+        with self._stream_runtime_lock:
+            self._stream_runtime = rt
+            self._stream_runtime_loaded = True
+        return rt
+
     def _load_model(self):
         import mlx.core as mx
         from mlx_qwen3_asr import transcribe
@@ -694,6 +716,7 @@ class Dictation:
         try:
             model_obj, _ = _ModelHolder.get(MODEL, dtype=mx.float16)
             transcribe((np.zeros(16000, dtype=np.float32), 16000), model=model_obj)
+            self._resolve_streaming_runtime_on_worker()
         except Exception:  # noqa: BLE001
             log.exception("模型加载失败")
             AppHelper.callAfter(self.set_status, "模型加载失败，见日志")
@@ -1185,7 +1208,6 @@ class MenuController(NSObject):
             self._refresh_profile_menu()
             return
         self._refresh_profile_menu()
-        close_dictation_llm_client()
         log.info("切换大模型校对方案：%s（%s）", info.name, info.model or "未填写模型")
         if info.has_api_key:
             label = f"{info.name}（{info.model}）" if info.model else info.name

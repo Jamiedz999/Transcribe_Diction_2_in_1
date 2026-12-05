@@ -204,6 +204,11 @@ class StreamingFinalizeResult:
     fallback_reason: str | None = None
 
 
+def should_start_streaming(streaming_enabled: bool, recorder: Any) -> bool:
+    """Return True only when user enabled streaming and the active recorder supports it."""
+    return bool(streaming_enabled) and bool(getattr(recorder, "streaming_supported", True))
+
+
 def load_mlx_streaming_runtime(
     *,
     import_fn: Callable[[str], Any] | None = None,
@@ -253,6 +258,7 @@ class StreamingDictationSession:
         model_id: str,
         context: str = "",
         runtime: StreamingRuntime | None = None,
+        runtime_provider: Callable[[], StreamingRuntime | None] | None = None,
         chunk_size_sec: float = DEFAULT_STREAM_CHUNK_SEC,
         max_context_sec: float = DEFAULT_STREAM_MAX_CONTEXT_SEC,
         on_partial: Callable[[str], None] | None = None,
@@ -263,6 +269,7 @@ class StreamingDictationSession:
         self._model_id = model_id
         self._context = context or ""
         self._runtime = runtime
+        self._runtime_provider = runtime_provider
         self._chunk_size_sec = float(chunk_size_sec)
         self._max_context_sec = float(max_context_sec)
         self._chunk_samples = max(1, int(round(self._chunk_size_sec * STREAMING_SAMPLE_RATE)))
@@ -281,7 +288,7 @@ class StreamingDictationSession:
         self._state: Any = None
         self._chunks_processed = 0
 
-        if self._runtime is None:
+        if self._runtime is None and self._runtime_provider is None:
             self._fallback_reason = "streaming_runtime_unavailable"
             self._logger.info("当前 ASR 运行时不支持流式识别，自动回退为整段识别")
         elif bool(getattr(self._coordinator, "busy", False)):
@@ -304,8 +311,22 @@ class StreamingDictationSession:
         self._pending_chunks.clear()
         self._pending_samples = 0
 
-    def _init_state_on_worker(self) -> Any:
-        assert self._runtime is not None
+    def _resolve_runtime_on_worker(self) -> StreamingRuntime | None:
+        with self._lock:
+            runtime = self._runtime
+            provider = self._runtime_provider
+        if runtime is not None or provider is None:
+            return runtime
+        try:
+            resolved = provider()
+        except Exception:  # noqa: BLE001
+            resolved = None
+        with self._lock:
+            self._runtime = resolved
+            self._runtime_provider = None
+        return resolved
+
+    def _init_state_on_worker(self, runtime: StreamingRuntime) -> Any:
         kwargs: dict[str, Any] = {
             "model": self._model_id,
             "context": self._context,
@@ -315,9 +336,9 @@ class StreamingDictationSession:
             "reuse_window_prefix": True,
             "commit_at_silence": True,
         }
-        if self._runtime.dtype is not None:
-            kwargs["dtype"] = self._runtime.dtype
-        return self._runtime.init_streaming(**kwargs)
+        if runtime.dtype is not None:
+            kwargs["dtype"] = runtime.dtype
+        return runtime.init_streaming(**kwargs)
 
     def push_audio(self, audio: Any, sample_rate: int) -> Future[str | None] | None:
         """Append newly captured audio and dispatch at most one streaming decode chunk when ready."""
@@ -366,14 +387,20 @@ class StreamingDictationSession:
 
     def _feed_on_worker(self, model_obj: Any, chunk_pcm: Any) -> str | None:
         with self._lock:
-            if self._aborted or self._fallback_reason is not None or self._runtime is None:
+            if self._aborted or self._fallback_reason is not None:
                 self._state = None
                 return None
-            runtime = self._runtime
+        runtime = self._resolve_runtime_on_worker()
+        if runtime is None:
+            self._state = None
+            with self._lock:
+                self._mark_fallback_locked("streaming_runtime_unavailable")
+            self._logger.info("当前 ASR 运行时不支持流式识别，自动回退为整段识别")
+            return None
 
         try:
             if self._state is None:
-                self._state = self._init_state_on_worker()
+                self._state = self._init_state_on_worker(runtime)
             self._state = runtime.feed_audio(chunk_pcm, self._state, model=model_obj)
             text = (getattr(self._state, "text", "") or "").strip()
             self._chunks_processed = int(getattr(self._state, "chunk_id", self._chunks_processed + 1))
@@ -435,7 +462,6 @@ class StreamingDictationSession:
         with self._lock:
             aborted = self._aborted
             fallback_reason = self._fallback_reason
-            runtime = self._runtime
 
         if aborted:
             self._state = None
@@ -447,6 +473,13 @@ class StreamingDictationSession:
                 fallback_reason="aborted",
             )
 
+        runtime = self._resolve_runtime_on_worker() if fallback_reason is None else None
+        if fallback_reason is None and runtime is None:
+            fallback_reason = "streaming_runtime_unavailable"
+            with self._lock:
+                self._mark_fallback_locked(fallback_reason)
+            self._logger.info("当前 ASR 运行时不支持流式识别，自动回退为整段识别")
+
         if fallback_reason is None and runtime is not None:
             if self._state is None and len(remaining_16k) == 0:
                 fallback_reason = "no_stream_audio"
@@ -454,7 +487,7 @@ class StreamingDictationSession:
                 t0 = time.monotonic()
                 try:
                     if self._state is None:
-                        self._state = self._init_state_on_worker()
+                        self._state = self._init_state_on_worker(runtime)
                     if len(remaining_16k) > 0:
                         self._state = runtime.feed_audio(remaining_16k, self._state, model=model_obj)
                     self._state = runtime.finish_streaming(self._state, model=model_obj)

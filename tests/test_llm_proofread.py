@@ -227,6 +227,84 @@ class TestLLMConfig(unittest.TestCase):
             )
             self.assertEqual(dict_env_override.timeout, 1.5)
 
+    def test_dictation_timeout_precedence_env_profile_and_stricter_profile_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "llm.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "active": "strict_fast",
+                        "timeout": 60,
+                        "dictation_timeout": 5.0,
+                        "profiles": {
+                            "strict_fast": {
+                                "base_url": "https://a.example/v1",
+                                "api_key": "k1",
+                                "model": "m1",
+                                "timeout": 2.0,
+                            },
+                            "slow_batch": {
+                                "base_url": "https://b.example/v1",
+                                "api_key": "k2",
+                                "model": "m2",
+                                "timeout": 120.0,
+                            },
+                            "custom_long": {
+                                "base_url": "https://c.example/v1",
+                                "api_key": "k3",
+                                "model": "m3",
+                                "timeout": 60.0,
+                                "dictation_timeout": 8.0,
+                            },
+                            "custom_short": {
+                                "base_url": "https://d.example/v1",
+                                "api_key": "k4",
+                                "model": "m4",
+                                "timeout": 60.0,
+                                "dictation_timeout": 2.5,
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 1. Stricter per-profile timeout (2s) beats top-level dictation_timeout (5s).
+            cfg_strict = load_dictation_llm_config(config_path=cfg_file, profile="strict_fast", env={})
+            self.assertEqual(cfg_strict.timeout, 2.0)
+
+            # 2. Long batch per-profile timeout (120s) stays capped by top-level dictation_timeout (5s).
+            cfg_capped = load_dictation_llm_config(config_path=cfg_file, profile="slow_batch", env={})
+            self.assertEqual(cfg_capped.timeout, 5.0)
+
+            # 3. Per-profile dictation_timeout overrides top-level dictation_timeout both upward and downward.
+            cfg_up = load_dictation_llm_config(config_path=cfg_file, profile="custom_long", env={})
+            self.assertEqual(cfg_up.timeout, 8.0)
+            cfg_down = load_dictation_llm_config(config_path=cfg_file, profile="custom_short", env={})
+            self.assertEqual(cfg_down.timeout, 2.5)
+
+            # 4. LLM_TIMEOUT env var overrides config file's dictation_timeout (both shorter and longer).
+            cfg_env_short = load_dictation_llm_config(
+                config_path=cfg_file,
+                profile="slow_batch",
+                env={"LLM_TIMEOUT": "3.0"},
+            )
+            self.assertEqual(cfg_env_short.timeout, 3.0)
+            cfg_env_long = load_dictation_llm_config(
+                config_path=cfg_file,
+                profile="custom_short",
+                env={"LLM_TIMEOUT": "9.0"},
+            )
+            self.assertEqual(cfg_env_long.timeout, 9.0)
+
+            # 5. LLM_DICTATION_TIMEOUT still takes highest precedence over LLM_TIMEOUT.
+            cfg_env_dict = load_dictation_llm_config(
+                config_path=cfg_file,
+                profile="custom_long",
+                env={"LLM_TIMEOUT": "9.0", "LLM_DICTATION_TIMEOUT": "1.5"},
+            )
+            self.assertEqual(cfg_env_dict.timeout, 1.5)
+
     def test_multi_profile_errors_clearly_on_missing_or_invalid_profile(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             # 1. Invalid active profile name lists available profiles.
@@ -308,6 +386,29 @@ class TestLLMConfig(unittest.TestCase):
                     model="override-model",
                     env={},
                 )
+
+            # 7. Non-dict profile entries are excluded from available profile hints across all APIs.
+            mixed_profiles = Path(tmp) / "mixed_profiles.json"
+            mixed_profiles.write_text(
+                json.dumps(
+                    {
+                        "active": "missing-one",
+                        "profiles": {
+                            "gemini": {"base_url": "https://a.example/v1", "api_key": "k1", "model": "m1"},
+                            "corrupt_entry": "not-a-dict",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as cm_mixed:
+                load_llm_config(config_path=mixed_profiles, env={})
+            self.assertIn("gemini", str(cm_mixed.exception))
+            self.assertNotIn("corrupt_entry", str(cm_mixed.exception))
+
+            with self.assertRaises(ValueError) as cm_corrupt_pick:
+                load_llm_config(config_path=mixed_profiles, profile="corrupt_entry", env={})
+            self.assertIn("JSON 对象", str(cm_corrupt_pick.exception))
 
     def test_list_llm_profiles_covers_multi_profile_invalid_active_legacy_missing_and_corrupt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1276,6 +1377,77 @@ class TestKeepAliveConnectionPool(unittest.TestCase):
 
         self.assertEqual(out, "代理回退成功")
         self.assertEqual(fallback_calls, ["https://api.example.com/v1/chat/completions"])
+
+    def test_follows_307_and_308_redirects_preserving_post_body_and_stripping_cross_origin_auth(self) -> None:
+        # 1. Same-origin relative 307 redirect preserves POST body and Authorization header.
+        seen_paths: list[str] = []
+        seen_auths: list[str | None] = []
+        seen_models: list[object] = []
+
+        def same_origin_307(_req_idx: int, handler, body):
+            seen_paths.append(handler.path)
+            seen_auths.append(handler.headers.get("Authorization"))
+            seen_models.append(body.get("model"))
+            if handler.path == "/v1/chat/completions":
+                return (307, {"redirect": True}, {"Location": "/v2/chat/completions"}, False)
+            return (
+                200,
+                {"choices": [{"message": {"content": '{"text": "同源307成功"}'}}]},
+                None,
+                False,
+            )
+
+        with _KeepAliveTestServer(same_origin_307) as server:
+            cfg = LLMConfig(base_url=server.base_url, api_key="secret-token", model="m-307", timeout=5.0)
+            with OpenAICompatibleClient(cfg) as client:
+                out = proofread_dictation("测试同源三零七跳转", client)
+
+        self.assertEqual(out, "同源307成功")
+        self.assertEqual(seen_paths, ["/v1/chat/completions", "/v2/chat/completions"])
+        self.assertEqual(seen_auths, ["Bearer secret-token", "Bearer secret-token"])
+        self.assertEqual(seen_models, ["m-307", "m-307"])
+
+        # 2. Cross-origin 308 redirect (different port) preserves POST body but strips Authorization.
+        target_auths: list[str | None] = []
+        target_bodies: list[dict[str, object]] = []
+
+        def target_responder(_req_idx: int, handler, body):
+            target_auths.append(handler.headers.get("Authorization"))
+            target_bodies.append(dict(body))
+            return (
+                200,
+                {"choices": [{"message": {"content": '{"text": "跨源308成功"}'}}]},
+                None,
+                False,
+            )
+
+        with _KeepAliveTestServer(target_responder) as target_server:
+            target_endpoint = f"{target_server.base_url}/chat/completions"
+
+            def origin_308(_req_idx: int, _handler, _body):
+                return (308, {"redirect": True}, {"Location": target_endpoint}, False)
+
+            with _KeepAliveTestServer(origin_308) as origin_server:
+                cfg = LLMConfig(base_url=origin_server.base_url, api_key="top-secret", model="m-308", timeout=5.0)
+                with OpenAICompatibleClient(cfg) as client:
+                    out2 = proofread_dictation("测试跨源三零八跳转", client)
+
+        self.assertEqual(out2, "跨源308成功")
+        self.assertEqual(target_auths, [None])
+        self.assertEqual(len(target_bodies), 1)
+        self.assertEqual(target_bodies[0].get("model"), "m-308")
+
+        # 3. Exceeding max 3 redirect hops fails cleanly instead of looping infinitely.
+        def infinite_307(_req_idx: int, _handler, _body):
+            return (307, {"loop": True}, {"Location": "/v1/chat/completions"}, False)
+
+        with _KeepAliveTestServer(infinite_307) as loop_server:
+            cfg = LLMConfig(base_url=loop_server.base_url, api_key="k", model="m", timeout=5.0)
+            with OpenAICompatibleClient(cfg) as client:
+                with self.assertRaises(PermanentProofreadError):
+                    proofread_dictation("测试重定向次数上限", client)
+            # Initial attempt + 3 redirect hops = 4 requests total.
+            self.assertEqual(loop_server.request_count, 4)
 
 
 if __name__ == "__main__":
