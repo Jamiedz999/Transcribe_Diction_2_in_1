@@ -657,6 +657,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--num-speakers", type=int, help="已知说话人数时指定")
     parser.add_argument("--max-new-tokens", type=int, default=8192, help="MOSS 输出 token 上限")
     parser.add_argument("--polish", choices=["codex", "api"], help="可选：把转写文本发给 Codex 或 OpenAI 兼容 API 校订")
+    parser.add_argument("--profile", help="指定 llm.json 中的校订模型配置方案名称（默认使用 active 方案，仅本次生效）")
     parser.add_argument("--api-base-url", help="API 校订接口 Base URL（也可用 LLM_API_BASE_URL / llm.json）")
     parser.add_argument("--api-key", help="API 校订密钥（也可用 LLM_API_KEY / llm.json）")
     parser.add_argument("--api-model", help="API 校订模型名称（也可用 LLM_MODEL / llm.json）")
@@ -695,6 +696,7 @@ def main(argv: list[str] | None = None) -> int:
             api_key=args.api_key,
             model=args.api_model,
             timeout=args.api_timeout,
+            profile=args.profile,
         )
     elif args.polish == "codex" and not shutil.which("codex"):
         raise RuntimeError("没有找到 codex 命令")

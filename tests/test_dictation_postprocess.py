@@ -510,9 +510,12 @@ class TestLLMConfigTemplateAndReasoningEffort(unittest.TestCase):
             if os.name == "posix":
                 self.assertEqual(stat.S_IMODE(cfg_path.stat().st_mode), 0o600)
             data = json.loads(cfg_path.read_text(encoding="utf-8"))
-            self.assertIn("base_url", data)
-            self.assertIn("api_key", data)
-            self.assertIn("model", data)
+            self.assertIn("active", data)
+            self.assertIn("profiles", data)
+            active_profile = data["profiles"][data["active"]]
+            self.assertIn("base_url", active_profile)
+            self.assertIn("api_key", active_profile)
+            self.assertIn("model", active_profile)
 
             # Must not overwrite an existing user config file.
             cfg_path.write_text('{"api_key": "custom-secret"}\n', encoding="utf-8")
@@ -587,6 +590,197 @@ class TestLLMConfigTemplateAndReasoningEffort(unittest.TestCase):
                 client_factory=make_client,
             )
             self.assertNotIn("reasoning_effort", seen_bodies[-1])
+
+
+class TestDictationProfileSwitchingAndMenu(unittest.TestCase):
+    def test_profile_switch_takes_effect_on_next_utterance_and_invalid_active_falls_back(self) -> None:
+        from dictation.postprocess import set_active_llm_profile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "llm.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "active": "gemini",
+                        "timeout": 60,
+                        "dictation_timeout": 4.5,
+                        "profiles": {
+                            "gemini": {
+                                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                                "api_key": "gem-key",
+                                "model": "gemini-2.5-flash-lite",
+                            },
+                            "cerebras": {
+                                "base_url": "https://api.cerebras.ai/v1",
+                                "api_key": "csk-key",
+                                "model": "qwen-3-235b",
+                                "reasoning_effort": "none",
+                                "dictation_timeout": 2.0,
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            seen_cfgs: list[LLMConfig] = []
+
+            def make_client(cfg: LLMConfig) -> OpenAICompatibleClient:
+                seen_cfgs.append(cfg)
+                return OpenAICompatibleClient(
+                    cfg,
+                    http_post=lambda _u, _h, _b, _t: {
+                        "choices": [{"message": {"content": json.dumps({"text": f"by:{cfg.model}"})}}]
+                    },
+                )
+
+            # Utterance 1 uses active profile "gemini".
+            r1 = postprocess_utterance(
+                "第一条需要校对的长语音句子",
+                llm_enabled=True,
+                config_path=cfg_file,
+                env={},
+                client_factory=make_client,
+            )
+            self.assertTrue(r1.used_llm)
+            self.assertEqual(r1.final_text, "by:gemini-2.5-flash-lite")
+            self.assertEqual(seen_cfgs[-1].timeout, 4.5)
+            self.assertEqual(seen_cfgs[-1].profile, "gemini")
+
+            # Switch active profile on disk; next utterance immediately picks up "cerebras".
+            set_active_llm_profile("cerebras", config_path=cfg_file)
+            r2 = postprocess_utterance(
+                "第二条需要校对的长语音句子",
+                llm_enabled=True,
+                config_path=cfg_file,
+                env={},
+                client_factory=make_client,
+            )
+            self.assertTrue(r2.used_llm)
+            self.assertEqual(r2.final_text, "by:qwen-3-235b")
+            self.assertEqual(seen_cfgs[-1].timeout, 2.0)
+            self.assertEqual(seen_cfgs[-1].reasoning_effort, "none")
+            self.assertEqual(seen_cfgs[-1].profile, "cerebras")
+
+            # Invalid active profile falls back cleanly to locally cleaned text.
+            raw = json.loads(cfg_file.read_text(encoding="utf-8"))
+            raw["active"] = "removed-model"
+            cfg_file.write_text(json.dumps(raw), encoding="utf-8")
+            r3 = postprocess_utterance(
+                "嗯，第三条需要校对的长语音句子",
+                llm_enabled=True,
+                config_path=cfg_file,
+                env={},
+                client_factory=make_client,
+            )
+            self.assertFalse(r3.used_llm)
+            self.assertEqual(r3.final_text, "第三条需要校对的长语音句子")
+            self.assertIn("removed-model", r3.fallback_reason or "")
+
+    def test_build_profile_menu_entries_covers_all_config_states_and_standalone_imports(self) -> None:
+        from dictation.postprocess import ProfileMenuEntry, build_profile_menu_entries
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Missing file
+            title_missing, entries_missing = build_profile_menu_entries(Path(tmp) / "missing.json")
+            self.assertEqual(title_missing, "切换校对模型")
+            self.assertEqual(len(entries_missing), 1)
+            self.assertFalse(entries_missing[0].enabled)
+            self.assertIsNone(entries_missing[0].profile_name)
+
+            # 2. Legacy flat config
+            flat = Path(tmp) / "flat.json"
+            flat.write_text(
+                json.dumps({"base_url": "https://a/v1", "api_key": "k", "model": "gemini-2.5-flash-lite"}),
+                encoding="utf-8",
+            )
+            title_flat, entries_flat = build_profile_menu_entries(flat)
+            self.assertIn("gemini-2.5-flash-lite", title_flat)
+            self.assertTrue(all(not e.enabled and e.profile_name is None for e in entries_flat))
+            self.assertTrue(any("profiles" in e.title for e in entries_flat))
+
+            # 3. Multi-profile with valid active (marks active with checked=True and flags missing key)
+            multi = Path(tmp) / "multi.json"
+            multi.write_text(
+                json.dumps(
+                    {
+                        "active": "cerebras",
+                        "profiles": {
+                            "gemini": {"base_url": "https://a/v1", "api_key": "", "model": "gemini-2.5-flash-lite"},
+                            "cerebras": {"base_url": "https://b/v1", "api_key": "csk-1", "model": "qwen-3-235b"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            title_multi, entries_multi = build_profile_menu_entries(multi)
+            self.assertIn("cerebras", title_multi)
+            self.assertEqual(len(entries_multi), 2)
+            self.assertIsInstance(entries_multi[0], ProfileMenuEntry)
+            self.assertEqual(entries_multi[0].profile_name, "gemini")
+            self.assertFalse(entries_multi[0].checked)
+            self.assertTrue(entries_multi[0].enabled)
+            self.assertIn("未填密钥", entries_multi[0].title)
+            self.assertEqual(entries_multi[1].profile_name, "cerebras")
+            self.assertTrue(entries_multi[1].checked)
+            self.assertTrue(entries_multi[1].enabled)
+
+            # 4. Multi-profile with invalid active shows warning + selectable profiles
+            bad_active = Path(tmp) / "bad_active.json"
+            bad_active.write_text(
+                json.dumps(
+                    {
+                        "active": "ghost",
+                        "profiles": {
+                            "gemini": {"base_url": "https://a/v1", "api_key": "k1", "model": "m1"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            title_bad, entries_bad = build_profile_menu_entries(bad_active)
+            self.assertIn("无效", title_bad)
+            self.assertFalse(entries_bad[0].enabled)
+            self.assertIn("ghost", entries_bad[0].title)
+            self.assertEqual(entries_bad[1].profile_name, "gemini")
+            self.assertTrue(entries_bad[1].enabled)
+            self.assertFalse(entries_bad[1].checked)
+
+            # 5. Corrupt JSON produces disabled error entry without raising
+            corrupt = Path(tmp) / "corrupt.json"
+            corrupt.write_text("{broken", encoding="utf-8")
+            _, entries_corrupt = build_profile_menu_entries(corrupt)
+            self.assertEqual(len(entries_corrupt), 1)
+            self.assertFalse(entries_corrupt[0].enabled)
+
+            # 6. Standalone flat install layout exports profile helpers cleanly
+            repo_root = Path(__file__).resolve().parent.parent
+            install_dir = Path(tmp) / "installed_dictation"
+            install_dir.mkdir()
+            for src in (
+                repo_root / "dictation" / "postprocess.py",
+                repo_root / "core" / "textproc.py",
+                repo_root / "core" / "llm_proofread.py",
+            ):
+                shutil.copy2(src, install_dir / src.name)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "from pathlib import Path; import postprocess; "
+                        f"t, es = postprocess.build_profile_menu_entries(Path({str(multi)!r})); "
+                        "assert 'cerebras' in t and len(es) == 2; "
+                        f"info = postprocess.set_active_llm_profile('gemini', Path({str(multi)!r})); "
+                        "assert info.name == 'gemini'"
+                    ),
+                ],
+                cwd=str(install_dir),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
 
 if __name__ == "__main__":

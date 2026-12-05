@@ -96,9 +96,11 @@ sanitize_hotword = _textproc.sanitize_hotword
 
 _load_settings_file = _postprocess.load_settings
 _toggle_setting = _postprocess.toggle_setting
+build_profile_menu_entries = _postprocess.build_profile_menu_entries
 deliver_text = _postprocess.deliver_text
 ensure_llm_config_file = _postprocess.ensure_llm_config_file
 postprocess_utterance = _postprocess.postprocess_utterance
+set_active_llm_profile = _postprocess.set_active_llm_profile
 
 ASRJobCoordinator = _asr_server.ASRJobCoordinator
 DEFAULT_SERVER_PORT = _asr_server.DEFAULT_SERVER_PORT
@@ -1021,6 +1023,53 @@ def copy_selection(callback) -> None:
 
 
 class MenuController(NSObject):
+    def _refresh_profile_menu(self) -> None:
+        menu_item = getattr(self, "profile_menu_item", None)
+        submenu = getattr(self, "profile_submenu", None)
+        if menu_item is None or submenu is None:
+            return
+        submenu_title, entries = build_profile_menu_entries(LLM_CONFIG_FILE)
+        menu_item.setTitle_(submenu_title)
+        submenu.removeAllItems()
+        for entry in entries:
+            if entry.enabled and entry.profile_name is not None:
+                mi = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                    entry.title, "selectLLMProfile:", ""
+                )
+                mi.setTarget_(self)
+                mi.setRepresentedObject_(entry.profile_name)
+                mi.setState_(1 if entry.checked else 0)
+                mi.setEnabled_(True)
+            else:
+                mi = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                    entry.title, None, ""
+                )
+                mi.setEnabled_(False)
+            submenu.addItem_(mi)
+
+    def menuWillOpen_(self, menu) -> None:
+        try:
+            self._refresh_profile_menu()
+        except Exception:  # noqa: BLE001
+            log.exception("刷新大模型方案菜单失败")
+
+    def selectLLMProfile_(self, sender) -> None:
+        profile_name = str(sender.representedObject() or "").strip()
+        try:
+            info = set_active_llm_profile(profile_name, config_path=LLM_CONFIG_FILE)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("切换大模型校对方案失败：%s", profile_name)
+            DICT.hud.flash(f"切换模型失败：{exc}", 2.8)
+            self._refresh_profile_menu()
+            return
+        self._refresh_profile_menu()
+        log.info("切换大模型校对方案：%s（%s）", info.name, info.model or "未填写模型")
+        if info.has_api_key:
+            label = f"{info.name}（{info.model}）" if info.model else info.name
+            DICT.hud.flash(f"已切换校对模型：{label}", 2.2, mode="ok")
+        else:
+            DICT.hud.flash(f"已切换到 {info.name}（尚未填写 api_key）", 2.8, mode="info")
+
     def openHotwords_(self, sender) -> None:
         NSWorkspace.sharedWorkspace().openFile_withApplication_(str(HOTWORDS_FILE), "TextEdit")
 
@@ -1135,6 +1184,7 @@ def main() -> None:
         status_item.button().setTitle_("🎙")
     controller = MenuController.alloc().init()
     menu = NSMenu.alloc().init()
+    menu.setDelegate_(controller)
     DICT.status_menu_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
         "Qwen 语音输入：模型加载中…", None, ""
     )
@@ -1153,6 +1203,17 @@ def main() -> None:
     llm_item.setTarget_(controller)
     llm_item.setState_(1 if DICT.settings.get("llm_polish") else 0)
     menu.addItem_(llm_item)
+    profile_menu_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+        "切换校对模型", None, ""
+    )
+    profile_submenu = NSMenu.alloc().init()
+    profile_submenu.setAutoenablesItems_(False)
+    profile_submenu.setDelegate_(controller)
+    profile_menu_item.setSubmenu_(profile_submenu)
+    controller.profile_menu_item = profile_menu_item
+    controller.profile_submenu = profile_submenu
+    controller._refresh_profile_menu()
+    menu.addItem_(profile_menu_item)
     menu.addItem_(NSMenuItem.separatorItem())
     for title, action in (
         ("复制上一次识别结果", "copyLast:"),
@@ -1170,7 +1231,7 @@ def main() -> None:
         mi.setTarget_(controller)
         menu.addItem_(mi)
     status_item.setMenu_(menu)
-    _KEEP = (status_item, controller, menu)  # 防止被回收
+    _KEEP = (status_item, controller, menu, profile_submenu)  # 防止被回收
 
     # 权限：输入监控（监听 Fn）、辅助功能（模拟粘贴、读输入框）
     if not Quartz.CGPreflightListenEventAccess():

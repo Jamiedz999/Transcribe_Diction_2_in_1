@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from pathlib import Path
+import stat
 import tempfile
 import threading
 import unittest
@@ -11,15 +13,21 @@ import urllib.error
 
 from core.llm_proofread import (
     LLMConfig,
+    LLMProfileInfo,
+    LLMProfilesState,
     OpenAICompatibleClient,
     PermanentProofreadError,
     ProofreadItem,
     TransientProofreadError,
     checked_corrections,
+    ensure_llm_config_file,
+    list_llm_profiles,
+    load_dictation_llm_config,
     load_llm_config,
     proofread_batches,
     proofread_dictation,
     proofread_with_api,
+    set_active_llm_profile,
     split_plain_text,
 )
 
@@ -109,6 +117,372 @@ class TestLLMConfig(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 load_llm_config(config_path=zero_timeout_file, env={})
+
+    def test_multi_profile_resolution_overrides_and_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "llm.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "active": "gemini",
+                        "timeout": 45,
+                        "dictation_timeout": 4.0,
+                        "profiles": {
+                            "gemini": {
+                                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+                                "api_key": "gem-key",
+                                "model": "gemini-2.5-flash-lite",
+                                "reasoning_effort": "",
+                            },
+                            "cerebras": {
+                                "base_url": "https://api.cerebras.ai/v1",
+                                "api_key": "csk-key",
+                                "model": "qwen-3-235b",
+                                "reasoning_effort": "none",
+                                "timeout": 20,
+                                "dictation_timeout": 2.5,
+                            },
+                            "groq": {
+                                "base_url": "https://api.groq.com/openai/v1",
+                                "api_key": "gsk-key",
+                                "model": "llama-3.3-70b-versatile",
+                                "timeout": 3.0,
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 1. Default loads active profile ("gemini") and inherits shared top-level timeouts.
+            cfg_active = load_llm_config(config_path=cfg_file, env={})
+            self.assertEqual(cfg_active.base_url, "https://generativelanguage.googleapis.com/v1beta/openai")
+            self.assertEqual(cfg_active.api_key, "gem-key")
+            self.assertEqual(cfg_active.model, "gemini-2.5-flash-lite")
+            self.assertEqual(cfg_active.timeout, 45.0)
+            self.assertIsNone(cfg_active.reasoning_effort)
+            self.assertEqual(cfg_active.profile, "gemini")
+
+            dict_active = load_dictation_llm_config(config_path=cfg_file, env={})
+            self.assertEqual(dict_active.model, "gemini-2.5-flash-lite")
+            self.assertEqual(dict_active.timeout, 4.0)
+            self.assertEqual(dict_active.profile, "gemini")
+
+            # 2. Explicit profile selects another profile with its own reasoning_effort & timeouts.
+            cfg_cerebras = load_llm_config(config_path=cfg_file, profile="cerebras", env={})
+            self.assertEqual(cfg_cerebras.base_url, "https://api.cerebras.ai/v1")
+            self.assertEqual(cfg_cerebras.api_key, "csk-key")
+            self.assertEqual(cfg_cerebras.model, "qwen-3-235b")
+            self.assertEqual(cfg_cerebras.reasoning_effort, "none")
+            self.assertEqual(cfg_cerebras.timeout, 20.0)
+            self.assertEqual(cfg_cerebras.profile, "cerebras")
+
+            dict_cerebras = load_dictation_llm_config(config_path=cfg_file, profile="cerebras", env={})
+            self.assertEqual(dict_cerebras.timeout, 2.5)
+            self.assertEqual(dict_cerebras.reasoning_effort, "none")
+
+            # 3. LLM_PROFILE env selects profile when explicit arg is not given; explicit arg wins over env.
+            cfg_env_profile = load_llm_config(config_path=cfg_file, env={"LLM_PROFILE": "groq"})
+            self.assertEqual(cfg_env_profile.model, "llama-3.3-70b-versatile")
+            self.assertEqual(cfg_env_profile.timeout, 3.0)
+            self.assertEqual(cfg_env_profile.profile, "groq")
+
+            cfg_explicit_over_env = load_llm_config(
+                config_path=cfg_file,
+                profile="cerebras",
+                env={"LLM_PROFILE": "groq"},
+            )
+            self.assertEqual(cfg_explicit_over_env.profile, "cerebras")
+
+            # 4. Env vars and CLI args still take highest precedence over the selected profile.
+            cfg_override = load_llm_config(
+                config_path=cfg_file,
+                profile="cerebras",
+                model="cli-model-override",
+                timeout=12.0,
+                env={
+                    "LLM_API_KEY": "env-key-override",
+                    "LLM_MODEL": "env-model-ignored",
+                    "LLM_REASONING_EFFORT": "low",
+                    "LLM_TIMEOUT": "99",
+                },
+            )
+            self.assertEqual(cfg_override.base_url, "https://api.cerebras.ai/v1")
+            self.assertEqual(cfg_override.api_key, "env-key-override")
+            self.assertEqual(cfg_override.model, "cli-model-override")
+            self.assertEqual(cfg_override.reasoning_effort, "low")
+            self.assertEqual(cfg_override.timeout, 12.0)
+
+            dict_env_override = load_dictation_llm_config(
+                config_path=cfg_file,
+                profile="cerebras",
+                env={"LLM_DICTATION_TIMEOUT": "1.5"},
+            )
+            self.assertEqual(dict_env_override.timeout, 1.5)
+
+    def test_multi_profile_errors_clearly_on_missing_or_invalid_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Invalid active profile name lists available profiles.
+            bad_active = Path(tmp) / "bad_active.json"
+            bad_active.write_text(
+                json.dumps(
+                    {
+                        "active": "missing-one",
+                        "profiles": {
+                            "gemini": {"base_url": "https://a.example/v1", "api_key": "k1", "model": "m1"},
+                            "groq": {"base_url": "https://b.example/v1", "api_key": "k2", "model": "m2"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as cm:
+                load_llm_config(config_path=bad_active, env={})
+            self.assertIn("missing-one", str(cm.exception))
+            self.assertIn("gemini", str(cm.exception))
+            self.assertIn("groq", str(cm.exception))
+
+            # 2. Missing active key when profiles are defined.
+            no_active = Path(tmp) / "no_active.json"
+            no_active.write_text(
+                json.dumps(
+                    {
+                        "profiles": {
+                            "gemini": {"base_url": "https://a.example/v1", "api_key": "k1", "model": "m1"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as cm_no_active:
+                load_llm_config(config_path=no_active, env={})
+            self.assertIn("active", str(cm_no_active.exception))
+            self.assertIn("gemini", str(cm_no_active.exception))
+
+            # 3. Unknown explicit --profile name.
+            with self.assertRaises(ValueError) as cm_unknown:
+                load_llm_config(config_path=bad_active, profile="nope", env={})
+            self.assertIn("nope", str(cm_unknown.exception))
+            self.assertIn("gemini", str(cm_unknown.exception))
+
+            # 4. Explicit profile on legacy flat config fails clearly.
+            flat = Path(tmp) / "flat.json"
+            flat.write_text(
+                json.dumps({"base_url": "https://a.example/v1", "api_key": "k1", "model": "m1"}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as cm_flat:
+                load_llm_config(config_path=flat, profile="gemini", env={})
+            self.assertIn("profiles", str(cm_flat.exception))
+
+            # 5. Non-dict profiles value fails clearly.
+            bad_profiles = Path(tmp) / "bad_profiles.json"
+            bad_profiles.write_text(json.dumps({"active": "a", "profiles": ["a"]}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_llm_config(config_path=bad_profiles, env={})
+
+            # 6. Full explicit CLI or env credentials still work even if active in llm.json is invalid,
+            #    unless an invalid profile was explicitly requested.
+            cfg_override = load_llm_config(
+                config_path=bad_active,
+                base_url="https://override.example/v1",
+                api_key="override-key",
+                model="override-model",
+                env={},
+            )
+            self.assertEqual(cfg_override.model, "override-model")
+            self.assertIsNone(cfg_override.profile)
+            with self.assertRaises(ValueError):
+                load_llm_config(
+                    config_path=bad_active,
+                    profile="nope",
+                    base_url="https://override.example/v1",
+                    api_key="override-key",
+                    model="override-model",
+                    env={},
+                )
+
+    def test_list_llm_profiles_covers_multi_profile_invalid_active_legacy_missing_and_corrupt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Missing file
+            missing = Path(tmp) / "missing.json"
+            state_missing = list_llm_profiles(missing)
+            self.assertIsInstance(state_missing, LLMProfilesState)
+            self.assertFalse(state_missing.exists)
+            self.assertFalse(state_missing.is_multi_profile)
+            self.assertEqual(state_missing.profiles, ())
+            self.assertIsNone(state_missing.error)
+
+            # 2. Legacy flat file
+            flat = Path(tmp) / "flat.json"
+            flat.write_text(
+                json.dumps(
+                    {
+                        "base_url": "https://api.example.com/v1",
+                        "api_key": "k",
+                        "model": "gemini-2.5-flash-lite",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state_flat = list_llm_profiles(flat)
+            self.assertTrue(state_flat.exists)
+            self.assertFalse(state_flat.is_multi_profile)
+            self.assertEqual(state_flat.legacy_model, "gemini-2.5-flash-lite")
+            self.assertEqual(state_flat.profiles, ())
+            self.assertIsNone(state_flat.error)
+
+            # 3. Multi-profile with valid active
+            multi = Path(tmp) / "multi.json"
+            multi.write_text(
+                json.dumps(
+                    {
+                        "active": "cerebras",
+                        "timeout": 60,
+                        "profiles": {
+                            "gemini": {
+                                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                                "api_key": "",
+                                "model": "gemini-2.5-flash-lite",
+                            },
+                            "cerebras": {
+                                "base_url": "https://api.cerebras.ai/v1",
+                                "api_key": "csk-secret",
+                                "model": "qwen-3-235b",
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state_multi = list_llm_profiles(multi)
+            self.assertTrue(state_multi.exists)
+            self.assertTrue(state_multi.is_multi_profile)
+            self.assertEqual(state_multi.active, "cerebras")
+            self.assertTrue(state_multi.active_valid)
+            self.assertEqual(
+                state_multi.profiles,
+                (
+                    LLMProfileInfo(
+                        name="gemini",
+                        model="gemini-2.5-flash-lite",
+                        base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+                        has_api_key=False,
+                        active=False,
+                    ),
+                    LLMProfileInfo(
+                        name="cerebras",
+                        model="qwen-3-235b",
+                        base_url="https://api.cerebras.ai/v1",
+                        has_api_key=True,
+                        active=True,
+                    ),
+                ),
+            )
+
+            # 4. Multi-profile with invalid active still exposes all profiles for recovery
+            bad_active = Path(tmp) / "bad_active.json"
+            bad_active.write_text(
+                json.dumps(
+                    {
+                        "active": "deleted-profile",
+                        "profiles": {
+                            "gemini": {"base_url": "https://a.example/v1", "api_key": "k1", "model": "m1"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state_bad = list_llm_profiles(bad_active)
+            self.assertTrue(state_bad.is_multi_profile)
+            self.assertEqual(state_bad.active, "deleted-profile")
+            self.assertFalse(state_bad.active_valid)
+            self.assertEqual([p.name for p in state_bad.profiles], ["gemini"])
+            self.assertFalse(state_bad.profiles[0].active)
+
+            # 5. Corrupt JSON returns structured error without crashing
+            corrupt = Path(tmp) / "corrupt.json"
+            corrupt.write_text("{invalid json", encoding="utf-8")
+            state_corrupt = list_llm_profiles(corrupt)
+            self.assertTrue(state_corrupt.exists)
+            self.assertTrue(state_corrupt.error)
+
+    def test_set_active_llm_profile_persists_atomically_preserves_keys_and_0600_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "llm.json"
+            original_payload = {
+                "active": "gemini",
+                "timeout": 45,
+                "dictation_timeout": 4,
+                "custom_note": "keep-me",
+                "profiles": {
+                    "gemini": {
+                        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                        "api_key": "gem-secret-123",
+                        "model": "gemini-2.5-flash-lite",
+                        "reasoning_effort": "",
+                    },
+                    "groq": {
+                        "base_url": "https://api.groq.com/openai/v1",
+                        "api_key": "gsk-secret-456",
+                        "model": "llama-3.3-70b-versatile",
+                        "dictation_timeout": 2.0,
+                    },
+                },
+            }
+            cfg_file.write_text(json.dumps(original_payload, indent=2) + "\n", encoding="utf-8")
+            if os.name == "posix":
+                cfg_file.chmod(0o644)
+
+            switched = set_active_llm_profile("groq", config_path=cfg_file)
+            self.assertEqual(switched.name, "groq")
+            self.assertEqual(switched.model, "llama-3.3-70b-versatile")
+            self.assertTrue(switched.has_api_key)
+            self.assertTrue(switched.active)
+
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(cfg_file.stat().st_mode), 0o600)
+
+            saved_text = cfg_file.read_text(encoding="utf-8")
+            saved = json.loads(saved_text)
+            self.assertEqual(saved["active"], "groq")
+            self.assertEqual(saved["timeout"], 45)
+            self.assertEqual(saved["dictation_timeout"], 4)
+            self.assertEqual(saved["custom_note"], "keep-me")
+            self.assertEqual(saved["profiles"], original_payload["profiles"])
+
+            # Next config load picks up the newly switched profile immediately.
+            loaded = load_llm_config(config_path=cfg_file, env={})
+            self.assertEqual(loaded.profile, "groq")
+            self.assertEqual(loaded.api_key, "gsk-secret-456")
+
+            # Invalid switch fails cleanly without mutating disk.
+            with self.assertRaises(ValueError) as cm:
+                set_active_llm_profile("nonexistent", config_path=cfg_file)
+            self.assertIn("nonexistent", str(cm.exception))
+            self.assertEqual(json.loads(cfg_file.read_text(encoding="utf-8"))["active"], "groq")
+
+            # Legacy flat config refuses switching cleanly.
+            flat = Path(tmp) / "flat.json"
+            flat.write_text(json.dumps({"base_url": "https://a/v1", "api_key": "k", "model": "m"}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                set_active_llm_profile("gemini", config_path=flat)
+
+    def test_ensure_llm_config_file_writes_multi_profile_template_with_0600_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "llm.json"
+            ensure_llm_config_file(target)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+            data = json.loads(target.read_text(encoding="utf-8"))
+            self.assertIn("active", data)
+            self.assertIn("profiles", data)
+            self.assertIsInstance(data["profiles"], dict)
+            self.assertIn(data["active"], data["profiles"])
+            active_profile = data["profiles"][data["active"]]
+            self.assertIn("base_url", active_profile)
+            self.assertIn("api_key", active_profile)
+            self.assertIn("model", active_profile)
 
 
 class TestCheckedCorrections(unittest.TestCase):
