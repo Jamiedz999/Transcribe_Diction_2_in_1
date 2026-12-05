@@ -1,19 +1,24 @@
 """Reusable LLM proofreading component (pure Python stdlib, Python 3.9+)."""
 from __future__ import annotations
 
+import base64
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import hashlib
+import http.client
+import io
 import json
 import os
 from pathlib import Path
 import re
 import socket
+import ssl
 import threading
 import time
 from typing import Mapping, Sequence
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -807,6 +812,9 @@ def build_proofread_prompt(
     return "\n".join(parts)
 
 
+_STDLIB_URLOPEN = urllib.request.urlopen
+
+
 def _default_http_post(
     url: str,
     headers: dict[str, str],
@@ -821,6 +829,229 @@ def _default_http_post(
     if not isinstance(parsed, dict):
         raise TransientProofreadError("API 响应不是 JSON 对象")
     return parsed
+
+
+def _close_connection_quietly(conn: http.client.HTTPConnection) -> None:
+    try:
+        conn.close()
+    except OSError:
+        pass
+
+
+_UNSUPPORTED_PROXY = object()
+
+
+def _resolve_http_proxy(scheme: str, host: str) -> tuple[str, int, str | None] | None | object:
+    """Resolve an HTTP/HTTPS proxy for (scheme, host), respecting no_proxy / bypass rules."""
+    if urllib.request.proxy_bypass(host):
+        return None
+    proxies = urllib.request.getproxies()
+    proxy_url = proxies.get(scheme)
+    if not proxy_url:
+        return None
+    normalized = proxy_url if "://" in proxy_url else f"http://{proxy_url}"
+    parsed = urllib.parse.urlsplit(normalized)
+    proxy_scheme = parsed.scheme.lower()
+    if proxy_scheme != "http" or not parsed.hostname:
+        return _UNSUPPORTED_PROXY
+    proxy_port = parsed.port or 80
+    proxy_auth: str | None = None
+    if parsed.username is not None or parsed.password is not None:
+        user = urllib.parse.unquote(parsed.username or "")
+        password = urllib.parse.unquote(parsed.password or "")
+        token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+        proxy_auth = f"Basic {token}"
+    return (parsed.hostname, proxy_port, proxy_auth)
+
+
+class _HTTPConnectionPool:
+    """Thread-safe per-host HTTP/HTTPS Keep-Alive connection pool (pure Python stdlib)."""
+
+    def __init__(
+        self,
+        *,
+        ssl_context: ssl.SSLContext | None = None,
+        max_idle_per_host: int = 8,
+    ) -> None:
+        if max_idle_per_host <= 0:
+            raise ValueError("max_idle_per_host 必须大于 0")
+        self._ssl_context = ssl_context
+        self._max_idle_per_host = max_idle_per_host
+        self._lock = threading.Lock()
+        self._idle: dict[tuple[object, ...], list[http.client.HTTPConnection]] = {}
+        self._closed = False
+
+    def _get_ssl_context(self) -> ssl.SSLContext:
+        if self._ssl_context is None:
+            with self._lock:
+                if self._ssl_context is None:
+                    self._ssl_context = ssl.create_default_context()
+        return self._ssl_context
+
+    def _new_connection(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        proxy_info: tuple[str, int, str | None] | None,
+        timeout: float,
+    ) -> http.client.HTTPConnection:
+        if proxy_info is None:
+            if scheme == "https":
+                return http.client.HTTPSConnection(
+                    host,
+                    port,
+                    timeout=timeout,
+                    context=self._get_ssl_context(),
+                )
+            return http.client.HTTPConnection(host, port, timeout=timeout)
+
+        proxy_host, proxy_port, proxy_auth = proxy_info
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(
+                proxy_host,
+                proxy_port,
+                timeout=timeout,
+                context=self._get_ssl_context(),
+            )
+            tunnel_headers = {"Proxy-Authorization": proxy_auth} if proxy_auth else None
+            conn.set_tunnel(host, port, headers=tunnel_headers)
+            return conn
+        return http.client.HTTPConnection(proxy_host, proxy_port, timeout=timeout)
+
+    def _acquire(
+        self,
+        key: tuple[object, ...],
+        scheme: str,
+        host: str,
+        port: int,
+        proxy_info: tuple[str, int, str | None] | None,
+        timeout: float,
+    ) -> tuple[http.client.HTTPConnection, bool]:
+        with self._lock:
+            if not self._closed:
+                bucket = self._idle.get(key)
+                while bucket:
+                    conn = bucket.pop()
+                    sock = conn.sock
+                    if sock is None:
+                        _close_connection_quietly(conn)
+                        continue
+                    try:
+                        conn.timeout = timeout
+                        sock.settimeout(timeout)
+                    except OSError:
+                        _close_connection_quietly(conn)
+                        continue
+                    return conn, True
+        return self._new_connection(scheme, host, port, proxy_info, timeout), False
+
+    def _release(self, key: tuple[object, ...], conn: http.client.HTTPConnection) -> None:
+        if conn.sock is None:
+            _close_connection_quietly(conn)
+            return
+        with self._lock:
+            if self._closed:
+                _close_connection_quietly(conn)
+                return
+            bucket = self._idle.setdefault(key, [])
+            if len(bucket) >= self._max_idle_per_host:
+                _close_connection_quietly(conn)
+                return
+            bucket.append(conn)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            stale: list[http.client.HTTPConnection] = []
+            for bucket in self._idle.values():
+                stale.extend(bucket)
+            self._idle.clear()
+        for conn in stale:
+            _close_connection_quietly(conn)
+
+    def post_json(
+        self,
+        url: str,
+        headers: dict[str, str],
+        body: dict[str, object],
+        timeout: float,
+    ) -> dict[str, object]:
+        if urllib.request.urlopen is not _STDLIB_URLOPEN:
+            return _default_http_post(url, headers, body, timeout)
+        parsed = urllib.parse.urlsplit(url)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+        if scheme not in ("http", "https") or not host:
+            return _default_http_post(url, headers, body, timeout)
+
+        proxy_info = _resolve_http_proxy(scheme, host)
+        if proxy_info is _UNSUPPORTED_PROXY:
+            return _default_http_post(url, headers, body, timeout)
+        assert proxy_info is None or isinstance(proxy_info, tuple)
+
+        port = parsed.port or (443 if scheme == "https" else 80)
+        key: tuple[object, ...] = (scheme, host, port, proxy_info)
+
+        if proxy_info is not None and scheme == "http":
+            target = urllib.parse.urlunsplit(
+                (parsed.scheme, parsed.netloc, parsed.path or "/", parsed.query, "")
+            )
+        else:
+            target = parsed.path or "/"
+            if parsed.query:
+                target = f"{target}?{parsed.query}"
+
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        req_headers = dict(headers)
+        if not any(k.lower() == "connection" for k in req_headers):
+            req_headers["Connection"] = "keep-alive"
+        if proxy_info is not None and scheme == "http" and proxy_info[2]:
+            if not any(k.lower() == "proxy-authorization" for k in req_headers):
+                req_headers["Proxy-Authorization"] = proxy_info[2]
+
+        for attempt in range(2):
+            if attempt == 0:
+                conn, reused = self._acquire(key, scheme, host, port, proxy_info, timeout)
+            else:
+                conn, reused = self._new_connection(scheme, host, port, proxy_info, timeout), False
+            try:
+                conn.request("POST", target, body=data, headers=req_headers)
+                resp = conn.getresponse()
+                status = resp.status
+                reason = resp.reason
+                resp_headers = resp.msg
+                raw_bytes = resp.read()
+                reusable = (not resp.will_close) and (conn.sock is not None) and (status < 500)
+            except (TimeoutError, socket.timeout):
+                _close_connection_quietly(conn)
+                raise
+            except (http.client.HTTPException, OSError):
+                _close_connection_quietly(conn)
+                if reused:
+                    continue
+                raise
+
+            if reusable:
+                self._release(key, conn)
+            else:
+                _close_connection_quietly(conn)
+
+            if status < 200 or status >= 300:
+                raise urllib.error.HTTPError(
+                    url,
+                    status,
+                    reason,
+                    resp_headers,
+                    io.BytesIO(raw_bytes),
+                )
+
+            parsed_json = json.loads(raw_bytes.decode("utf-8"))
+            if not isinstance(parsed_json, dict):
+                raise TransientProofreadError("API 响应不是 JSON 对象")
+            return parsed_json
+
+        raise TransientProofreadError("LLM API 持久连接重试失败")
 
 
 def _parse_json_content(content: str) -> object:
@@ -842,16 +1073,37 @@ def _parse_json_content(content: str) -> object:
 
 
 class OpenAICompatibleClient:
-    """Minimal stdlib OpenAI-compatible Chat Completions client."""
+    """Minimal stdlib OpenAI-compatible Chat Completions client with HTTP/HTTPS Keep-Alive."""
 
     def __init__(
         self,
         config: LLMConfig,
         *,
         http_post: Callable[[str, dict[str, str], dict[str, object], float], dict[str, object]] | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+        max_idle_per_host: int = 8,
     ) -> None:
         self.config = config
-        self._http_post = http_post or _default_http_post
+        if http_post is not None:
+            self._pool: _HTTPConnectionPool | None = None
+            self._http_post = http_post
+        else:
+            self._pool = _HTTPConnectionPool(
+                ssl_context=ssl_context,
+                max_idle_per_host=max_idle_per_host,
+            )
+            self._http_post = self._pool.post_json
+
+    def close(self) -> None:
+        """Close all idle persistent HTTP/HTTPS connections held by this client."""
+        if self._pool is not None:
+            self._pool.close()
+
+    def __enter__(self) -> OpenAICompatibleClient:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
 
     @property
     def endpoint_url(self) -> str:
@@ -896,7 +1148,13 @@ class OpenAICompatibleClient:
             if exc.code in _TRANSIENT_HTTP_STATUSES or exc.code >= 500:
                 raise TransientProofreadError(msg) from exc
             raise PermanentProofreadError(msg) from exc
-        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            socket.timeout,
+            OSError,
+        ) as exc:
             raise TransientProofreadError(f"LLM API 网络或超时错误：{exc}") from exc
         except ValueError as exc:
             raise TransientProofreadError(f"LLM API 响应解析失败：{exc}") from exc
@@ -965,9 +1223,10 @@ def proofread_with_api(
 
 DICTATION_SYSTEM_PROMPT = (
     "你是实时语音输入校对员。请快速修正语音识别文本中的同音错字、中英混排技术术语和明显口语重复，"
-    "结合当前输入应用场景和热词表选用最贴合语境的写法。"
+    "仅在读音相近且句意明显吻合时，才采用热词表或应用上下文中的专有名词写法。"
+    "严禁生搬硬套热词表：不得把句意不符的词强行套用为热词，不得把普通日常用语改成不相关的技术术语或品牌名。"
     "严格保持说话人的原意、语气与语言，不要改写意思、不要扩写、不要凭空补出未说过的内容；"
-    "不确定时保留原文。只返回 JSON 对象 {\"text\": \"<校对后的最终文本>\"}，不要输出任何额外说明。"
+    "有任何不确定时必须保留原文。只返回 JSON 对象 {\"text\": \"<校对后的最终文本>\"}，不要输出任何额外说明。"
 )
 
 
@@ -984,7 +1243,7 @@ def build_dictation_prompt(
     terms = _format_hotwords(hotwords)
     if terms:
         parts.append(
-            "参考热词/专有名词表（仅当读音和语境吻合时优先采用，不要凭空添加）："
+            "参考热词/专有名词表（仅当读音相近且句意上下文明确吻合时才采用；严禁强行套用到语义不符的词或普通用语上，不要凭空添加）："
             + terms
         )
     parts.append("待校对语音文本：\n" + text)

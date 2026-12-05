@@ -1,6 +1,7 @@
 """Tests for dictation settings persistence and LLM post-correction pipeline."""
 from __future__ import annotations
 
+import http.server
 import io
 import json
 import logging
@@ -10,6 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
 
@@ -619,6 +621,11 @@ class TestLLMConfigTemplateAndReasoningEffort(unittest.TestCase):
 
 
 class TestDictationProfileSwitchingAndMenu(unittest.TestCase):
+    def tearDown(self) -> None:
+        from dictation.postprocess import close_dictation_llm_client
+
+        close_dictation_llm_client()
+
     def test_profile_switch_takes_effect_on_next_utterance_and_invalid_active_falls_back(self) -> None:
         from dictation.postprocess import set_active_llm_profile
 
@@ -807,6 +814,262 @@ class TestDictationProfileSwitchingAndMenu(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+
+class TestDictationLLMConnectionReuse(unittest.TestCase):
+    def tearDown(self) -> None:
+        from dictation.postprocess import close_dictation_llm_client
+
+        close_dictation_llm_client()
+
+    def test_reuses_client_and_tcp_connection_across_utterances_resets_on_config_change_and_closes(self) -> None:
+        from dictation.postprocess import close_dictation_llm_client
+
+        accepted_conns = 0
+        request_count = 0
+        lock = threading.Lock()
+        active_sockets: list[socket.socket] = []
+
+        class _Server(http.server.ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+            def get_request(self):
+                nonlocal accepted_conns
+                sock, addr = super().get_request()
+                with lock:
+                    accepted_conns += 1
+                    active_sockets.append(sock)
+                return sock, addr
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:
+                nonlocal request_count
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                with lock:
+                    request_count += 1
+                    idx = request_count
+                body = json.dumps(
+                    {"choices": [{"message": {"content": json.dumps({"text": f"校对结果{idx}"}, ensure_ascii=False)}}]},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+
+        server = _Server(("127.0.0.1", 0), _Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg_file = Path(tmp) / "llm.json"
+                base_url = f"http://127.0.0.1:{server.server_port}/v1"
+                cfg_file.write_text(
+                    json.dumps(
+                        {
+                            "base_url": base_url,
+                            "api_key": "k1",
+                            "model": "model-a",
+                            "dictation_timeout": 5.0,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                # Two consecutive dictation utterances with unchanged config reuse 1 TCP connection.
+                res1 = postprocess_utterance(
+                    "第一句需要大模型校对的长语音",
+                    llm_enabled=True,
+                    config_path=cfg_file,
+                    env={},
+                )
+                res2 = postprocess_utterance(
+                    "第二句需要大模型校对的长语音",
+                    llm_enabled=True,
+                    config_path=cfg_file,
+                    env={},
+                )
+                self.assertEqual(res1.final_text, "校对结果1")
+                self.assertEqual(res2.final_text, "校对结果2")
+                self.assertEqual(request_count, 2)
+                self.assertEqual(accepted_conns, 1)
+
+                # Changing config (e.g., switching model) closes old client and opens a fresh connection.
+                cfg_file.write_text(
+                    json.dumps(
+                        {
+                            "base_url": base_url,
+                            "api_key": "k1",
+                            "model": "model-b",
+                            "dictation_timeout": 5.0,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                res3 = postprocess_utterance(
+                    "第三句切换模型后的长语音测试",
+                    llm_enabled=True,
+                    config_path=cfg_file,
+                    env={},
+                )
+                self.assertEqual(res3.final_text, "校对结果3")
+                self.assertEqual(accepted_conns, 2)
+
+                # Explicit shutdown cleanup closes cached connection so next call opens a new one.
+                close_dictation_llm_client()
+                res4 = postprocess_utterance(
+                    "第四句关闭清理后的长语音测试",
+                    llm_enabled=True,
+                    config_path=cfg_file,
+                    env={},
+                )
+                self.assertEqual(res4.final_text, "校对结果4")
+                self.assertEqual(accepted_conns, 3)
+        finally:
+            close_dictation_llm_client()
+            for sock in active_sockets:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
+    def test_client_factory_cache_closes_replaced_and_shutdown_clients(self) -> None:
+        from dictation.postprocess import close_dictation_llm_client
+
+        created_clients: list[object] = []
+        closed_clients: list[object] = []
+
+        class _TrackingClient(OpenAICompatibleClient):
+            def close(self) -> None:
+                closed_clients.append(self)
+                super().close()
+
+        def factory(cfg: LLMConfig) -> OpenAICompatibleClient:
+            client = _TrackingClient(
+                cfg,
+                http_post=lambda _u, _h, _b, _t: {"choices": [{"message": {"content": '{"text": "跟踪校对结果"}'}}]},
+            )
+            created_clients.append(client)
+            return client
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "llm.json"
+            cfg_file.write_text(
+                json.dumps({"base_url": "https://api.example.com/v1", "api_key": "k", "model": "m1"}),
+                encoding="utf-8",
+            )
+            postprocess_utterance(
+                "第一句需要跟踪客户端复用的语音",
+                llm_enabled=True,
+                config_path=cfg_file,
+                env={},
+                client_factory=factory,
+            )
+            postprocess_utterance(
+                "第二句需要跟踪客户端复用的语音",
+                llm_enabled=True,
+                config_path=cfg_file,
+                env={},
+                client_factory=factory,
+            )
+            self.assertEqual(len(created_clients), 1)
+            self.assertEqual(closed_clients, [])
+
+            # Config change closes the first client and builds a second one.
+            cfg_file.write_text(
+                json.dumps({"base_url": "https://api.example.com/v1", "api_key": "k", "model": "m2"}),
+                encoding="utf-8",
+            )
+            postprocess_utterance(
+                "第三句配置变更后重建客户端语音",
+                llm_enabled=True,
+                config_path=cfg_file,
+                env={},
+                client_factory=factory,
+            )
+            self.assertEqual(len(created_clients), 2)
+            self.assertEqual(closed_clients, [created_clients[0]])
+
+            # Shutdown cleanup closes the second client cleanly.
+            close_dictation_llm_client()
+            self.assertEqual(closed_clients, [created_clients[0], created_clients[1]])
+
+    def test_set_active_llm_profile_immediately_closes_cached_client(self) -> None:
+        from dictation.postprocess import set_active_llm_profile
+
+        created_clients: list[object] = []
+        closed_clients: list[object] = []
+
+        class _TrackingClient(OpenAICompatibleClient):
+            def close(self) -> None:
+                closed_clients.append(self)
+                super().close()
+
+        def factory(cfg: LLMConfig) -> OpenAICompatibleClient:
+            client = _TrackingClient(
+                cfg,
+                http_post=lambda _u, _h, _b, _t: {
+                    "choices": [{"message": {"content": json.dumps({"text": f"by:{cfg.profile}"})}}]
+                },
+            )
+            created_clients.append(client)
+            return client
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "llm.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "active": "gemini",
+                        "profiles": {
+                            "gemini": {"base_url": "https://a.example/v1", "api_key": "k1", "model": "m1"},
+                            "cerebras": {"base_url": "https://b.example/v1", "api_key": "k2", "model": "m2"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            r1 = postprocess_utterance(
+                "第一句使用默认方案的长语音测试",
+                llm_enabled=True,
+                config_path=cfg_file,
+                env={},
+                client_factory=factory,
+            )
+            self.assertEqual(r1.final_text, "by:gemini")
+            self.assertEqual(len(created_clients), 1)
+            self.assertEqual(closed_clients, [])
+
+            # Switching profile immediately invalidates and closes the previous Keep-Alive client.
+            set_active_llm_profile("cerebras", config_path=cfg_file)
+            self.assertEqual(closed_clients, [created_clients[0]])
+
+            r2 = postprocess_utterance(
+                "第二句切换方案后的长语音测试",
+                llm_enabled=True,
+                config_path=cfg_file,
+                env={},
+                client_factory=factory,
+            )
+            self.assertEqual(r2.final_text, "by:cerebras")
+            self.assertEqual(len(created_clients), 2)
 
 
 if __name__ == "__main__":

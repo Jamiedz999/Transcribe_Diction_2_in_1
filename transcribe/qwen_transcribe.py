@@ -302,18 +302,18 @@ def _review_items(
         return []
     if options.mode == "api":
         assert options.llm_config is not None
-        client = OpenAICompatibleClient(options.llm_config)
-        return proofread_with_api(
-            items,
-            client,
-            hotwords=options.hotwords,
-            batch_size=options.batch_size,
-            overlap=options.overlap,
-            max_workers=options.workers if options.workers is not None else 4,
-            checkpoint_path=checkpoint_path,
-            cleanup_checkpoint=False,
-            validate_batch=validate_batch,
-        )
+        with OpenAICompatibleClient(options.llm_config) as client:
+            return proofread_with_api(
+                items,
+                client,
+                hotwords=options.hotwords,
+                batch_size=options.batch_size,
+                overlap=options.overlap,
+                max_workers=options.workers if options.workers is not None else 4,
+                checkpoint_path=checkpoint_path,
+                cleanup_checkpoint=False,
+                validate_batch=validate_batch,
+            )
     return review_with_codex(
         items,
         work_dir,

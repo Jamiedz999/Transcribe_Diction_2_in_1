@@ -101,6 +101,7 @@ sanitize_hotword = _textproc.sanitize_hotword
 _load_settings_file = _postprocess.load_settings
 _toggle_setting = _postprocess.toggle_setting
 build_profile_menu_entries = _postprocess.build_profile_menu_entries
+close_dictation_llm_client = _postprocess.close_dictation_llm_client
 deliver_text = _postprocess.deliver_text
 ensure_llm_config_file = _postprocess.ensure_llm_config_file
 postprocess_utterance = _postprocess.postprocess_utterance
@@ -883,6 +884,10 @@ class Dictation:
             self.coordinator.stop(timeout=2.0)
         except Exception:  # noqa: BLE001
             log.exception("停止 ASR 工作线程出错")
+        try:
+            close_dictation_llm_client()
+        except Exception:  # noqa: BLE001
+            log.exception("关闭大模型校对连接出错")
 
     def on_result(self, text: str) -> None:
         self.pending -= 1
@@ -1180,6 +1185,7 @@ class MenuController(NSObject):
             self._refresh_profile_menu()
             return
         self._refresh_profile_menu()
+        close_dictation_llm_client()
         log.info("切换大模型校对方案：%s（%s）", info.name, info.model or "未填写模型")
         if info.has_api_key:
             label = f"{info.name}（{info.model}）" if info.model else info.name
@@ -1212,6 +1218,8 @@ class MenuController(NSObject):
     def toggleLLMPolish_(self, sender) -> None:
         on = _toggle_setting(SETTINGS_FILE, DICT.settings, "llm_polish")
         sender.setState_(1 if on else 0)
+        if not on:
+            close_dictation_llm_client()
         log.info("大模型校对：%s", "开" if on else "关")
 
     def toggleStreamingDictation_(self, sender) -> None:
