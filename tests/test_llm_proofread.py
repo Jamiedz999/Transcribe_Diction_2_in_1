@@ -1017,6 +1017,33 @@ class TestDictationProofread(unittest.TestCase):
         self.assertIn("严禁强行套用", user_msg)
         self.assertIn("普通用语", user_msg)
 
+    def test_dictation_prompt_guides_arabic_digits_and_preserves_chinese_idioms(self) -> None:
+        recorded_system: list[str] = []
+
+        def fake_post(
+            _url: str,
+            _headers: dict[str, str],
+            body: dict[str, object],
+            _timeout: float,
+        ) -> dict[str, object]:
+            messages = body["messages"]
+            assert isinstance(messages, list)
+            recorded_system.append(str(messages[0]["content"]))
+            return {"choices": [{"message": {"content": '{"text": "今天2026年用5分钟测试v2.1，十分顺利"}'}}]}
+
+        cfg = LLMConfig(base_url="https://api.example.com/v1", api_key="k", model="m", timeout=5.0)
+        client = OpenAICompatibleClient(cfg, http_post=fake_post)
+        proofread_dictation("今天2026年用5分钟测试v2.1，十分顺利", client)
+
+        self.assertEqual(len(recorded_system), 1)
+        system_msg = recorded_system[0]
+        self.assertIn("阿拉伯数字", system_msg)
+        self.assertIn("计量", system_msg)
+        self.assertIn("日期", system_msg)
+        self.assertIn("版本号", system_msg)
+        self.assertIn("成语", system_msg)
+        self.assertIn("固定", system_msg)
+
 
 class _KeepAliveTestServer:
     """Real loopback HTTP/1.1 (or HTTPS) Keep-Alive server for testing connection reuse & recovery."""
