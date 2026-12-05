@@ -98,6 +98,27 @@ class _Chunks:
             self.sr = sr
             self.frames.append((now, arr))
 
+    def read_from(self, cursor: int) -> tuple[np.ndarray, int, int]:
+        """非破坏性地读取从 cursor 开始的新到达音频块，不影响最终 take() 获取完整录音。"""
+        with self.lock:
+            total = len(self.frames)
+            sr = self.sr
+            if cursor >= total:
+                return np.zeros(0, dtype=np.float32), sr, total
+            slice_frames = list(self.frames[cursor:total])
+            prev_arrival = self.frames[cursor - 1][0] if cursor > 0 else None
+        parts: list[np.ndarray] = []
+        last_arrival = prev_arrival
+        for arrival, arr in slice_frames:
+            if last_arrival is not None and sr > 0:
+                start = arrival - len(arr) / sr
+                gap = start - last_arrival
+                if gap > self.GAP_FILL_MIN_SEC:
+                    parts.append(np.zeros(int(round(gap * sr)), dtype=np.float32))
+            parts.append(arr)
+            last_arrival = arrival
+        return np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32), sr, total
+
     def take(self) -> tuple[np.ndarray, float | None]:
         with self.lock:
             frames, self.frames = self.frames, []
@@ -161,6 +182,9 @@ class RawRecorder:
         audio, t0 = self.chunks.take()
         _in_background(self._stop_stream, "关闭原始录音")
         return audio, self.sr, t0
+
+    def read_new(self, cursor: int) -> tuple[np.ndarray, int, int]:
+        return self.chunks.read_from(cursor)
 
     def stop(self) -> tuple[np.ndarray, int]:
         # 关麦克风放到后台：macOS 上 PortAudio 的 stream.stop() 偶尔会和音频 IO 线程死锁，
@@ -243,6 +267,9 @@ class VoiceProcessingRecorder:
         _in_background(self._stop_engine, "关闭语音处理")
         return audio, self.sr, t0
 
+    def read_new(self, cursor: int) -> tuple[np.ndarray, int, int]:
+        return self.chunks.read_from(cursor)
+
     def stop(self) -> tuple[np.ndarray, int]:
         audio, sr, _ = self.stop_timed()
         return audio, sr
@@ -286,6 +313,12 @@ class HybridRecorder:
 
         self._thread = threading.Thread(target=bg, daemon=True, name="vp-start")
         self._thread.start()
+
+    def read_new(self, cursor: int) -> tuple[np.ndarray, int, int]:
+        """增量读取当前主音频源：暖启动直接读语音处理，冷启动持续读原始录音以保证时间线连续。"""
+        if self.warm and self.vp is not None:
+            return self.vp.read_new(cursor)
+        return self.raw.read_new(cursor)
 
     def stop(self) -> tuple[np.ndarray, int]:
         if self.warm and self.vp is not None:
