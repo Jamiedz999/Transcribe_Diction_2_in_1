@@ -75,6 +75,9 @@ install_transcribe() {
   if ! command -v ffmpeg >/dev/null 2>&1; then
     echo "提示: 未检测到 ffmpeg，转写 mp3/mp4/m4a 等格式需要它（brew install ffmpeg）"
   fi
+  if ! command -v yt-dlp >/dev/null 2>&1; then
+    echo "提示: 未检测到 yt-dlp，如需直接转写 YouTube 等网页链接请安装（brew install yt-dlp 或 uv tool install yt-dlp）"
+  fi
   if ! command -v mlx-qwen3-asr >/dev/null 2>&1; then
     echo "正在通过 uv 安装 mlx-qwen3-asr（含轻量 CPU onnxruntime 用于 Silero VAD）..."
     uv tool install --python 3.12 --with onnxruntime mlx-qwen3-asr

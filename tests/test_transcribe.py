@@ -1547,5 +1547,319 @@ stem = Path(args[0]).stem
             self.assertIn("已自动回退到本地独立运行", stderr_buf.getvalue())
 
 
+FAKE_YT_DLP = r"""
+import json
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+log_path = os.environ.get("FAKE_YTDLP_LOG")
+if log_path:
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"argv": args}, ensure_ascii=False) + "\n")
+
+if os.environ.get("FAKE_YTDLP_FAIL"):
+    print("ERROR: Sign in to confirm you're not a bot", file=sys.stderr)
+    raise SystemExit(int(os.environ["FAKE_YTDLP_FAIL"]))
+
+template = args[args.index("-o") + 1]
+out_dir = Path(template).parent
+out_dir.mkdir(parents=True, exist_ok=True)
+title = os.environ.get("FAKE_YTDLP_TITLE", "测试视频标题")
+vid = os.environ.get("FAKE_YTDLP_ID", "dQw4w9WgXcQ")
+ext = os.environ.get("FAKE_YTDLP_EXT", "m4a")
+dest = out_dir / f"{title} [{vid}].{ext}"
+dest.write_bytes(b"fake-m4a-audio-stream")
+
+if "--print-to-file" in args:
+    idx = args.index("--print-to-file")
+    manifest = Path(args[idx + 2])
+    manifest.write_text(str(dest) + "\n", encoding="utf-8")
+"""
+
+
+class TestUrlTranscriptionViaYtDlp(unittest.TestCase):
+    def _setup_url_env(
+        self,
+        root: Path,
+        *,
+        include_yt_dlp: bool = True,
+        fake_yt_dlp_env: dict[str, str] | None = None,
+    ) -> tuple[Path, Path, Path, dict[str, str]]:
+        home = root / "home"
+        cfg_dir = home / ".config" / "qwen-dictation"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "hotwords.txt").write_text("Claude Code\nQwen\n", encoding="utf-8")
+        (cfg_dir / "replacements.txt").write_text("克劳德 => Claude\n", encoding="utf-8")
+
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        _write_executable(bin_dir / "mlx-qwen3-asr", FAKE_MLX_QWEN)
+        if include_yt_dlp:
+            _write_executable(bin_dir / "yt-dlp", FAKE_YT_DLP)
+
+        qwen_log = root / "qwen_call.json"
+        ytdlp_log = root / "ytdlp_calls.jsonl"
+        env = {
+            **os.environ,
+            "HOME": str(home),
+            "PATH": str(bin_dir),
+            "FAKE_CALL_LOG": str(qwen_log),
+            "FAKE_YTDLP_LOG": str(ytdlp_log),
+        }
+        if fake_yt_dlp_env:
+            env.update(fake_yt_dlp_env)
+        return home, qwen_log, ytdlp_log, env
+
+    def test_url_detection_and_youtube_id_extraction(self) -> None:
+        self.assertTrue(qwen_transcribe.is_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        self.assertTrue(qwen_transcribe.is_url("  http://youtu.be/dQw4w9WgXcQ  "))
+        self.assertTrue(qwen_transcribe.is_url("https://www.bilibili.com/video/BV1xx411c7mD"))
+        self.assertFalse(qwen_transcribe.is_url("/tmp/meeting.mp3"))
+        self.assertFalse(qwen_transcribe.is_url("meeting.mp4"))
+        self.assertFalse(qwen_transcribe.is_url("ftp://example.com/audio.mp3"))
+        self.assertFalse(qwen_transcribe.is_url("https://"))
+
+        self.assertEqual(
+            qwen_transcribe.extract_youtube_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123"),
+            "dQw4w9WgXcQ",
+        )
+        self.assertEqual(
+            qwen_transcribe.extract_youtube_video_id("https://youtu.be/dQw4w9WgXcQ?t=42"),
+            "dQw4w9WgXcQ",
+        )
+        self.assertEqual(
+            qwen_transcribe.extract_youtube_video_id("https://m.youtube.com/shorts/AbCdEf_1234"),
+            "AbCdEf_1234",
+        )
+        self.assertEqual(
+            qwen_transcribe.extract_youtube_video_id("https://youtube.com/live/AbCdEf-1234"),
+            "AbCdEf-1234",
+        )
+        self.assertIsNone(qwen_transcribe.extract_youtube_video_id("https://www.bilibili.com/video/BV1xx411c7mD"))
+        self.assertIsNone(qwen_transcribe.extract_youtube_video_id("https://www.youtube.com/watch?v=short"))
+
+    def test_build_yt_dlp_command_defaults_and_cookies(self) -> None:
+        cmd = qwen_transcribe.build_yt_dlp_command(
+            "/opt/homebrew/bin/yt-dlp",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            Path("/tmp/dl"),
+            Path("/tmp/manifest.txt"),
+        )
+        self.assertIn("--no-playlist", cmd)
+        self.assertIn("--no-simulate", cmd)
+        self.assertEqual(cmd[cmd.index("-f") + 1], "bestaudio/best")
+        self.assertIn("--print-to-file", cmd)
+        self.assertIn("after_move:filepath", cmd)
+        self.assertIn("%(title).120B [%(id)s].%(ext)s", cmd[cmd.index("-o") + 1])
+        self.assertNotIn("--cookies-from-browser", cmd)
+        self.assertEqual(cmd[-2:], ["--", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"])
+
+        cmd_cookies = qwen_transcribe.build_yt_dlp_command(
+            "/opt/homebrew/bin/yt-dlp",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            Path("/tmp/dl"),
+            Path("/tmp/manifest.txt"),
+            cookies_from_browser="chrome",
+        )
+        self.assertEqual(cmd_cookies[cmd_cookies.index("--cookies-from-browser") + 1], "chrome")
+
+    def test_url_defaults_to_downloads_transcripts_and_cleans_up_temp_audio(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home, qwen_log, ytdlp_log, env = self._setup_url_env(Path(tmp))
+            url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc = qwen_transcribe.main([url, "--local", "--no-vad"])
+
+            self.assertEqual(rc, 0)
+            default_out = home / "Downloads" / "transcripts"
+            expected_stem = "测试视频标题 [dQw4w9WgXcQ]"
+            txt_file = default_out / f"{expected_stem}.txt"
+            srt_file = default_out / f"{expected_stem}.srt"
+            self.assertTrue(txt_file.is_file())
+            self.assertTrue(srt_file.is_file())
+            # Global replacement rule was applied to the URL transcript.
+            self.assertIn("Claude", txt_file.read_text(encoding="utf-8"))
+            self.assertNotIn("克劳德", txt_file.read_text(encoding="utf-8"))
+
+            # Audio file was downloaded to a temp directory and deleted after transcription.
+            qwen_argv = json.loads(qwen_log.read_text(encoding="utf-8"))["argv"]
+            downloaded_audio = Path(qwen_argv[0])
+            self.assertFalse(downloaded_audio.exists())
+            self.assertFalse(downloaded_audio.parent.exists())
+            self.assertEqual(list(default_out.glob("*.m4a")), [])
+
+            yt_calls = [json.loads(line)["argv"] for line in ytdlp_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(yt_calls), 1)
+            self.assertIn("--no-playlist", yt_calls[0])
+            self.assertEqual(yt_calls[0][yt_calls[0].index("-f") + 1], "bestaudio/best")
+
+    def test_url_keep_audio_saves_audio_in_custom_output_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, _, _, env = self._setup_url_env(root)
+            custom_out = root / "my_notes"
+            url = "https://youtu.be/dQw4w9WgXcQ"
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc = qwen_transcribe.main([
+                    url,
+                    "--local",
+                    "--no-vad",
+                    "--keep-audio",
+                    "--output-dir",
+                    str(custom_out),
+                ])
+
+            self.assertEqual(rc, 0)
+            kept_audio = custom_out / "测试视频标题 [dQw4w9WgXcQ].m4a"
+            self.assertTrue(kept_audio.is_file())
+            self.assertTrue((custom_out / "测试视频标题 [dQw4w9WgXcQ].txt").is_file())
+            self.assertTrue((custom_out / "测试视频标题 [dQw4w9WgXcQ].srt").is_file())
+
+    def test_cookies_from_browser_forwarded_and_blank_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, _, ytdlp_log, env = self._setup_url_env(root)
+            out_dir = root / "out"
+            url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc = qwen_transcribe.main([
+                    url,
+                    "--local",
+                    "--no-vad",
+                    "--cookies-from-browser",
+                    "safari",
+                    "--output-dir",
+                    str(out_dir),
+                ])
+            self.assertEqual(rc, 0)
+            yt_calls = [json.loads(line)["argv"] for line in ytdlp_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(yt_calls[0][yt_calls[0].index("--cookies-from-browser") + 1], "safari")
+
+            with mock.patch.dict(os.environ, env, clear=True):
+                with mock.patch("sys.stderr", io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        qwen_transcribe.main([url, "--local", "--cookies-from-browser", "   "])
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_missing_yt_dlp_raises_clear_error_for_url_but_not_local_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, _, _, env = self._setup_url_env(root, include_yt_dlp=False)
+            url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+            with mock.patch.dict(os.environ, env, clear=True):
+                with self.assertRaises(RuntimeError) as ctx:
+                    qwen_transcribe.main([url, "--local", "--no-vad"])
+            self.assertIn("yt-dlp", str(ctx.exception))
+            self.assertIn("brew install yt-dlp", str(ctx.exception))
+
+            local_audio = root / "sample.mp3"
+            local_audio.write_bytes(b"fake-audio")
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc = qwen_transcribe.main([str(local_audio), "--local", "--no-vad"])
+            self.assertEqual(rc, 0)
+            self.assertTrue((root / "transcripts" / "sample.txt").is_file())
+
+    def test_yt_dlp_failure_raises_helpful_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, _, _, env = self._setup_url_env(root, fake_yt_dlp_env={"FAKE_YTDLP_FAIL": "1"})
+            url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+            with mock.patch.dict(os.environ, env, clear=True):
+                with self.assertRaises(RuntimeError) as ctx:
+                    qwen_transcribe.main([url, "--local", "--no-vad"])
+            self.assertIn("yt-dlp 下载纯音频失败", str(ctx.exception))
+            self.assertIn("--cookies-from-browser", str(ctx.exception))
+
+    def test_rerun_same_youtube_url_reuses_existing_transcript_without_redownloading(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, _, ytdlp_log, env = self._setup_url_env(root)
+            out_dir = root / "out"
+            url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+            # First run downloads and transcribes.
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc1 = qwen_transcribe.main([url, "--local", "--no-vad", "--output-dir", str(out_dir)])
+            self.assertEqual(rc1, 0)
+            self.assertEqual(len(ytdlp_log.read_text(encoding="utf-8").splitlines()), 1)
+
+            # Second run reuses existing transcript without calling yt-dlp at all (even if yt-dlp is missing).
+            no_ytdlp_dir = root / "bin_no_ytdlp"
+            no_ytdlp_dir.mkdir()
+            _write_executable(no_ytdlp_dir / "mlx-qwen3-asr", FAKE_MLX_QWEN)
+            env_no_ytdlp = {**env, "PATH": str(no_ytdlp_dir)}
+            with mock.patch.dict(os.environ, env_no_ytdlp, clear=True):
+                rc2 = qwen_transcribe.main([url, "--local", "--no-vad", "--output-dir", str(out_dir)])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(len(ytdlp_log.read_text(encoding="utf-8").splitlines()), 1)
+
+            # Third run with --force re-downloads and re-transcribes.
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc3 = qwen_transcribe.main([url, "--local", "--no-vad", "--force", "--output-dir", str(out_dir)])
+            self.assertEqual(rc3, 0)
+            self.assertEqual(len(ytdlp_log.read_text(encoding="utf-8").splitlines()), 2)
+
+    def test_mixed_url_and_local_file_with_shared_server_reuse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, _, _, env = self._setup_url_env(root)
+            local_audio = root / "local_clip.mp3"
+            local_audio.write_bytes(b"local-audio")
+            discovery_file = home / ".cache" / "qwen-dictation" / "server.json"
+
+            seen_audio_paths: list[Path] = []
+            coordinator = ASRJobCoordinator(
+                load_model=lambda: "shared-weights",
+                unload_model=lambda: None,
+                idle_unload_sec=60.0,
+                preload_on_start=False,
+            )
+            coordinator.start()
+
+            def fake_handler(req: TranscribeRequest, coord: ASRJobCoordinator) -> dict[str, object]:
+                def _run(_model: object) -> dict[str, object]:
+                    seen_audio_paths.append(req.audio_path)
+                    # Temp audio must still exist while the server transcribes it.
+                    self.assertTrue(req.audio_path.is_file())
+                    return {
+                        "text": f"server-ok:{req.audio_path.stem}",
+                        "language": "Chinese",
+                        "segments": [{"start": 0.0, "end": 1.0, "text": f"server-ok:{req.audio_path.stem}"}],
+                    }
+
+                return coord.submit(_run).result()
+
+            server = LocalASRServer(
+                model=DEFAULT_QWEN_MODEL,
+                coordinator=coordinator,
+                transcribe_handler=fake_handler,
+                port=0,
+                discovery_path=discovery_file,
+            )
+            server.start()
+            try:
+                url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+                with mock.patch.dict(os.environ, env, clear=True):
+                    rc = qwen_transcribe.main([url, str(local_audio), "--no-vad"])
+            finally:
+                server.stop()
+                coordinator.stop()
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(seen_audio_paths), 2)
+            # URL temp audio is cleaned up after server transcription; local file remains intact.
+            self.assertFalse(seen_audio_paths[0].exists())
+            self.assertTrue(local_audio.is_file())
+            # Outputs land in ~/Downloads/transcripts for URL and <local.parent>/transcripts for local file.
+            url_txt = home / "Downloads" / "transcripts" / "测试视频标题 [dQw4w9WgXcQ].txt"
+            local_txt = root / "transcripts" / "local_clip.txt"
+            self.assertTrue(url_txt.is_file())
+            self.assertTrue(local_txt.is_file())
+            self.assertEqual(url_txt.read_text(encoding="utf-8").strip(), "server-ok:测试视频标题 [dQw4w9WgXcQ]")
+            self.assertEqual(local_txt.read_text(encoding="utf-8").strip(), "server-ok:local_clip")
+
+
 if __name__ == "__main__":
     unittest.main()
