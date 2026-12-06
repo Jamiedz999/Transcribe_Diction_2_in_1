@@ -1,7 +1,6 @@
 mlx-qwen3-asr>=0.4.4
 onnxruntime
 numpy
-sounddevice
 pypinyin
 pyobjc-framework-Cocoa
 pyobjc-framework-Quartz
