@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import ctypes
 import logging
 import threading
 import time
@@ -17,6 +18,98 @@ log = logging.getLogger("qwen-dictation")
 
 # 关闭语音处理需要约 0.7 秒，放到后台做；下次启动前先等上次关闭完成，避免冲突
 _VP_LOCK = threading.Lock()
+# 串行化原始录音 AudioQueue 的关闭与下次启动，避免后台 detach 尚未结束时重叠开启
+_RAW_LOCK = threading.Lock()
+
+# macOS AudioToolbox (CoreAudio AudioQueue) 常量与结构体
+_AUDIO_TOOLBOX_PATH = "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox"
+_K_AUDIO_FORMAT_LINEAR_PCM = 0x6C70636D  # 'lpcm'
+_K_AUDIO_FORMAT_FLAG_IS_FLOAT = 1 << 0
+_K_AUDIO_FORMAT_FLAG_IS_PACKED = 1 << 3
+
+
+class _AudioStreamBasicDescription(ctypes.Structure):
+    _fields_ = [
+        ("mSampleRate", ctypes.c_double),
+        ("mFormatID", ctypes.c_uint32),
+        ("mFormatFlags", ctypes.c_uint32),
+        ("mBytesPerPacket", ctypes.c_uint32),
+        ("mFramesPerPacket", ctypes.c_uint32),
+        ("mBytesPerFrame", ctypes.c_uint32),
+        ("mChannelsPerFrame", ctypes.c_uint32),
+        ("mBitsPerChannel", ctypes.c_uint32),
+        ("mReserved", ctypes.c_uint32),
+    ]
+
+
+class _AudioQueueBuffer(ctypes.Structure):
+    _fields_ = [
+        ("mAudioDataBytesCapacity", ctypes.c_uint32),
+        ("mAudioData", ctypes.c_void_p),
+        ("mAudioDataByteSize", ctypes.c_uint32),
+        ("mUserData", ctypes.c_void_p),
+        ("mPacketDescriptionCapacity", ctypes.c_uint32),
+        ("mPacketDescriptions", ctypes.c_void_p),
+        ("mPacketDescriptionCount", ctypes.c_uint32),
+    ]
+
+
+_AudioQueueRef = ctypes.c_void_p
+_AudioQueueBufferRef = ctypes.POINTER(_AudioQueueBuffer)
+_AudioQueueInputCallback = ctypes.CFUNCTYPE(
+    None,
+    ctypes.c_void_p,       # inUserData
+    _AudioQueueRef,        # inAQ
+    _AudioQueueBufferRef,  # inBuffer
+    ctypes.c_void_p,       # inStartTime
+    ctypes.c_uint32,       # inNumPackets
+    ctypes.c_void_p,       # inPacketDesc
+)
+
+_AT_LOCK = threading.Lock()
+_AUDIO_TOOLBOX = None
+
+
+def _load_audio_toolbox():
+    """延迟加载 macOS AudioToolbox 框架，避免依赖 PortAudio/sounddevice。"""
+    global _AUDIO_TOOLBOX
+    if _AUDIO_TOOLBOX is not None:
+        return _AUDIO_TOOLBOX
+    with _AT_LOCK:
+        if _AUDIO_TOOLBOX is not None:
+            return _AUDIO_TOOLBOX
+        lib = ctypes.CDLL(_AUDIO_TOOLBOX_PATH)
+        lib.AudioQueueNewInput.argtypes = [
+            ctypes.POINTER(_AudioStreamBasicDescription),
+            _AudioQueueInputCallback,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(_AudioQueueRef),
+        ]
+        lib.AudioQueueNewInput.restype = ctypes.c_int32
+        lib.AudioQueueAllocateBuffer.argtypes = [
+            _AudioQueueRef,
+            ctypes.c_uint32,
+            ctypes.POINTER(_AudioQueueBufferRef),
+        ]
+        lib.AudioQueueAllocateBuffer.restype = ctypes.c_int32
+        lib.AudioQueueEnqueueBuffer.argtypes = [
+            _AudioQueueRef,
+            _AudioQueueBufferRef,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        lib.AudioQueueEnqueueBuffer.restype = ctypes.c_int32
+        lib.AudioQueueStart.argtypes = [_AudioQueueRef, ctypes.c_void_p]
+        lib.AudioQueueStart.restype = ctypes.c_int32
+        lib.AudioQueueStop.argtypes = [_AudioQueueRef, ctypes.c_bool]
+        lib.AudioQueueStop.restype = ctypes.c_int32
+        lib.AudioQueueDispose.argtypes = [_AudioQueueRef, ctypes.c_bool]
+        lib.AudioQueueDispose.restype = ctypes.c_int32
+        _AUDIO_TOOLBOX = lib
+        return lib
 
 
 def _in_background(fn, name: str) -> None:
@@ -150,32 +243,126 @@ class _Chunks:
 
 
 class RawRecorder:
-    """直接读麦克风，不做任何处理。"""
+    """直接读麦克风，不做任何处理。
+
+    使用 macOS 原生 AudioToolbox AudioQueue 采集 48kHz 单声道 float32 PCM，
+    彻底避开 PortAudio (sounddevice) 在 CoreAudio 上 stop/startStopCallback 互锁导致的进程卡死。
+    """
 
     name = "原始录音"
+    DEFAULT_SR = 48000
+    BUFFER_SEC = 0.05
+    NUM_BUFFERS = 4
 
     def __init__(self) -> None:
-        self.stream = None
+        self._queue: _AudioQueueRef | None = None
+        self._cb = None
+        self._buffers: list[_AudioQueueBufferRef] = []
+        self._stopping = False
+        self._lib = None
         self.chunks = _Chunks()
-        self.sr = 16000
+        self.sr = self.DEFAULT_SR
 
-    def _cb(self, indata, frames, time_info, status) -> None:
-        self.chunks.add(indata[:, 0].copy(), self.sr)
+    def _on_audio_buffer(
+        self,
+        _user_data,
+        aq,
+        buf_ptr,
+        _start_time,
+        _num_packets,
+        _packet_desc,
+    ) -> None:
+        if self._stopping:
+            return
+        try:
+            buf = buf_ptr.contents
+            nbytes = int(buf.mAudioDataByteSize)
+            usable = nbytes - (nbytes % 4)
+            if usable > 0 and buf.mAudioData:
+                arr = np.frombuffer(
+                    (ctypes.c_char * usable).from_address(buf.mAudioData),
+                    dtype=np.float32,
+                ).copy()
+                self.chunks.add(arr, self.sr)
+            if not self._stopping and self._lib is not None:
+                self._lib.AudioQueueEnqueueBuffer(aq, buf_ptr, 0, None)
+        except Exception:  # noqa: BLE001
+            log.exception("原始录音回调处理出错")
 
     def start(self) -> None:
-        import sounddevice as sd
+        with _RAW_LOCK:  # 等上一次后台 detach 的 AudioQueue 释放完成
+            pass
+        lib = _load_audio_toolbox()
+        sr = self.DEFAULT_SR
+        asbd = _AudioStreamBasicDescription(
+            mSampleRate=float(sr),
+            mFormatID=_K_AUDIO_FORMAT_LINEAR_PCM,
+            mFormatFlags=_K_AUDIO_FORMAT_FLAG_IS_FLOAT | _K_AUDIO_FORMAT_FLAG_IS_PACKED,
+            mBytesPerPacket=4,
+            mFramesPerPacket=1,
+            mBytesPerFrame=4,
+            mChannelsPerFrame=1,
+            mBitsPerChannel=32,
+            mReserved=0,
+        )
+        self._stopping = False
+        self._lib = lib
+        self.sr = sr
+        cb = _AudioQueueInputCallback(self._on_audio_buffer)
+        queue = _AudioQueueRef()
+        err = lib.AudioQueueNewInput(
+            ctypes.byref(asbd),
+            cb,
+            None,
+            None,
+            None,
+            0,
+            ctypes.byref(queue),
+        )
+        if err != 0 or not queue.value:
+            self._lib = None
+            raise RuntimeError(f"创建录音队列失败 (OSStatus={err})")
 
-        self.stream = sd.InputStream(channels=1, dtype="float32", callback=self._cb)
-        self.sr = int(self.stream.samplerate)
-        self.stream.start()
+        self._queue = queue
+        self._cb = cb
+        self._buffers = []
+        buf_bytes = max(1024, int(round(sr * self.BUFFER_SEC))) * 4
+        try:
+            for _ in range(self.NUM_BUFFERS):
+                buf_ref = _AudioQueueBufferRef()
+                err = lib.AudioQueueAllocateBuffer(queue, buf_bytes, ctypes.byref(buf_ref))
+                if err != 0:
+                    raise RuntimeError(f"分配录音缓冲区失败 (OSStatus={err})")
+                self._buffers.append(buf_ref)
+                err = lib.AudioQueueEnqueueBuffer(queue, buf_ref, 0, None)
+                if err != 0:
+                    raise RuntimeError(f"入队录音缓冲区失败 (OSStatus={err})")
+            err = lib.AudioQueueStart(queue, None)
+            if err != 0:
+                raise RuntimeError(f"启动录音队列失败 (OSStatus={err})")
+        except Exception:
+            self._stop_stream()
+            raise
 
     def _stop_stream(self) -> None:
-        try:
-            if self.stream is not None:
-                self.stream.stop()
-                self.stream.close()
-        finally:
-            self.stream = None
+        self._stopping = True
+        with _RAW_LOCK:
+            queue, self._queue = self._queue, None
+            lib = self._lib
+            if queue is not None and lib is not None:
+                try:
+                    lib.AudioQueueStop(queue, True)
+                except Exception:  # noqa: BLE001
+                    log.exception("停止录音队列出错")
+                finally:
+                    try:
+                        lib.AudioQueueDispose(queue, True)
+                    except Exception:  # noqa: BLE001
+                        log.exception("释放录音队列出错")
+            # 必须等 AudioQueueDispose(queue, True) 返回后再释放回调与缓冲区引用
+            self._cb = None
+            self._buffers = []
+            self._lib = None
 
     def stop_timed(self) -> tuple[np.ndarray, int, float | None]:
         self._stop_stream()
@@ -184,6 +371,7 @@ class RawRecorder:
 
     def detach(self) -> tuple[np.ndarray, int, float | None]:
         """立即取出已录的音频，关闭麦克风放到后台。"""
+        self._stopping = True
         audio, t0 = self.chunks.take()
         _in_background(self._stop_stream, "关闭原始录音")
         return audio, self.sr, t0
@@ -196,9 +384,7 @@ class RawRecorder:
         return self.chunks.read_from(cursor)
 
     def stop(self) -> tuple[np.ndarray, int]:
-        # 关麦克风放到后台：macOS 上 PortAudio 的 stream.stop() 偶尔会和音频 IO 线程死锁，
-        # 在主线程同步关闭会让整个 app 卡死（Fn 无响应）
-        audio, sr, _ = self.detach()
+        audio, sr, _ = self.stop_timed()
         return audio, sr
 
 
