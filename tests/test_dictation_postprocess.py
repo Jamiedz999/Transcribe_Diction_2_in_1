@@ -221,6 +221,53 @@ class TestDictationPostprocessPipeline(unittest.TestCase):
             self.assertEqual(empty_res.skipped_reason, "empty")
             self.assertFalse(called)
 
+    def test_short_utterance_with_self_correction_cue_bypasses_min_char_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "llm.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "base_url": "https://api.example.com/v1",
+                        "api_key": "sk-short-repair",
+                        "model": "gemini-2.5-flash-lite",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            calls: list[str] = []
+
+            def make_client(cfg: LLMConfig) -> OpenAICompatibleClient:
+                def fake_post(_url, _headers, body, _timeout):
+                    user_msg = str(body["messages"][1]["content"])
+                    calls.append(user_msg)
+                    if "周三，不，周四" in user_msg:
+                        return {"choices": [{"message": {"content": '{"text": "周四"}'}}]}
+                    if "A，不对，B" in user_msg:
+                        return {"choices": [{"message": {"content": '{"text": "B"}'}}]}
+                    return {"choices": [{"message": {"content": '{"text": "4pm"}'}}]}
+
+                return OpenAICompatibleClient(cfg, http_post=fake_post)
+
+            for raw, expected in (
+                ("周三，不，周四", "周四"),
+                ("A，不对，B", "B"),
+                ("3点改4点", "4pm"),
+                ("3点，no，4点", "4pm"),
+                ("3pm, no, 4pm", "4pm"),
+            ):
+                res = postprocess_utterance(
+                    raw,
+                    llm_enabled=True,
+                    config_path=cfg_path,
+                    env={},
+                    client_factory=make_client,
+                )
+                self.assertTrue(res.used_llm, f"Expected LLM to run for {raw!r}")
+                self.assertEqual(res.final_text, expected)
+                self.assertIsNone(res.skipped_reason)
+
+            self.assertEqual(len(calls), 5)
+
     def test_falls_back_immediately_on_missing_credentials_timeout_network_http_and_bad_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             missing_cfg = Path(tmp) / "missing_llm.json"

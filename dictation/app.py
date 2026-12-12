@@ -524,6 +524,7 @@ class Dictation:
         self.edit_record: dict | None = None
         self.edit_seq = 0
         self.last_text = ""  # 最近一次识别结果，供菜单“复制上一次识别结果”使用
+        self.last_pre_polish_text = ""  # 最近一次润色前原文，供菜单“复制上一次润色前原文”使用
         # Fn 键状态
         self.fn_down = False
         self.fn_combo = False
@@ -685,12 +686,16 @@ class Dictation:
 
         def _on_done(done_fut) -> None:
             text = ""
+            pre_polish = ""
             try:
-                text = done_fut.result() or ""
+                outcome = done_fut.result()
+                if outcome is not None:
+                    text = outcome.final_text
+                    pre_polish = outcome.cleaned_text or outcome.raw_text
             except Exception:  # noqa: BLE001
                 log.exception("识别失败")
                 AppHelper.callAfter(self.hud.flash, "识别失败")
-            AppHelper.callAfter(self.on_result, text)
+            AppHelper.callAfter(self.on_result, text, pre_polish)
 
         fut.add_done_callback(_on_done)
 
@@ -737,7 +742,7 @@ class Dictation:
         log.info("闲置 %d 分钟，已释放模型", IDLE_UNLOAD_SEC // 60)
         AppHelper.callAfter(self.set_status, "空闲，模型已释放（按 Fn 自动加载）")
 
-    def _run_dictation_job(self, model_obj, job: _ASRJob) -> str:
+    def _run_dictation_job(self, model_obj, job: _ASRJob) -> _postprocess.PostprocessResult:
         from mlx_qwen3_asr import transcribe
 
         hotwords_list = load_hotwords_file(HOTWORDS_FILE)
@@ -769,7 +774,7 @@ class Dictation:
             app_name=job.app_name,
             logger=log,
         )
-        return outcome.final_text
+        return outcome
 
     def _handle_server_transcribe(self, req: TranscribeRequest, coord: ASRJobCoordinator) -> dict:
         t0 = time.time()
@@ -912,7 +917,7 @@ class Dictation:
         except Exception:  # noqa: BLE001
             log.exception("关闭大模型校对连接出错")
 
-    def on_result(self, text: str) -> None:
+    def on_result(self, text: str, raw_before_polish: str = "") -> None:
         self.pending -= 1
         if not self.recording and self.pending == 0:
             self.hud.hide()
@@ -921,6 +926,7 @@ class Dictation:
                 self.hud.flash("没有识别到内容")
             return
         self.last_text = text
+        self.last_pre_polish_text = raw_before_polish or text
         # 粘贴永远放在学习之前，学习相关的任何问题都不能影响粘贴；
         # 缺少辅助功能权限或粘贴异常时，保留文字在剪贴板中以便手动 ⌘V。
         delivery = deliver_text(
@@ -1249,12 +1255,18 @@ class MenuController(NSObject):
         sender.setState_(1 if on else 0)
         log.info("流式实时识别：%s", "开" if on else "关")
 
-    def copyLast_(self, sender) -> None:
-        if DICT.last_text:
-            copy_text(DICT.last_text)
-            DICT.hud.flash("已复制上一次识别结果，按 ⌘V 粘贴", 2.5, mode="ok")
+    def _copy_and_flash(self, text: str, label: str) -> None:
+        if text:
+            copy_text(text)
+            DICT.hud.flash(f"已复制{label}，按 ⌘V 粘贴", 2.5, mode="ok")
         else:
             DICT.hud.flash("还没有识别结果", 1.8)
+
+    def copyLast_(self, sender) -> None:
+        self._copy_and_flash(DICT.last_text, "上一次识别结果")
+
+    def copyLastRaw_(self, sender) -> None:
+        self._copy_and_flash(DICT.last_pre_polish_text, "上一次润色前原文")
 
     def openLog_(self, sender) -> None:
         NSWorkspace.sharedWorkspace().openFile_withApplication_(str(LOG_FILE), "Console")
@@ -1375,6 +1387,7 @@ def main() -> None:
     menu.addItem_(NSMenuItem.separatorItem())
     for title, action in (
         ("复制上一次识别结果", "copyLast:"),
+        ("复制上一次润色前原文", "copyLastRaw:"),
         ("编辑热词…", "openHotwords:"),
         ("编辑替换规则…", "openReplacements:"),
         ("编辑大模型配置…", "openLLMConfig:"),

@@ -62,6 +62,7 @@ merge_hotwords = _textproc.merge_hotwords
 LLMConfig = _llm_proofread.LLMConfig
 OpenAICompatibleClient = _llm_proofread.OpenAICompatibleClient
 PlainTextDocument = _llm_proofread.PlainTextDocument
+ProofreadError = _llm_proofread.ProofreadError
 ProofreadItem = _llm_proofread.ProofreadItem
 TransientProofreadError = _llm_proofread.TransientProofreadError
 build_proofread_prompt = _llm_proofread.build_proofread_prompt
@@ -497,7 +498,7 @@ def review_with_codex(
                 include_system_instructions=True,
             )
             command = [
-                "codex", "exec", "--ephemeral", "--sandbox", "read-only",
+                "codex", "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only",
                 "--cd", str(work_dir), "--output-schema", str(schema),
                 "--output-last-message", str(response), "-",
             ]
@@ -519,6 +520,77 @@ def review_with_codex(
             cleanup_checkpoint=cleanup_checkpoint,
             validate_batch=validate_batch,
         )
+
+
+def _extract_claude_json_payload(stdout_text: str) -> object:
+    raw = json.loads(stdout_text)
+    if isinstance(raw, dict):
+        if "structured_output" in raw and isinstance(raw["structured_output"], dict):
+            return raw["structured_output"]
+        if "corrections" in raw:
+            return raw
+        result = raw.get("result")
+        if isinstance(result, str) and result.strip():
+            return json.loads(result)
+    return raw
+
+
+def review_with_claude(
+    cues: list[ProofreadItem] | list[tuple[int, str, str]],
+    work_dir: Path,
+    hotwords: list[str] | None = None,
+    *,
+    batch_size: int = 40,
+    overlap: int = 3,
+    max_workers: int = 1,
+    checkpoint_path: Path | None = None,
+    cleanup_checkpoint: bool = True,
+    validate_batch: Callable[[list[ProofreadItem], list[str]], None] | None = None,
+) -> list[str]:
+    if not shutil.which("claude"):
+        raise RuntimeError("没有找到 claude 命令")
+    items = _to_proofread_items(cues)
+    if not items:
+        return []
+    schema_json = json.dumps(SCHEMA, ensure_ascii=False)
+
+    def _run_batch(batch: list[ProofreadItem], context: list[ProofreadItem]) -> list[str]:
+        prompt = build_proofread_prompt(
+            batch,
+            context_items=context,
+            hotwords=hotwords,
+            include_system_instructions=True,
+        )
+        command = [
+            "claude", "-p",
+            "--output-format", "json",
+            "--json-schema", schema_json,
+        ]
+        try:
+            proc = subprocess.run(
+                command,
+                input=prompt,
+                text=True,
+                capture_output=True,
+                check=True,
+                cwd=str(work_dir),
+            )
+            payload = _extract_claude_json_payload(proc.stdout)
+            return _llm_proofread.checked_corrections(payload, batch)
+        except (subprocess.CalledProcessError, OSError, ValueError) as exc:
+            raise TransientProofreadError(f"Claude 校订失败：{exc}") from exc
+
+    return proofread_batches(
+        items,
+        _run_batch,
+        batch_size=batch_size,
+        overlap=overlap,
+        max_workers=max_workers,
+        checkpoint_path=checkpoint_path,
+        checkpoint_key="claude|" + ",".join(hotwords or ()),
+        cleanup_checkpoint=cleanup_checkpoint,
+        validate_batch=validate_batch,
+    )
 
 
 def _review_items(
@@ -545,6 +617,18 @@ def _review_items(
                 cleanup_checkpoint=False,
                 validate_batch=validate_batch,
             )
+    if options.mode == "claude":
+        return review_with_claude(
+            items,
+            work_dir,
+            hotwords=options.hotwords,
+            batch_size=options.batch_size,
+            overlap=options.overlap,
+            max_workers=options.workers if options.workers is not None else 1,
+            checkpoint_path=checkpoint_path,
+            cleanup_checkpoint=False,
+            validate_batch=validate_batch,
+        )
     return review_with_codex(
         items,
         work_dir,
@@ -558,6 +642,30 @@ def _review_items(
     )
 
 
+def _review_items_or_fallback(
+    items: list[ProofreadItem],
+    options: _PolishOptions,
+    *,
+    work_dir: Path,
+    checkpoint_path: Path,
+    validate_batch: Callable[[list[ProofreadItem], list[str]], None] | None = None,
+) -> list[str] | None:
+    """Run proofreading, degrading gracefully to raw output when a local CLI agent fails."""
+    try:
+        return _review_items(
+            items,
+            options,
+            work_dir=work_dir,
+            checkpoint_path=checkpoint_path,
+            validate_batch=validate_batch,
+        )
+    except (ProofreadError, subprocess.CalledProcessError, OSError, RuntimeError, ValueError) as exc:
+        if options.mode == "api":
+            raise
+        print(f"{options.mode} 未被调用（{exc}），已保留原始转写结果。")
+        return None
+
+
 def _unlink_if_exists(path: Path) -> None:
     try:
         path.unlink()
@@ -565,34 +673,35 @@ def _unlink_if_exists(path: Path) -> None:
         pass
 
 
-def write_reviewed(cues: list[tuple[int, str, str]], texts: list[str], base: Path) -> None:
-    srt = base.with_name(base.name + ".reviewed.srt")
-    txt = base.with_name(base.name + ".reviewed.txt")
-    changes = base.with_name(base.name + ".reviewed.changes.json")
-    # Build every output before writing; never modify the raw model output.
+def write_reviewed(
+    cues: list[tuple[int, str, str]],
+    texts: list[str],
+    base: Path,
+    *,
+    mode: str = "codex",
+) -> None:
+    srt = base.with_name(base.name + ".srt")
+    txt = base.with_name(base.name + ".txt")
     srt_body = _format_srt([(i, timing, new) for (i, timing, _), new in zip(cues, texts)])
     txt_body = "\n".join(texts) + "\n"
-    edits = [
-        {"id": i, "time": timing, "before": old, "after": new}
-        for (i, timing, old), new in zip(cues, texts) if old != new
-    ]
+    edits = sum(1 for (_, _, old), new in zip(cues, texts) if old != new)
     srt.write_text(srt_body, encoding="utf-8")
     txt.write_text(txt_body, encoding="utf-8")
-    changes.write_text(json.dumps(edits, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"校订完成：{txt}；修改 {len(edits)} 条。请对照音频复核。")
+    print(f"已使用 {mode} 完成转录校订：{txt}（修改 {edits} 条）")
 
 
-def write_reviewed_plain_text(doc: PlainTextDocument, texts: list[str], base: Path) -> None:
-    txt = base.with_name(base.name + ".reviewed.txt")
-    changes = base.with_name(base.name + ".reviewed.changes.json")
+def write_reviewed_plain_text(
+    doc: PlainTextDocument,
+    texts: list[str],
+    base: Path,
+    *,
+    mode: str = "codex",
+) -> None:
+    txt = base.with_name(base.name + ".txt")
     txt_body = doc.render(texts)
-    edits = [
-        {"id": item.id, "before": item.text, "after": new}
-        for item, new in zip(doc.items, texts) if item.text != new
-    ]
+    edits = sum(1 for item, new in zip(doc.items, texts) if item.text != new)
     txt.write_text(txt_body, encoding="utf-8")
-    changes.write_text(json.dumps(edits, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"纯文本校订完成：{txt}；修改 {len(edits)} 处。请对照音频复核。")
+    print(f"已使用 {mode} 完成转录校订：{txt}（修改 {edits} 处）")
 
 
 _VAD_UNAVAILABLE_EXIT_CODE = 75
@@ -906,7 +1015,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--diarize", action="store_true", help="用 pyannote 区分说话人；需另装 diarize 依赖")
     parser.add_argument("--num-speakers", type=int, help="已知说话人数时指定")
     parser.add_argument("--max-new-tokens", type=int, default=8192, help="MOSS 输出 token 上限")
-    parser.add_argument("--polish", choices=["codex", "api"], help="可选：把转写文本发给 Codex 或 OpenAI 兼容 API 校订")
+    parser.add_argument(
+        "--polish",
+        choices=["codex", "claude", "api"],
+        help="转录校订方式（默认使用本机 codex，也可指定 claude 或 api）",
+    )
+    parser.add_argument("--no-polish", action="store_true", help="关闭转录校订，直接保留原始转写结果")
     parser.add_argument("--profile", help="指定 llm.json 中的校订模型配置方案名称（默认使用 active 方案，仅本次生效）")
     parser.add_argument("--api-base-url", help="API 校订接口 Base URL（也可用 LLM_API_BASE_URL / llm.json）")
     parser.add_argument("--api-key", help="API 校订密钥（也可用 LLM_API_KEY / llm.json）")
@@ -963,7 +1077,8 @@ def main(argv: list[str] | None = None) -> int:
     if not engine and active_server is None:
         parser.error(f"没有找到 {engine_name}；请先安装对应的本地模型运行程序")
     llm_config: LLMConfig | None = None
-    if args.polish == "api":
+    effective_polish: str | None = None if args.no_polish else (args.polish or "codex")
+    if effective_polish == "api":
         llm_config = load_llm_config(
             base_url=args.api_base_url,
             api_key=args.api_key,
@@ -971,22 +1086,23 @@ def main(argv: list[str] | None = None) -> int:
             timeout=args.api_timeout,
             profile=args.profile,
         )
-    elif args.polish == "codex" and not shutil.which("codex"):
-        raise RuntimeError("没有找到 codex 命令")
+    elif effective_polish in ("codex", "claude") and not shutil.which(effective_polish):
+        print(f"{effective_polish} 未被调用（未找到 {effective_polish} 命令），已保留原始转写结果。")
+        effective_polish = None
     global_hotwords = [] if args.no_global_hotwords else load_hotwords_file()
     hotword_terms = merge_hotwords(global_hotwords, args.context)
     merged_context = format_hotwords(hotword_terms)
     replacement_rules = [] if args.no_replacements else load_replacements_file()
     polish_options = (
         _PolishOptions(
-            mode=args.polish,
+            mode=effective_polish,
             hotwords=hotword_terms,
             llm_config=llm_config,
             batch_size=args.polish_batch_size,
             overlap=args.polish_overlap,
             workers=args.polish_workers,
         )
-        if args.polish
+        if effective_polish
         else None
     )
     for raw_input in args.sources:
@@ -1060,19 +1176,20 @@ def main(argv: list[str] | None = None) -> int:
                     cues = read_srt(raw_srt)
                     moss_base = moss_out / "subtitle"
                     checkpoint = moss_base.with_name(moss_base.name + ".polish-cache.json")
-                    texts = _review_items(
+                    texts = _review_items_or_fallback(
                         _to_proofread_items(cues),
                         polish_options,
                         work_dir=moss_out,
                         checkpoint_path=checkpoint,
                         validate_batch=_validate_moss_speakers,
                     )
-                    texts = [
-                        "\n".join(_replace_preserving_speaker(line, replacement_rules, preserve_speaker=True) for line in t.splitlines())
-                        for t in texts
-                    ]
-                    write_reviewed(cues, texts, moss_base)
-                    _unlink_if_exists(checkpoint)
+                    if texts is not None:
+                        texts = [
+                            "\n".join(_replace_preserving_speaker(line, replacement_rules, preserve_speaker=True) for line in t.splitlines())
+                            for t in texts
+                        ]
+                        write_reviewed(cues, texts, moss_base, mode=polish_options.mode)
+                        _unlink_if_exists(checkpoint)
                 print(f"MOSS 原始结果：{moss_out}")
                 continue
 
@@ -1166,26 +1283,28 @@ def main(argv: list[str] | None = None) -> int:
                 checkpoint = base.with_name(base.name + ".polish-cache.json")
                 if not with_timestamps:
                     doc = split_plain_text(raw_txt.read_text(encoding="utf-8"))
-                    texts = _review_items(
+                    texts = _review_items_or_fallback(
                         doc.items,
                         polish_options,
                         work_dir=out,
                         checkpoint_path=checkpoint,
                     )
-                    texts = [apply_replacements(t, replacement_rules) for t in texts]
-                    write_reviewed_plain_text(doc, texts, base)
-                    _unlink_if_exists(checkpoint)
+                    if texts is not None:
+                        texts = [apply_replacements(t, replacement_rules) for t in texts]
+                        write_reviewed_plain_text(doc, texts, base, mode=polish_options.mode)
+                        _unlink_if_exists(checkpoint)
                 else:
                     cues = read_srt(raw_srt)
-                    texts = _review_items(
+                    texts = _review_items_or_fallback(
                         _to_proofread_items(cues),
                         polish_options,
                         work_dir=out,
                         checkpoint_path=checkpoint,
                     )
-                    texts = [apply_replacements(t, replacement_rules) for t in texts]
-                    write_reviewed(cues, texts, base)
-                    _unlink_if_exists(checkpoint)
+                    if texts is not None:
+                        texts = [apply_replacements(t, replacement_rules) for t in texts]
+                        write_reviewed(cues, texts, base, mode=polish_options.mode)
+                        _unlink_if_exists(checkpoint)
             print(f"原始结果：{out}")
     return 0
 
