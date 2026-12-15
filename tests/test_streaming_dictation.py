@@ -766,6 +766,52 @@ class TestStreamingDictationSession(unittest.TestCase):
         self.assertIn("set_active_llm_profile", select_calls)
         self.assertNotIn("close_dictation_llm_client", select_calls)
 
+    def test_context_provider_resolves_dynamic_hotwords_on_worker_without_blocking_init(self) -> None:
+        coord = self._make_coordinator()
+        rt, calls = _make_fake_runtime()
+        provider_calls: list[int] = []
+        dynamic_ready = {"value": False}
+
+        def provider() -> str:
+            provider_calls.append(threading.get_ident())
+            return "PyTorch Qwen3-ASR ProjectOrion" if dynamic_ready["value"] else "PyTorch"
+
+        session = StreamingDictationSession(
+            coordinator=coord,
+            model_id="m",
+            context="PyTorch",
+            context_provider=provider,
+            runtime=rt,
+            chunk_size_sec=1.0,
+        )
+        # Must NOT call context_provider during __init__ (before OCR finishes).
+        self.assertEqual(provider_calls, [])
+
+        # Dynamic OCR finishes before first 1s chunk is initialized on worker.
+        dynamic_ready["value"] = True
+        fut = session.push_audio(_make_audio(48000), 48000)
+        self.assertIsNotNone(fut)
+        assert fut is not None
+        fut.result(timeout=5.0)
+        self.assertEqual(len(provider_calls), 1)
+        self.assertEqual(calls["init_kwargs"][0]["context"], "PyTorch Qwen3-ASR ProjectOrion")
+
+        # Provider raising an exception degrades safely to static context.
+        rt2, calls2 = _make_fake_runtime()
+        session2 = StreamingDictationSession(
+            coordinator=coord,
+            model_id="m",
+            context="StaticOnly",
+            context_provider=lambda: (_ for _ in ()).throw(RuntimeError("ocr ctx error")),
+            runtime=rt2,
+            chunk_size_sec=1.0,
+        )
+        fut2 = session2.push_audio(_make_audio(48000), 48000)
+        self.assertIsNotNone(fut2)
+        assert fut2 is not None
+        fut2.result(timeout=5.0)
+        self.assertEqual(calls2["init_kwargs"][0]["context"], "StaticOnly")
+
 
 if __name__ == "__main__":
     unittest.main()

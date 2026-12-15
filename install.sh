@@ -155,6 +155,7 @@ install_dictation() {
   copy_file "$REPO_DIR/dictation/output_mute.py" "$DICTATION_DIR/output_mute.py"
   copy_file "$REPO_DIR/dictation/postprocess.py" "$DICTATION_DIR/postprocess.py"
   copy_file "$REPO_DIR/dictation/recorder.py" "$DICTATION_DIR/recorder.py"
+  copy_file "$REPO_DIR/dictation/screen_ocr.py" "$DICTATION_DIR/screen_ocr.py"
   copy_file "$REPO_DIR/dictation/streaming.py" "$DICTATION_DIR/streaming.py"
   copy_file "$REPO_DIR/dictation/vad_guard.py" "$DICTATION_DIR/vad_guard.py"
   copy_file "$REPO_DIR/core/textproc.py" "$DICTATION_DIR/textproc.py"
