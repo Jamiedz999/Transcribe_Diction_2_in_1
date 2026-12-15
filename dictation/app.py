@@ -76,6 +76,10 @@ try:
 except ImportError:
     import postprocess as _postprocess
 try:
+    import dictation.audio_prep as _audio_prep
+except ImportError:
+    import audio_prep as _audio_prep
+try:
     import dictation.streaming as _streaming
 except ImportError:
     import streaming as _streaming
@@ -780,7 +784,16 @@ class Dictation:
         context_str = " ".join(hotwords_list)
 
         def _batch_transcribe(audio_arr, audio_sr: int, ctx: str) -> str:
-            result = transcribe((audio_arr, audio_sr), model=model_obj, context=ctx)
+            prepared = _audio_prep.prepare_batch_audio(audio_arr, audio_sr)
+            if prepared.loudness is not None and prepared.loudness.applied:
+                log.info(
+                    "远场响度温和拉升 +%.1fdB（RMS %.4f -> %.4f%s）",
+                    prepared.loudness.gain_db,
+                    prepared.loudness.rms_before,
+                    prepared.loudness.rms_after,
+                    "，已峰值限幅" if prepared.loudness.peak_limited else "",
+                )
+            result = transcribe((prepared.audio, prepared.sample_rate), model=model_obj, context=ctx)
             return (result.text or "").strip()
 
         guarded = self.vad_guard.transcribe_with_guards(
