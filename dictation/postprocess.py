@@ -40,8 +40,13 @@ normalize_chinese_numbers = _textproc.normalize_chinese_numbers
 
 DEFAULT_SETTINGS: dict[str, bool] = {
     "echo_cancel": False,
+    "auto_mute_output": True,
     "llm_polish": False,
     "streaming_dictation": True,
+}
+MUTUALLY_EXCLUSIVE_SETTINGS: dict[str, tuple[str, ...]] = {
+    "auto_mute_output": ("echo_cancel",),
+    "echo_cancel": ("auto_mute_output",),
 }
 DEFAULT_LLM_MIN_CHARS = 6
 _SELF_CORRECTION_CUE_RE = re.compile(
@@ -154,6 +159,10 @@ def load_settings(path: Path) -> dict[str, object]:
     merged: dict[str, object] = {**DEFAULT_SETTINGS, **raw}
     for key in DEFAULT_SETTINGS:
         merged[key] = bool(merged.get(key))
+    # Enforce mutual exclusion deterministically: legacy or conflicting configs with
+    # echo_cancel=True keep echo_cancel so existing users aren't unexpectedly muted.
+    if merged.get("echo_cancel") and merged.get("auto_mute_output"):
+        merged["auto_mute_output"] = False
     return merged
 
 
@@ -166,9 +175,12 @@ def save_settings(path: Path, settings: Mapping[str, object]) -> None:
 
 
 def toggle_setting(path: Path, settings: dict[str, object], key: str) -> bool:
-    """Flip a boolean setting in place, save it to disk, and return the new state."""
+    """Flip a boolean setting in place, enforce mutual exclusion, save atomically, and return the new state."""
     new_value = not bool(settings.get(key))
     settings[key] = new_value
+    if new_value:
+        for other_key in MUTUALLY_EXCLUSIVE_SETTINGS.get(key, ()):
+            settings[other_key] = False
     save_settings(path, settings)
     return new_value
 

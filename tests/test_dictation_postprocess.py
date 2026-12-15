@@ -34,21 +34,33 @@ class TestDictationSettings(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             settings_file = Path(tmp) / "settings.json"
 
-            # Missing file falls back to safe offline defaults (streaming enabled by default).
+            # Missing file falls back to safe offline defaults (streaming + auto_mute_output enabled by default).
             initial = load_settings(settings_file)
             self.assertEqual(
                 initial,
-                {"echo_cancel": False, "llm_polish": False, "streaming_dictation": True},
+                {
+                    "echo_cancel": False,
+                    "auto_mute_output": True,
+                    "llm_polish": False,
+                    "streaming_dictation": True,
+                },
             )
             self.assertFalse(DEFAULT_SETTINGS["llm_polish"])
             self.assertTrue(DEFAULT_SETTINGS["streaming_dictation"])
+            self.assertTrue(DEFAULT_SETTINGS["auto_mute_output"])
 
-            # Existing legacy settings file with only echo_cancel remains compatible.
+            # Existing legacy settings file with only echo_cancel=True keeps echo_cancel
+            # and disables auto_mute_output deterministically so existing users aren't unexpectedly muted.
             settings_file.write_text(json.dumps({"echo_cancel": True}), encoding="utf-8")
             legacy = load_settings(settings_file)
             self.assertEqual(
                 legacy,
-                {"echo_cancel": True, "llm_polish": False, "streaming_dictation": True},
+                {
+                    "echo_cancel": True,
+                    "auto_mute_output": False,
+                    "llm_polish": False,
+                    "streaming_dictation": True,
+                },
             )
 
             # Toggling llm_polish persists to disk and survives reload.
@@ -56,22 +68,85 @@ class TestDictationSettings(unittest.TestCase):
             self.assertTrue(new_state)
             self.assertEqual(
                 load_settings(settings_file),
-                {"echo_cancel": True, "llm_polish": True, "streaming_dictation": True},
+                {
+                    "echo_cancel": True,
+                    "auto_mute_output": False,
+                    "llm_polish": True,
+                    "streaming_dictation": True,
+                },
             )
 
             # Toggling streaming_dictation off persists across restarts (battery-saving mode).
             self.assertFalse(toggle_setting(settings_file, legacy, "streaming_dictation"))
             self.assertEqual(
                 load_settings(settings_file),
-                {"echo_cancel": True, "llm_polish": True, "streaming_dictation": False},
+                {
+                    "echo_cancel": True,
+                    "auto_mute_output": False,
+                    "llm_polish": True,
+                    "streaming_dictation": False,
+                },
             )
 
             # Toggling llm_polish off again returns to purely offline mode while keeping streaming_dictation off.
             self.assertFalse(toggle_setting(settings_file, legacy, "llm_polish"))
             self.assertEqual(
                 load_settings(settings_file),
-                {"echo_cancel": True, "llm_polish": False, "streaming_dictation": False},
+                {
+                    "echo_cancel": True,
+                    "auto_mute_output": False,
+                    "llm_polish": False,
+                    "streaming_dictation": False,
+                },
             )
+
+    def test_auto_mute_output_defaults_on_and_enforces_mutual_exclusion_with_echo_cancel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_file = Path(tmp) / "settings.json"
+
+            # 1. Fresh install defaults: auto_mute_output=True, echo_cancel=False.
+            settings = load_settings(settings_file)
+            self.assertTrue(settings["auto_mute_output"])
+            self.assertFalse(settings["echo_cancel"])
+
+            # 2. Turning echo_cancel ON automatically turns auto_mute_output OFF and persists atomically.
+            self.assertTrue(toggle_setting(settings_file, settings, "echo_cancel"))
+            self.assertTrue(settings["echo_cancel"])
+            self.assertFalse(settings["auto_mute_output"])
+            reloaded = load_settings(settings_file)
+            self.assertTrue(reloaded["echo_cancel"])
+            self.assertFalse(reloaded["auto_mute_output"])
+
+            # 3. Turning auto_mute_output ON automatically turns echo_cancel OFF and persists atomically.
+            self.assertTrue(toggle_setting(settings_file, settings, "auto_mute_output"))
+            self.assertTrue(settings["auto_mute_output"])
+            self.assertFalse(settings["echo_cancel"])
+            reloaded = load_settings(settings_file)
+            self.assertTrue(reloaded["auto_mute_output"])
+            self.assertFalse(reloaded["echo_cancel"])
+
+            # 4. Turning auto_mute_output OFF leaves BOTH off and persists across restarts.
+            self.assertFalse(toggle_setting(settings_file, settings, "auto_mute_output"))
+            self.assertFalse(settings["auto_mute_output"])
+            self.assertFalse(settings["echo_cancel"])
+            reloaded = load_settings(settings_file)
+            self.assertFalse(reloaded["auto_mute_output"])
+            self.assertFalse(reloaded["echo_cancel"])
+
+            # 5. Hand-edited settings file with BOTH True resolves deterministically to echo_cancel=True, auto_mute_output=False.
+            settings_file.write_text(
+                json.dumps({"echo_cancel": True, "auto_mute_output": True}),
+                encoding="utf-8",
+            )
+            resolved = load_settings(settings_file)
+            self.assertTrue(resolved["echo_cancel"])
+            self.assertFalse(resolved["auto_mute_output"])
+
+            # 6. Legacy file with echo_cancel=False (no auto_mute_output key) enables default auto_mute_output=True.
+            settings_file.write_text(json.dumps({"echo_cancel": False}), encoding="utf-8")
+            legacy_off = load_settings(settings_file)
+            self.assertFalse(legacy_off["echo_cancel"])
+            self.assertTrue(legacy_off["auto_mute_output"])
 
     def test_corrupt_or_non_dict_settings_file_falls_back_to_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -80,14 +155,32 @@ class TestDictationSettings(unittest.TestCase):
                 settings_file.write_text(bad, encoding="utf-8")
                 self.assertEqual(
                     load_settings(settings_file),
-                    {"echo_cancel": False, "llm_polish": False, "streaming_dictation": True},
+                    {
+                        "echo_cancel": False,
+                        "auto_mute_output": True,
+                        "llm_polish": False,
+                        "streaming_dictation": True,
+                    },
                 )
 
             nested = Path(tmp) / "sub" / "settings.json"
-            save_settings(nested, {"echo_cancel": False, "llm_polish": True, "streaming_dictation": False})
+            save_settings(
+                nested,
+                {
+                    "echo_cancel": False,
+                    "auto_mute_output": False,
+                    "llm_polish": True,
+                    "streaming_dictation": False,
+                },
+            )
             self.assertEqual(
                 load_settings(nested),
-                {"echo_cancel": False, "llm_polish": True, "streaming_dictation": False},
+                {
+                    "echo_cancel": False,
+                    "auto_mute_output": False,
+                    "llm_polish": True,
+                    "streaming_dictation": False,
+                },
             )
 
 
