@@ -68,6 +68,10 @@ try:
 except ImportError:
     import textproc as _textproc
 try:
+    import dictation.ax_context as _ax_context
+except ImportError:
+    import ax_context as _ax_context
+try:
     import dictation.output_mute as _output_mute
 except ImportError:
     import output_mute as _output_mute
@@ -109,6 +113,13 @@ extract_corrections = _textproc.extract_corrections
 load_hotwords_file = _textproc.load_hotwords_file
 load_replacements_file = _textproc.load_replacements_file
 sanitize_hotword = _textproc.sanitize_hotword
+
+CursorContext = _ax_context.CursorContext
+capture_cursor_context = _ax_context.capture_cursor_context
+extract_ax_range = _ax_context.extract_ax_range
+is_secure_event_input_enabled = _ax_context.is_secure_event_input_enabled
+is_secure_focused_element = _ax_context.is_secure_focused_element
+should_skip_auto_learning = _ax_context.should_skip_auto_learning
 
 OutputMuteGuard = _output_mute.OutputMuteGuard
 
@@ -299,11 +310,7 @@ def ax_selected_range(el) -> tuple[int, int] | None:
     v = _ax_get(el, AX.kAXSelectedTextRangeAttribute)
     if v is None:
         return None
-    try:
-        ok, rng = AX.AXValueGetValue(v, AX.kAXValueCFRangeType, None)
-    except Exception:  # noqa: BLE001
-        return None
-    return (int(rng.location), int(rng.length)) if ok else None
+    return extract_ax_range(v, ax_module=AX)
 
 
 def ax_selected_text(el) -> str | None:
@@ -509,6 +516,7 @@ class _ASRJob:
     llm_enabled: bool
     streaming_session: StreamingDictationSession | None = None
     streaming_tail_16k: object = None
+    cursor_context: CursorContext | None = None
 
 
 class Dictation:
@@ -543,6 +551,7 @@ class Dictation:
         self.rec_id = 0
         self.edit_record: dict | None = None
         self.edit_seq = 0
+        self._cursor_context: CursorContext | None = None
         self.last_text = ""  # 最近一次识别结果，供菜单“复制上一次识别结果”使用
         self.last_pre_polish_text = ""  # 最近一次润色前原文，供菜单“复制上一次润色前原文”使用
         # Fn 键状态
@@ -612,6 +621,9 @@ class Dictation:
         rid = self.rec_id
         self.hud.show("rec", "录音中")
         log.info("开始录音（%s）sr=%s", rec.name, rec.sr)
+        self._cursor_context = None
+        if bool(self.settings.get("llm_polish")):
+            self._cursor_context = self._capture_cursor_context_safely()
         if not self.ready:
             self.coordinator.warmup()  # 边录音边加载模型
 
@@ -669,10 +681,32 @@ class Dictation:
         if self.recording and self.rec_id == rid:
             self.hud.update_live_text(text)
 
+    def _capture_cursor_context_safely(self) -> CursorContext:
+        try:
+            if is_secure_event_input_enabled():
+                log.info("光标上下文跳过：系统处于安全输入模式")
+                return CursorContext(is_secure_field=True, skipped_reason="secure_event_input")
+            ax_enable_for_frontmost_app()
+            ctx = capture_cursor_context(logger=log)
+            if not ctx.is_secure_field and not ctx.is_empty:
+                log.info(
+                    "已采集光标上下文（用时 %.1fms，标题=%d字，前文=%d字，选中=%d字，后文=%d字）",
+                    ctx.elapsed_ms,
+                    len(ctx.window_title),
+                    len(ctx.before_cursor),
+                    len(ctx.selected_text),
+                    len(ctx.after_cursor),
+                )
+            return ctx
+        except Exception:  # noqa: BLE001
+            log.exception("采集光标上下文失败，已静默降级")
+            return CursorContext(skipped_reason="ax_error")
+
     def stop_recording(self) -> None:
         self.recording = False
         rec, self.recorder = self.recorder, None
         session, self.stream_session = self.stream_session, None
+        captured_ctx, self._cursor_context = self._cursor_context, None
         tail_audio = np.zeros(0, dtype=np.float32)
         tail_sr = 16000
         try:
@@ -702,6 +736,15 @@ class Dictation:
         self.pending += 1
         app_name = frontmost_app_name()
         llm_enabled = bool(self.settings.get("llm_polish"))
+        cursor_ctx: CursorContext | None = None
+        if llm_enabled:
+            if is_secure_focused_element():
+                log.info("结束录音时焦点为密码框/安全输入框，不发送光标上下文")
+                cursor_ctx = CursorContext(is_secure_field=True, skipped_reason="secure_focus_on_stop")
+            elif captured_ctx is not None:
+                cursor_ctx = captured_ctx
+            else:
+                cursor_ctx = self._capture_cursor_context_safely()
         self.hud.show("busy", "识别中…" if self.ready else "加载模型并识别…")
         job = _ASRJob(
             audio=audio,
@@ -710,6 +753,7 @@ class Dictation:
             llm_enabled=llm_enabled,
             streaming_session=session,
             streaming_tail_16k=tail_16k,
+            cursor_context=cursor_ctx,
         )
         fut = self.coordinator.submit(
             lambda model_obj, _job=job: self._run_dictation_job(model_obj, _job),
@@ -821,6 +865,7 @@ class Dictation:
             replacements=load_replacements(),
             llm_enabled=job.llm_enabled,
             app_name=job.app_name,
+            cursor_context=job.cursor_context,
             logger=log,
         )
         return outcome
@@ -1013,8 +1058,19 @@ class Dictation:
         bundle = frontmost_bundle_id()
         if bundle in NO_LEARN_APPS:
             return
+        if is_secure_event_input_enabled():
+            log.info("系统处于安全输入模式，跳过自动学习回读")
+            return
         ax_enable_for_frontmost_app()
         el = ax_focused_element()
+        skip, reason = should_skip_auto_learning(
+            bundle_id=bundle,
+            no_learn_apps=NO_LEARN_APPS,
+            element=el,
+        )
+        if skip:
+            log.info("当前焦点为密码框/受保护输入（%s），跳过自动学习回读", reason)
+            return
         after = ax_text(el)
         if after is None or len(after) > 200_000:
             log.info("%s 的输入框不支持读取内容，本次不参与自动学习", bundle)
@@ -1045,6 +1101,9 @@ class Dictation:
         if rec is None or (only_id is not None and rec["id"] != only_id):
             return
         self.edit_record = None
+        if is_secure_focused_element(rec["el"]):
+            log.info("输入框当前处于安全输入状态，跳过自动学习回读")
+            return
         now = ax_text(rec["el"])
         if now is None:
             return
@@ -1068,8 +1127,14 @@ class Dictation:
 
     # ---- Fn+Shift：选中文字加入热词
     def add_selected_hotword(self) -> None:
+        if is_secure_event_input_enabled():
+            log.info("系统处于安全输入模式，跳过选中加入热词")
+            return
         try:
             el = ax_focused_element()
+            if el is not None and is_secure_focused_element(el):
+                log.info("当前焦点为密码框，跳过选中加入热词")
+                return
             sel = ax_selected_text(el)
         except Exception:  # noqa: BLE001
             log.exception("读取选中文字失败，改用复制")

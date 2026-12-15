@@ -1415,5 +1415,138 @@ class TestDictationChineseNumberNormalization(unittest.TestCase):
             self.assertIn("十分顺利", seen_user_prompts[0])
 
 
+class TestDictationCursorContextForwarding(unittest.TestCase):
+    def tearDown(self) -> None:
+        from dictation.postprocess import close_dictation_llm_client
+
+        close_dictation_llm_client()
+
+    def test_postprocess_utterance_forwards_cursor_and_screen_context_in_xml(self) -> None:
+        import xml.etree.ElementTree as ET
+        from dictation.ax_context import CursorContext
+
+        seen_prompts: list[str] = []
+
+        def make_client(cfg: LLMConfig) -> OpenAICompatibleClient:
+            def fake_post(_u, _h, body, _t):
+                seen_prompts.append(str(body["messages"][1]["content"]))
+                return {"choices": [{"message": {"content": '{"text": "请帮我把 PyTorch 脚本跑一下。"}'}}]}
+
+            return OpenAICompatibleClient(cfg, http_post=fake_post)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "llm.json"
+            cfg_file.write_text(
+                json.dumps({"base_url": "https://api.example.com/v1", "api_key": "k", "model": "m"}),
+                encoding="utf-8",
+            )
+            ctx = CursorContext(
+                window_title="train.py — Cursor",
+                before_cursor="模型刚训练完，",
+                selected_text="旧脚本",
+                after_cursor="，然后导出权重。",
+            )
+            res = postprocess_utterance(
+                "嗯，请帮我把派托奇脚本跑一下",
+                hotwords=["PyTorch"],
+                llm_enabled=True,
+                app_name="Cursor",
+                cursor_context=ctx,
+                screen_text="Epoch 5 loss=0.12",
+                config_path=cfg_file,
+                env={},
+                client_factory=make_client,
+            )
+            self.assertTrue(res.used_llm)
+            self.assertEqual(res.final_text, "请帮我把 PyTorch 脚本跑一下。")
+            root = ET.fromstring(f"<root>{seen_prompts[-1]}</root>")
+            ctx_el = root.find("context")
+            assert ctx_el is not None
+            self.assertEqual(ctx_el.findtext("app"), "Cursor")
+            self.assertEqual(ctx_el.findtext("window_title"), "train.py — Cursor")
+            self.assertEqual(ctx_el.findtext("hotwords"), "PyTorch")
+            self.assertEqual(ctx_el.findtext("before_cursor"), "模型刚训练完，")
+            self.assertEqual(ctx_el.findtext("selected_text"), "旧脚本")
+            self.assertEqual(ctx_el.findtext("after_cursor"), "，然后导出权重。")
+            self.assertEqual(ctx_el.findtext("screen_context"), "Epoch 5 loss=0.12")
+            self.assertEqual(root.findtext("dictation"), "请帮我把派托奇脚本跑一下")
+
+            # Also supports direct keyword arguments without CursorContext object.
+            res2 = postprocess_utterance(
+                "继续测试直接关键字参数传入",
+                llm_enabled=True,
+                window_title="notes.md",
+                before_cursor="前面一段话",
+                after_cursor="后面一段话",
+                selected_text="选中段",
+                config_path=cfg_file,
+                env={},
+                client_factory=make_client,
+            )
+            self.assertTrue(res2.used_llm)
+            root2 = ET.fromstring(f"<root>{seen_prompts[-1]}</root>")
+            ctx_el2 = root2.find("context")
+            assert ctx_el2 is not None
+            self.assertEqual(ctx_el2.findtext("window_title"), "notes.md")
+            self.assertEqual(ctx_el2.findtext("before_cursor"), "前面一段话")
+            self.assertEqual(ctx_el2.findtext("selected_text"), "选中段")
+            self.assertEqual(ctx_el2.findtext("after_cursor"), "后面一段话")
+
+    def test_postprocess_utterance_withholds_all_cursor_and_screen_context_for_secure_field(self) -> None:
+        import xml.etree.ElementTree as ET
+        from dictation.ax_context import CursorContext
+
+        seen_prompts: list[str] = []
+
+        def make_client(cfg: LLMConfig) -> OpenAICompatibleClient:
+            def fake_post(_u, _h, body, _t):
+                seen_prompts.append(str(body["messages"][1]["content"]))
+                return {"choices": [{"message": {"content": '{"text": "帮我填一下这个表单"}'}}]}
+
+            return OpenAICompatibleClient(cfg, http_post=fake_post)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "llm.json"
+            cfg_file.write_text(
+                json.dumps({"base_url": "https://api.example.com/v1", "api_key": "k", "model": "m"}),
+                encoding="utf-8",
+            )
+            secure_ctx = CursorContext(
+                window_title="1Password Login",
+                before_cursor="super-secret-before",
+                after_cursor="super-secret-after",
+                selected_text="super-secret-sel",
+                is_secure_field=True,
+                skipped_reason="secure_text_field",
+            )
+            res = postprocess_utterance(
+                "帮我填一下这个表单",
+                llm_enabled=True,
+                app_name="Safari",
+                before_cursor="should-also-be-stripped",
+                screen_text="secret-screen-text",
+                cursor_context=secure_ctx,
+                config_path=cfg_file,
+                env={},
+                client_factory=make_client,
+            )
+            self.assertTrue(res.used_llm)
+            prompt = seen_prompts[-1]
+            for forbidden in (
+                "1Password Login",
+                "super-secret",
+                "should-also-be-stripped",
+                "secret-screen-text",
+                "<window_title>",
+                "<before_cursor>",
+                "<after_cursor>",
+                "<selected_text>",
+                "<screen_context>",
+            ):
+                self.assertNotIn(forbidden, prompt)
+            root = ET.fromstring(f"<root>{prompt}</root>")
+            self.assertEqual(root.findtext("dictation"), "帮我填一下这个表单")
+
+
 if __name__ == "__main__":
     unittest.main()

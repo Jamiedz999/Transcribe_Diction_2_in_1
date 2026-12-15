@@ -200,6 +200,12 @@ def postprocess_utterance(
     replacements: Sequence[tuple[str, str]] = (),
     llm_enabled: bool = False,
     app_name: str | None = None,
+    window_title: str | None = None,
+    before_cursor: str | None = None,
+    after_cursor: str | None = None,
+    selected_text: str | None = None,
+    screen_text: str | None = None,
+    cursor_context: object | None = None,
     config_path: Path | None = None,
     env: Mapping[str, str] | None = None,
     client_factory: Callable[[LLMConfig], OpenAICompatibleClient] | None = None,
@@ -249,6 +255,37 @@ def postprocess_utterance(
             skipped_reason="too_short",
         )
 
+    is_secure_field = bool(getattr(cursor_context, "is_secure_field", False)) if cursor_context is not None else False
+    if is_secure_field:
+        active_logger.info("密码框安全保护：本次云端润色不附带光标或屏幕上下文")
+        eff_window_title = None
+        eff_before = None
+        eff_after = None
+        eff_selected = None
+        eff_screen = None
+    else:
+        eff_window_title = (
+            window_title
+            if window_title is not None
+            else (getattr(cursor_context, "window_title", None) if cursor_context is not None else None)
+        )
+        eff_before = (
+            before_cursor
+            if before_cursor is not None
+            else (getattr(cursor_context, "before_cursor", None) if cursor_context is not None else None)
+        )
+        eff_after = (
+            after_cursor
+            if after_cursor is not None
+            else (getattr(cursor_context, "after_cursor", None) if cursor_context is not None else None)
+        )
+        eff_selected = (
+            selected_text
+            if selected_text is not None
+            else (getattr(cursor_context, "selected_text", None) if cursor_context is not None else None)
+        )
+        eff_screen = screen_text
+
     t0 = time.monotonic()
     try:
         try:
@@ -262,6 +299,11 @@ def postprocess_utterance(
             client,
             hotwords=hotwords,
             app_name=app_name,
+            window_title=eff_window_title,
+            before_cursor=eff_before,
+            after_cursor=eff_after,
+            selected_text=eff_selected,
+            screen_text=eff_screen,
         )
     except Exception as exc:  # noqa: BLE001
         elapsed = time.monotonic() - t0
