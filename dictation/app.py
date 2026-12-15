@@ -80,6 +80,10 @@ try:
 except ImportError:
     import streaming as _streaming
 try:
+    import dictation.vad_guard as _vad_guard
+except ImportError:
+    import vad_guard as _vad_guard
+try:
     import core.asr_server as _asr_server
 except ImportError:
     import asr_server as _asr_server
@@ -120,6 +124,10 @@ compute_hud_width = _streaming.compute_hud_width
 format_hud_caption = _streaming.format_hud_caption
 load_mlx_streaming_runtime = _streaming.load_mlx_streaming_runtime
 should_start_streaming = _streaming.should_start_streaming
+
+DictationVadGuard = _vad_guard.DictationVadGuard
+INTERCEPT_SKIP_REASONS = _vad_guard.INTERCEPT_SKIP_REASONS
+NO_SPEECH_HUD_HINT = _vad_guard.NO_SPEECH_HUD_HINT
 
 ASRJobCoordinator = _asr_server.ASRJobCoordinator
 DEFAULT_SERVER_PORT = _asr_server.DEFAULT_SERVER_PORT
@@ -519,6 +527,7 @@ class Dictation:
         self.pending = 0  # 正在排队/识别的任务数
         self.settings = load_settings()
         self.output_mute = OutputMuteGuard(logger=log)
+        self.vad_guard = DictationVadGuard(logger=log)
         self.recorder = None
         self.stream_session: StreamingDictationSession | None = None
         self._stream_cursor = 0
@@ -706,15 +715,18 @@ class Dictation:
         def _on_done(done_fut) -> None:
             text = ""
             pre_polish = ""
+            empty_hint = "没有识别到内容"
             try:
                 outcome = done_fut.result()
                 if outcome is not None:
                     text = outcome.final_text
                     pre_polish = outcome.cleaned_text or outcome.raw_text
+                    if not text and getattr(outcome, "skipped_reason", None) in INTERCEPT_SKIP_REASONS:
+                        empty_hint = NO_SPEECH_HUD_HINT
             except Exception:  # noqa: BLE001
                 log.exception("识别失败")
-                AppHelper.callAfter(self.hud.flash, "识别失败")
-            AppHelper.callAfter(self.on_result, text, pre_polish)
+                empty_hint = "识别失败"
+            AppHelper.callAfter(self.on_result, text, pre_polish, empty_hint)
 
         fut.add_done_callback(_on_done)
 
@@ -766,27 +778,32 @@ class Dictation:
 
         hotwords_list = load_hotwords_file(HOTWORDS_FILE)
         context_str = " ".join(hotwords_list)
-        audio_dur = len(job.audio) / job.sr if job.sr else 0.0
 
-        def _batch_transcribe(m) -> str:
-            result = transcribe((job.audio, job.sr), model=m, context=context_str)
+        def _batch_transcribe(audio_arr, audio_sr: int, ctx: str) -> str:
+            result = transcribe((audio_arr, audio_sr), model=model_obj, context=ctx)
             return (result.text or "").strip()
 
-        if job.streaming_session is not None:
-            fin = job.streaming_session.finalize_on_worker(
-                model_obj,
-                job.streaming_tail_16k,
-                batch_transcribe=_batch_transcribe,
-                audio_duration_sec=audio_dur,
+        guarded = self.vad_guard.transcribe_with_guards(
+            job.audio,
+            job.sr,
+            batch_transcribe=_batch_transcribe,
+            hotwords=hotwords_list,
+            context_str=context_str,
+            streaming_session=job.streaming_session,
+            streaming_tail_16k=job.streaming_tail_16k,
+            model_obj=model_obj,
+        )
+        if guarded.intercepted:
+            return _postprocess.PostprocessResult(
+                raw_text="",
+                cleaned_text="",
+                final_text="",
+                used_llm=False,
+                skipped_reason=guarded.intercept_reason or "no_speech",
             )
-            raw = fin.raw_text
-        else:
-            t = time.time()
-            raw = _batch_transcribe(model_obj)
-            log.info("识别 %.2fs 音频用时 %.2fs", audio_dur, time.time() - t)
 
         outcome = postprocess_utterance(
-            raw,
+            guarded.raw_text,
             hotwords=hotwords_list,
             replacements=load_replacements(),
             llm_enabled=job.llm_enabled,
@@ -940,13 +957,18 @@ class Dictation:
         except Exception:  # noqa: BLE001
             log.exception("关闭大模型校对连接出错")
 
-    def on_result(self, text: str, raw_before_polish: str = "") -> None:
+    def on_result(
+        self,
+        text: str,
+        raw_before_polish: str = "",
+        empty_hint: str = "没有识别到内容",
+    ) -> None:
         self.pending -= 1
         if not self.recording and self.pending == 0:
             self.hud.hide()
         if not text:
-            if not self.recording:
-                self.hud.flash("没有识别到内容")
+            if not self.recording and empty_hint:
+                self.hud.flash(empty_hint)
             return
         self.last_text = text
         self.last_pre_polish_text = raw_before_polish or text
