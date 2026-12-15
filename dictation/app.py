@@ -72,6 +72,10 @@ try:
 except ImportError:
     import postprocess as _postprocess
 try:
+    import dictation.audio_prep as _audio_prep
+except ImportError:
+    import audio_prep as _audio_prep
+try:
     import dictation.streaming as _streaming
 except ImportError:
     import streaming as _streaming
@@ -750,7 +754,16 @@ class Dictation:
         audio_dur = len(job.audio) / job.sr if job.sr else 0.0
 
         def _batch_transcribe(m) -> str:
-            result = transcribe((job.audio, job.sr), model=m, context=context_str)
+            prepared = _audio_prep.prepare_batch_audio(job.audio, job.sr)
+            if prepared.loudness is not None and prepared.loudness.applied:
+                log.info(
+                    "远场响度温和拉升 +%.1fdB（RMS %.4f -> %.4f%s）",
+                    prepared.loudness.gain_db,
+                    prepared.loudness.rms_before,
+                    prepared.loudness.rms_after,
+                    "，已峰值限幅" if prepared.loudness.peak_limited else "",
+                )
+            result = transcribe((prepared.audio, prepared.sample_rate), model=m, context=context_str)
             return (result.text or "").strip()
 
         if job.streaming_session is not None:
