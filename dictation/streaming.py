@@ -268,6 +268,7 @@ class StreamingDictationSession:
         coordinator: Any,
         model_id: str,
         context: str = "",
+        context_provider: Callable[[], str] | None = None,
         runtime: StreamingRuntime | None = None,
         runtime_provider: Callable[[], StreamingRuntime | None] | None = None,
         chunk_size_sec: float = DEFAULT_STREAM_CHUNK_SEC,
@@ -279,6 +280,7 @@ class StreamingDictationSession:
         self._coordinator = coordinator
         self._model_id = model_id
         self._context = context or ""
+        self._context_provider = context_provider
         self._runtime = runtime
         self._runtime_provider = runtime_provider
         self._chunk_size_sec = float(chunk_size_sec)
@@ -344,9 +346,17 @@ class StreamingDictationSession:
         return resolved
 
     def _init_state_on_worker(self, runtime: StreamingRuntime) -> Any:
+        effective_context = self._context
+        if self._context_provider is not None:
+            try:
+                provided = self._context_provider()
+                if isinstance(provided, str):
+                    effective_context = provided
+            except Exception as exc:  # noqa: BLE001
+                self._logger.warning("获取动态流式热词上下文失败，沿用静态热词上下文（%s）", exc)
         kwargs: dict[str, Any] = {
             "model": self._model_id,
-            "context": self._context,
+            "context": effective_context,
             "chunk_size_sec": self._chunk_size_sec,
             "max_context_sec": self._max_context_sec,
             "sample_rate": STREAMING_SAMPLE_RATE,

@@ -80,6 +80,10 @@ try:
 except ImportError:
     import postprocess as _postprocess
 try:
+    import dictation.screen_ocr as _screen_ocr
+except ImportError:
+    import screen_ocr as _screen_ocr
+try:
     import dictation.audio_prep as _audio_prep
 except ImportError:
     import audio_prep as _audio_prep
@@ -131,6 +135,15 @@ deliver_text = _postprocess.deliver_text
 ensure_llm_config_file = _postprocess.ensure_llm_config_file
 postprocess_utterance = _postprocess.postprocess_utterance
 set_active_llm_profile = _postprocess.set_active_llm_profile
+
+DEFAULT_OCR_COLLECT_WAIT_SEC = _screen_ocr.DEFAULT_COLLECT_WAIT_SEC
+SCREEN_RECORDING_HUD_HINT = _screen_ocr.SCREEN_RECORDING_HUD_HINT
+ScreenOcrJob = _screen_ocr.ScreenOcrJob
+has_screen_capture_permission = _screen_ocr.has_screen_capture_permission
+is_sensitive_screen_target = _screen_ocr.is_sensitive_screen_target
+merge_static_and_dynamic_hotwords = _screen_ocr.merge_static_and_dynamic_hotwords
+request_screen_capture_permission = _screen_ocr.request_screen_capture_permission
+start_screen_ocr_async = _screen_ocr.start_screen_ocr_async
 
 DEFAULT_STREAM_POLL_SEC = _streaming.DEFAULT_STREAM_POLL_SEC
 StreamingDictationSession = _streaming.StreamingDictationSession
@@ -517,6 +530,7 @@ class _ASRJob:
     streaming_session: StreamingDictationSession | None = None
     streaming_tail_16k: object = None
     cursor_context: CursorContext | None = None
+    screen_ocr_job: ScreenOcrJob | None = None
 
 
 class Dictation:
@@ -552,6 +566,7 @@ class Dictation:
         self.edit_record: dict | None = None
         self.edit_seq = 0
         self._cursor_context: CursorContext | None = None
+        self._screen_ocr_job: ScreenOcrJob | None = None
         self.last_text = ""  # 最近一次识别结果，供菜单“复制上一次识别结果”使用
         self.last_pre_polish_text = ""  # 最近一次润色前原文，供菜单“复制上一次润色前原文”使用
         # Fn 键状态
@@ -622,8 +637,11 @@ class Dictation:
         self.hud.show("rec", "录音中")
         log.info("开始录音（%s）sr=%s", rec.name, rec.sr)
         self._cursor_context = None
+        self._screen_ocr_job = None
         if bool(self.settings.get("llm_polish")):
             self._cursor_context = self._capture_cursor_context_safely()
+        if bool(self.settings.get("screen_ocr")):
+            self._screen_ocr_job = self._start_screen_ocr_safely(self._cursor_context)
         if not self.ready:
             self.coordinator.warmup()  # 边录音边加载模型
 
@@ -631,7 +649,22 @@ class Dictation:
         self.stream_session = None
         streaming_enabled = bool(self.settings.get("streaming_dictation", True))
         if should_start_streaming(streaming_enabled, rec):
-            hotwords_ctx = " ".join(load_hotwords_file(HOTWORDS_FILE))
+            static_hotwords = load_hotwords_file(HOTWORDS_FILE)
+            hotwords_ctx = " ".join(static_hotwords)
+            ocr_job = self._screen_ocr_job
+            context_provider = None
+            if ocr_job is not None:
+                def _stream_context_provider(
+                    _base: list[str] = static_hotwords,
+                    _base_ctx: str = hotwords_ctx,
+                    _job: ScreenOcrJob = ocr_job,
+                ) -> str:
+                    res = _job.peek()
+                    if res is None or not res.dynamic_hotwords:
+                        return _base_ctx
+                    return " ".join(merge_static_and_dynamic_hotwords(_base, res.dynamic_hotwords))
+
+                context_provider = _stream_context_provider
             with self._stream_runtime_lock:
                 runtime_loaded = self._stream_runtime_loaded
                 runtime = self._stream_runtime
@@ -639,6 +672,7 @@ class Dictation:
                 coordinator=self.coordinator,
                 model_id=MODEL,
                 context=hotwords_ctx,
+                context_provider=context_provider,
                 runtime=runtime,
                 runtime_provider=None if runtime_loaded else self._resolve_streaming_runtime_on_worker,
                 on_partial=lambda text, _rid=rid: AppHelper.callAfter(self._on_streaming_partial, _rid, text),
@@ -702,11 +736,35 @@ class Dictation:
             log.exception("采集光标上下文失败，已静默降级")
             return CursorContext(skipped_reason="ax_error")
 
+    def _start_screen_ocr_safely(self, cursor_ctx: CursorContext | None) -> ScreenOcrJob | None:
+        try:
+            if cursor_ctx is not None:
+                is_secure = bool(cursor_ctx.is_secure_field) or is_secure_event_input_enabled()
+                window_title = cursor_ctx.window_title
+                selected_text = cursor_ctx.selected_text
+            else:
+                is_secure = is_secure_focused_element()
+                window_title = ""
+                selected_text = ""
+            return start_screen_ocr_async(
+                bundle_id=frontmost_bundle_id(),
+                window_title=window_title,
+                selected_text=selected_text,
+                is_secure_field=is_secure,
+                own_pid=os.getpid(),
+                secure_input_check=is_secure_event_input_enabled,
+                logger=log,
+            )
+        except Exception:  # noqa: BLE001
+            log.exception("启动后台看屏取词失败，已静默降级")
+            return None
+
     def stop_recording(self) -> None:
         self.recording = False
         rec, self.recorder = self.recorder, None
         session, self.stream_session = self.stream_session, None
         captured_ctx, self._cursor_context = self._cursor_context, None
+        screen_ocr_job, self._screen_ocr_job = self._screen_ocr_job, None
         tail_audio = np.zeros(0, dtype=np.float32)
         tail_sr = 16000
         try:
@@ -737,14 +795,24 @@ class Dictation:
         app_name = frontmost_app_name()
         llm_enabled = bool(self.settings.get("llm_polish"))
         cursor_ctx: CursorContext | None = None
-        if llm_enabled:
-            if is_secure_focused_element():
+        secure_on_stop = is_secure_focused_element() if (llm_enabled or screen_ocr_job is not None) else False
+        if secure_on_stop:
+            if screen_ocr_job is not None:
+                log.info("结束录音时焦点为密码框/安全输入框，放弃本次看屏上下文")
+                screen_ocr_job = None
+            if llm_enabled:
                 log.info("结束录音时焦点为密码框/安全输入框，不发送光标上下文")
                 cursor_ctx = CursorContext(is_secure_field=True, skipped_reason="secure_focus_on_stop")
-            elif captured_ctx is not None:
+        elif llm_enabled:
+            if captured_ctx is not None:
                 cursor_ctx = captured_ctx
             else:
                 cursor_ctx = self._capture_cursor_context_safely()
+            if cursor_ctx is not None and cursor_ctx.is_secure_field:
+                screen_ocr_job = None
+        if screen_ocr_job is not None and is_sensitive_screen_target(bundle_id=frontmost_bundle_id()):
+            log.info("结束录音时前台为敏感应用，放弃本次看屏上下文")
+            screen_ocr_job = None
         self.hud.show("busy", "识别中…" if self.ready else "加载模型并识别…")
         job = _ASRJob(
             audio=audio,
@@ -754,6 +822,7 @@ class Dictation:
             streaming_session=session,
             streaming_tail_16k=tail_16k,
             cursor_context=cursor_ctx,
+            screen_ocr_job=screen_ocr_job,
         )
         fut = self.coordinator.submit(
             lambda model_obj, _job=job: self._run_dictation_job(model_obj, _job),
@@ -824,8 +893,20 @@ class Dictation:
     def _run_dictation_job(self, model_obj, job: _ASRJob) -> _postprocess.PostprocessResult:
         from mlx_qwen3_asr import transcribe
 
-        hotwords_list = load_hotwords_file(HOTWORDS_FILE)
+        static_hotwords = load_hotwords_file(HOTWORDS_FILE)
+        screen_res = None
+        if job.screen_ocr_job is not None:
+            is_secure_job = bool(job.cursor_context is not None and job.cursor_context.is_secure_field)
+            if not is_secure_job:
+                try:
+                    screen_res = job.screen_ocr_job.collect(timeout_sec=DEFAULT_OCR_COLLECT_WAIT_SEC)
+                except Exception:  # noqa: BLE001
+                    log.exception("获取看屏取词结果失败，已忽略")
+                    screen_res = None
+        dynamic_hotwords = screen_res.dynamic_hotwords if screen_res is not None else ()
+        hotwords_list = merge_static_and_dynamic_hotwords(static_hotwords, dynamic_hotwords)
         context_str = " ".join(hotwords_list)
+        screen_text = screen_res.screen_text if (screen_res is not None and screen_res.screen_text) else None
 
         def _batch_transcribe(audio_arr, audio_sr: int, ctx: str) -> str:
             prepared = _audio_prep.prepare_batch_audio(audio_arr, audio_sr)
@@ -866,6 +947,7 @@ class Dictation:
             llm_enabled=job.llm_enabled,
             app_name=job.app_name,
             cursor_context=job.cursor_context,
+            screen_text=screen_text,
             logger=log,
         )
         return outcome
@@ -998,6 +1080,7 @@ class Dictation:
         except Exception:  # noqa: BLE001
             log.exception("恢复系统输出静音状态出错")
         session, self.stream_session = self.stream_session, None
+        self._screen_ocr_job = None
         if session is not None:
             session.abort()
         server, self.server = self.server, None
@@ -1408,6 +1491,15 @@ class MenuController(NSObject):
         sender.setState_(1 if on else 0)
         log.info("流式实时识别：%s", "开" if on else "关")
 
+    def toggleScreenOcr_(self, sender) -> None:
+        on = _toggle_setting(SETTINGS_FILE, DICT.settings, "screen_ocr")
+        sender.setState_(1 if on else 0)
+        log.info("看屏取词（实验）：%s", "开" if on else "关")
+        if on and not has_screen_capture_permission():
+            log.info("已开启看屏取词，但缺少「屏幕录制」权限，发起一次系统授权请求并提示用户")
+            request_screen_capture_permission()
+            DICT.hud.flash(SCREEN_RECORDING_HUD_HINT, 4.0, mode="info")
+
     def _copy_and_flash(self, text: str, label: str) -> None:
         if text:
             copy_text(text)
@@ -1545,6 +1637,12 @@ def main() -> None:
     stream_item.setTarget_(controller)
     stream_item.setState_(1 if DICT.settings.get("streaming_dictation", True) else 0)
     menu.addItem_(stream_item)
+    screen_ocr_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+        "看屏取词（实验）", "toggleScreenOcr:", ""
+    )
+    screen_ocr_item.setTarget_(controller)
+    screen_ocr_item.setState_(1 if DICT.settings.get("screen_ocr", False) else 0)
+    menu.addItem_(screen_ocr_item)
     menu.addItem_(NSMenuItem.separatorItem())
     for title, action in (
         ("复制上一次识别结果", "copyLast:"),
@@ -1571,10 +1669,11 @@ def main() -> None:
     if not Quartz.CGPreflightPostEventAccess():
         Quartz.CGRequestPostEventAccess()
     log.info(
-        "权限：输入监控=%s 辅助功能=%s 读输入框=%s",
+        "权限：输入监控=%s 辅助功能=%s 读输入框=%s 屏幕录制=%s",
         Quartz.CGPreflightListenEventAccess(),
         Quartz.CGPreflightPostEventAccess(),
         bool(AX.AXIsProcessTrusted()),
+        has_screen_capture_permission(),
     )
 
     DICT.install_tap()

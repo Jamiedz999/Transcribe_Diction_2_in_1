@@ -43,11 +43,13 @@ class TestDictationSettings(unittest.TestCase):
                     "auto_mute_output": True,
                     "llm_polish": False,
                     "streaming_dictation": True,
+                    "screen_ocr": False,
                 },
             )
             self.assertFalse(DEFAULT_SETTINGS["llm_polish"])
             self.assertTrue(DEFAULT_SETTINGS["streaming_dictation"])
             self.assertTrue(DEFAULT_SETTINGS["auto_mute_output"])
+            self.assertFalse(DEFAULT_SETTINGS["screen_ocr"])
 
             # Existing legacy settings file with only echo_cancel=True keeps echo_cancel
             # and disables auto_mute_output deterministically so existing users aren't unexpectedly muted.
@@ -60,6 +62,7 @@ class TestDictationSettings(unittest.TestCase):
                     "auto_mute_output": False,
                     "llm_polish": False,
                     "streaming_dictation": True,
+                    "screen_ocr": False,
                 },
             )
 
@@ -73,6 +76,7 @@ class TestDictationSettings(unittest.TestCase):
                     "auto_mute_output": False,
                     "llm_polish": True,
                     "streaming_dictation": True,
+                    "screen_ocr": False,
                 },
             )
 
@@ -85,6 +89,7 @@ class TestDictationSettings(unittest.TestCase):
                     "auto_mute_output": False,
                     "llm_polish": True,
                     "streaming_dictation": False,
+                    "screen_ocr": False,
                 },
             )
 
@@ -97,8 +102,15 @@ class TestDictationSettings(unittest.TestCase):
                     "auto_mute_output": False,
                     "llm_polish": False,
                     "streaming_dictation": False,
+                    "screen_ocr": False,
                 },
             )
+
+            # Toggling screen_ocr on and off persists across restarts.
+            self.assertTrue(toggle_setting(settings_file, legacy, "screen_ocr"))
+            self.assertTrue(load_settings(settings_file)["screen_ocr"])
+            self.assertFalse(toggle_setting(settings_file, legacy, "screen_ocr"))
+            self.assertFalse(load_settings(settings_file)["screen_ocr"])
 
     def test_auto_mute_output_defaults_on_and_enforces_mutual_exclusion_with_echo_cancel(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -160,6 +172,7 @@ class TestDictationSettings(unittest.TestCase):
                         "auto_mute_output": True,
                         "llm_polish": False,
                         "streaming_dictation": True,
+                        "screen_ocr": False,
                     },
                 )
 
@@ -171,6 +184,7 @@ class TestDictationSettings(unittest.TestCase):
                     "auto_mute_output": False,
                     "llm_polish": True,
                     "streaming_dictation": False,
+                    "screen_ocr": True,
                 },
             )
             self.assertEqual(
@@ -180,6 +194,7 @@ class TestDictationSettings(unittest.TestCase):
                     "auto_mute_output": False,
                     "llm_polish": True,
                     "streaming_dictation": False,
+                    "screen_ocr": True,
                 },
             )
 
