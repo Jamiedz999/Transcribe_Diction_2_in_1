@@ -8,6 +8,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import threading
 import time
 import unicodedata
@@ -43,6 +44,19 @@ DEFAULT_SETTINGS: dict[str, bool] = {
     "streaming_dictation": True,
 }
 DEFAULT_LLM_MIN_CHARS = 6
+_SELF_CORRECTION_CUE_RE = re.compile(
+    r"(?:"
+    r"不对|不是|说错了|错了|重说|改成|换成|改|准确来说|确切地说|或者说"
+    r"|(?:^|[，,。、；;\s])不(?:[，,。、；;\s]|$)"
+    r"|\b(?:i\s+mean|wait\s+no|actually|sorry)\b"
+    r"|(?:^|[\s,，。、])no(?:\s*[,，]|\s+)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _has_self_correction_cue(text: str) -> bool:
+    return bool(_SELF_CORRECTION_CUE_RE.search(text))
 
 _CLIENT_CACHE_LOCK = threading.Lock()
 _cached_client_key: tuple[LLMConfig, object] | None = None
@@ -213,7 +227,7 @@ def postprocess_utterance(
         )
 
     effective_len = _effective_char_count(cleaned)
-    if effective_len < DEFAULT_LLM_MIN_CHARS:
+    if effective_len < DEFAULT_LLM_MIN_CHARS and not _has_self_correction_cue(cleaned):
         active_logger.info("大模型校对跳过（短句 %d 字 < %d）", effective_len, DEFAULT_LLM_MIN_CHARS)
         return PostprocessResult(
             raw_text=raw,

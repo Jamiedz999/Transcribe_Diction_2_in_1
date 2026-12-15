@@ -63,9 +63,9 @@ qwen-transcribe ~/Downloads/recording.mp3 \
 
 该选项调用 `mlx-qwen3-asr` 的 pyannote 路径，需要另装 `mlx-qwen3-asr[diarize]` 并配置 Hugging Face 访问令牌；可运行 `mlx-qwen3-asr --doctor` 检查环境。
 
-## 可选大模型校订（API 并发 / Codex）
+## 转录校订（默认本机 Codex / 可选 Claude Code 或 API）
 
-默认不开启校订；显式添加 `--polish api` 或 `--polish codex` 后启用：
+默认自动尝试调用本机 `codex` 对转写结果执行转录校订（修正错字标点并对模糊片段做上下文推测还原），成功后直接输出最终版 `.txt`（带 `--timestamps` 时同步更新 `.srt`）；若本机未安装或调用失败，则打印提示并优雅保留原始转写稿，不中断流程。也可通过 `--polish claude`、`--polish api` 或 `--no-polish` 切换：
 
 ```bash
 # 方式 1：直连 OpenAI 兼容 API（支持 Gemini AI Studio / DeepSeek / OpenAI / 本地模型）
@@ -75,7 +75,7 @@ qwen-transcribe ~/Downloads/recording.mp3 \
   --api-key "$LLM_API_KEY" \
   --api-model "gemini-2.5-flash-lite"
 
-# 带时间轴模式同样支持校订（输出 .reviewed.srt / .reviewed.txt / .reviewed.changes.json）
+# 带时间轴模式同样支持校订（直接输出校订后的 .srt / .txt）
 qwen-transcribe ~/Downloads/recording.mp3 --timestamps --polish api
 
 # 方式 2：保留原有 Codex 校订

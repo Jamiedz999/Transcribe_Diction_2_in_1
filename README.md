@@ -81,16 +81,18 @@ qwen-transcribe ~/Downloads/meeting.mp4 --local
 # 如需忽略全局热词或跳过替换规则以保留原始模型文本
 qwen-transcribe ~/Downloads/recording.m4a --no-global-hotwords --no-replacements
 
-# 使用 OpenAI 兼容 API（如 Gemini / DeepSeek / OpenAI）并发校订纯文本，保留原稿并输出 .reviewed.txt / .reviewed.changes.json
+# 使用 OpenAI 兼容 API（如 Gemini / DeepSeek / OpenAI）并发校订纯文本，直接覆盖输出最终版 .txt
 qwen-transcribe ~/Downloads/meeting.mp4 --language Chinese --polish api \
   --api-base-url "https://generativelanguage.googleapis.com/v1beta/openai" \
   --api-key "$LLM_API_KEY" --api-model "gemini-2.5-flash-lite"
 
-# 带时间轴校订（单独生成 .reviewed.srt / .reviewed.txt / .reviewed.changes.json）
+# 带时间轴校订（直接输出校订后的 .srt / .txt）
 qwen-transcribe ~/Downloads/recording.m4a --timestamps --polish api
 
-# 使用 Codex 校订（不改原文，单独生成 .reviewed.txt / .reviewed.changes.json，带 --timestamps 时同步生成 .reviewed.srt）
-qwen-transcribe ~/Downloads/meeting.mp4 --language Chinese --polish codex
+# 默认自动调用本机 Codex 校订并直接输出最终版本（未安装或失败时自动打印提示并保留原始转写稿）；也可切到 Claude Code 或关闭校订
+qwen-transcribe ~/Downloads/meeting.mp4 --language Chinese
+qwen-transcribe ~/Downloads/meeting.mp4 --polish claude
+qwen-transcribe ~/Downloads/meeting.mp4 --no-polish
 
 # 切换 MOSS 后端（需另装 mlx-MOSS-Transcribe-Diarize / mtd-subtitle）
 qwen-transcribe ~/Downloads/meeting.mp4 --backend moss --context "术语1 术语2"

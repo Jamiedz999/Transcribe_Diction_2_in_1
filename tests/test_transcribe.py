@@ -33,6 +33,11 @@ def _write_executable(path: Path, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
+def _hermetic_path(bin_dir: Path) -> str:
+    """Return a PATH containing bin_dir and standard OS dirs without host codex/claude CLIs."""
+    return f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin"
+
+
 FAKE_MLX_QWEN = r"""
 import json
 import os
@@ -116,7 +121,7 @@ class TestQwenTranscribeDefaultsAndHotwords(unittest.TestCase):
         env = {
             **os.environ,
             "HOME": str(root / "home"),
-            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "PATH": _hermetic_path(bin_dir),
             "FAKE_CALL_LOG": str(call_log),
         }
         return audio, out_dir, cfg_dir, call_log, env
@@ -224,7 +229,7 @@ class TestQwenTranscribeReplacementsAndMoss(unittest.TestCase):
         env = {
             **os.environ,
             "HOME": str(root / "home"),
-            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "PATH": _hermetic_path(bin_dir),
             "FAKE_CALL_LOG": str(root / "qwen_call.json"),
             "FAKE_MOSS_LOG": str(root / "moss_call.json"),
         }
@@ -352,7 +357,7 @@ class TestQwenTranscribeReplacementsAndMoss(unittest.TestCase):
             env = {
                 **os.environ,
                 "HOME": str(root / "home"),
-                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "PATH": _hermetic_path(bin_dir),
             }
             with mock.patch.dict(os.environ, env, clear=True):
                 rc = qwen_transcribe.main([str(audio), "--output-dir", str(out_dir), "--timestamps"])
@@ -409,7 +414,7 @@ class TestProofreadingAndCrossComponentSharing(unittest.TestCase):
             env = {
                 **os.environ,
                 "HOME": str(root / "home"),
-                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "PATH": _hermetic_path(bin_dir),
                 "FAKE_CALL_LOG": str(root / "qwen_call.json"),
                 "FAKE_CODEX_PROMPT": str(codex_prompt_log),
             }
@@ -430,9 +435,10 @@ class TestProofreadingAndCrossComponentSharing(unittest.TestCase):
             prompt = codex_prompt_log.read_text(encoding="utf-8")
             self.assertIn("Claude Code, Agentic RAG, MCP", prompt)
 
-            reviewed_txt = (out_dir / "talk.reviewed.txt").read_text(encoding="utf-8")
+            reviewed_txt = (out_dir / "talk.txt").read_text(encoding="utf-8")
             self.assertIn("今天用Claude做演示。", reviewed_txt)
             self.assertNotIn("克劳德", reviewed_txt)
+            self.assertFalse((out_dir / "talk.reviewed.txt").exists())
 
     def test_shared_config_takes_effect_across_dictation_and_transcription(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -465,7 +471,7 @@ class TestProofreadingAndCrossComponentSharing(unittest.TestCase):
             env = {
                 **os.environ,
                 "HOME": str(root / "home"),
-                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "PATH": _hermetic_path(bin_dir),
                 "FAKE_CALL_LOG": str(call_log),
             }
 
@@ -624,7 +630,7 @@ class TestPolishApiMultilineResumeAndPlainText(unittest.TestCase):
         env = {
             **os.environ,
             "HOME": str(root / "home"),
-            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "PATH": _hermetic_path(bin_dir),
             "FAKE_CODEX_PROMPT": str(root / "codex_prompt.txt"),
         }
         return audio, out_dir, env
@@ -700,14 +706,11 @@ class TestPolishApiMultilineResumeAndPlainText(unittest.TestCase):
             self.assertEqual(seen_batches_run2, [[3, 4]])
             self.assertFalse(cache_file.exists())
 
-            reviewed_srt = (out_dir / "long_talk.reviewed.srt").read_text(encoding="utf-8")
+            reviewed_srt = (out_dir / "long_talk.srt").read_text(encoding="utf-8")
             self.assertIn("第一行聊Claude\n第二行讲工具", reviewed_srt)
             self.assertIn("第四句演示Agentic RAG", reviewed_srt)
-
-            changes = json.loads((out_dir / "long_talk.reviewed.changes.json").read_text(encoding="utf-8"))
-            self.assertEqual([c["id"] for c in changes], [1, 2, 3])
-            # Raw SRT still untouched.
-            self.assertIn("第一行聊克劳德\n第二行讲工具", (out_dir / "long_talk.srt").read_text(encoding="utf-8"))
+            self.assertFalse((out_dir / "long_talk.reviewed.srt").exists())
+            self.assertFalse((out_dir / "long_talk.reviewed.changes.json").exists())
 
     def test_plain_text_proofreading_works_with_no_timestamps(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -737,20 +740,13 @@ class TestPolishApiMultilineResumeAndPlainText(unittest.TestCase):
                     ])
 
             self.assertEqual(rc, 0)
-            # Raw txt & json remain untouched.
+            self.assertFalse((out_dir / "long_talk.reviewed.srt").exists())
+            self.assertFalse((out_dir / "long_talk.reviewed.txt").exists())
+            self.assertFalse((out_dir / "long_talk.reviewed.changes.json").exists())
             self.assertEqual(
                 (out_dir / "long_talk.txt").read_text(encoding="utf-8"),
-                "今天聊克劳德。它支持很多工具！还有人问 agented reg 怎么用？\n",
-            )
-            self.assertFalse((out_dir / "long_talk.reviewed.srt").exists())
-            self.assertEqual(
-                (out_dir / "long_talk.reviewed.txt").read_text(encoding="utf-8"),
                 "今天聊Claude。它支持很多工具！还有人问 Agentic RAG 怎么用？\n",
             )
-            changes = json.loads((out_dir / "long_talk.reviewed.changes.json").read_text(encoding="utf-8"))
-            self.assertEqual(len(changes), 2)
-            self.assertEqual(changes[0]["before"], "今天聊克劳德。")
-            self.assertEqual(changes[0]["after"], "今天聊Claude。")
 
     def test_codex_mode_also_handles_multiline_cues_and_no_timestamps(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -768,7 +764,7 @@ class TestPolishApiMultilineResumeAndPlainText(unittest.TestCase):
                     "codex",
                 ])
             self.assertEqual(rc_srt, 0)
-            self.assertIn("第一行聊克劳德\n第二行讲工具", (out_dir / "long_talk.reviewed.srt").read_text(encoding="utf-8"))
+            self.assertIn("第一行聊克劳德\n第二行讲工具", (out_dir / "long_talk.srt").read_text(encoding="utf-8"))
 
             out_plain = root / "out_plain"
             with mock.patch.dict(os.environ, env, clear=True):
@@ -782,8 +778,8 @@ class TestPolishApiMultilineResumeAndPlainText(unittest.TestCase):
                 ])
             self.assertEqual(rc_plain, 0)
             self.assertTrue((out_plain / "long_talk.txt").is_file())
-            self.assertTrue((out_plain / "long_talk.reviewed.txt").is_file())
-            self.assertTrue((out_plain / "long_talk.reviewed.changes.json").is_file())
+            self.assertFalse((out_plain / "long_talk.reviewed.txt").exists())
+            self.assertFalse((out_plain / "long_talk.reviewed.changes.json").exists())
             self.assertFalse((out_plain / "long_talk.json").exists())
             self.assertFalse((out_plain / "long_talk.reviewed.srt").exists())
 
@@ -813,7 +809,7 @@ class TestPolishApiMultilineResumeAndPlainText(unittest.TestCase):
             env = {
                 **os.environ,
                 "HOME": str(root / "home"),
-                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "PATH": _hermetic_path(bin_dir),
                 "FAKE_MOSS_LOG": str(root / "moss_call.json"),
             }
 
@@ -839,8 +835,9 @@ class TestPolishApiMultilineResumeAndPlainText(unittest.TestCase):
                     ])
 
             self.assertEqual(rc, 0)
-            reviewed_srt = (out_dir / "panel.moss" / "subtitle.reviewed.srt").read_text(encoding="utf-8")
+            reviewed_srt = (out_dir / "panel.moss" / "subtitle.srt").read_text(encoding="utf-8")
             self.assertIn("S1: 今天用Claude做演示。", reviewed_srt)
+            self.assertFalse((out_dir / "panel.moss" / "subtitle.reviewed.srt").exists())
 
     def test_polish_api_uses_active_profile_and_supports_one_shot_profile_flag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1001,7 +998,7 @@ class TestPolishApiMultilineResumeAndPlainText(unittest.TestCase):
             env = {
                 **os.environ,
                 "HOME": str(root / "home"),
-                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "PATH": _hermetic_path(bin_dir),
                 "FAKE_MOSS_LOG": str(root / "moss_call.json"),
             }
 
@@ -1043,7 +1040,7 @@ class TestPolishApiMultilineResumeAndPlainText(unittest.TestCase):
             self.assertEqual(rc, 0)
             # Batch 1 stayed cached; only rejected batch 2 re-ran.
             self.assertEqual(seen_rerun_ids, [[2]])
-            self.assertIn("S2:", (out_dir / "panel.moss" / "subtitle.reviewed.srt").read_text(encoding="utf-8"))
+            self.assertIn("S2:", (out_dir / "panel.moss" / "subtitle.srt").read_text(encoding="utf-8"))
 
 
 FAKE_VAD_PYTHON_OK = r"""
@@ -1124,7 +1121,7 @@ class TestVadCliIntegration(unittest.TestCase):
         env = {
             **os.environ,
             "HOME": str(root / "home"),
-            "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+            "PATH": _hermetic_path(bin_dir),
             "QWEN_TRANSCRIBE_MLX_PYTHON": str(vad_py),
             "FAKE_CALL_LOG": str(qwen_log),
             "FAKE_VAD_LOG": str(vad_log),
@@ -1231,7 +1228,7 @@ class TestVadCliIntegration(unittest.TestCase):
             env = {
                 **os.environ,
                 "HOME": str(root / "home"),
-                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "PATH": _hermetic_path(bin_dir),
                 "FAKE_CALL_LOG": str(qwen_log),
             }
             stderr_buf = io.StringIO()
@@ -1453,7 +1450,7 @@ out.mkdir(parents=True, exist_ok=True)
             base_env = {
                 **os.environ,
                 "HOME": str(home),
-                "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                "PATH": _hermetic_path(bin_dir),
                 "QWEN_LOG": str(qwen_log),
                 "MOSS_LOG": str(moss_log),
             }
@@ -1565,7 +1562,7 @@ stem = Path(args[0]).stem
                 env = {
                     **os.environ,
                     "HOME": str(home),
-                    "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+                    "PATH": _hermetic_path(bin_dir),
                     "QWEN_LOG": str(qwen_log),
                 }
                 with mock.patch.dict(os.environ, env, clear=True):
@@ -1849,13 +1846,11 @@ class TestUrlTranscriptionViaYtDlp(unittest.TestCase):
             self.assertEqual(
                 sorted(p.name for p in out_dir.iterdir()),
                 [
-                    f"{expected_stem}.reviewed.changes.json",
-                    f"{expected_stem}.reviewed.txt",
                     f"{expected_stem}.txt",
                 ],
             )
             self.assertEqual(
-                (out_dir / f"{expected_stem}.reviewed.txt").read_text(encoding="utf-8").strip(),
+                (out_dir / f"{expected_stem}.txt").read_text(encoding="utf-8").strip(),
                 "今天用 Claude 和 Agentic RAG 做演示。",
             )
 
@@ -2027,6 +2022,162 @@ class TestUrlTranscriptionViaYtDlp(unittest.TestCase):
             self.assertEqual([p.name for p in local_out.iterdir()], ["local_clip.txt"])
             self.assertEqual(url_txt.read_text(encoding="utf-8").strip(), "server-ok:测试视频标题 [dQw4w9WgXcQ]")
             self.assertEqual(local_txt.read_text(encoding="utf-8").strip(), "server-ok:local_clip")
+
+
+FAKE_CLAUDE = r"""
+import json
+import os
+import sys
+
+prompt = sys.stdin.read()
+if os.environ.get("FAKE_CLAUDE_PROMPT"):
+    with open(os.environ["FAKE_CLAUDE_PROMPT"], "w", encoding="utf-8") as fh:
+        fh.write(prompt)
+if os.environ.get("FAKE_CLAUDE_FAIL"):
+    sys.stderr.write("claude unavailable\n")
+    raise SystemExit(1)
+
+marker = "待校对条目（只返回这些 id 对应的 corrections JSON）：\n"
+items = json.loads(prompt.split(marker, 1)[1])
+corrections = [
+    {"id": item["id"], "text": item["text"].replace("克劳德", "Claude")}
+    for item in items
+]
+print(json.dumps({"structured_output": {"corrections": corrections}}, ensure_ascii=False))
+"""
+
+
+class TestDefaultCodexAndDirectFinalOutput(unittest.TestCase):
+    def test_default_transcribe_calls_codex_prints_notice_and_overwrites_final_txt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            out_dir = root / "out"
+            audio = root / "talk.mp3"
+            audio.write_bytes(b"fake")
+            _write_executable(bin_dir / "mlx-qwen3-asr", FAKE_MLX_QWEN)
+            _write_executable(bin_dir / "codex", FAKE_CODEX)
+            codex_prompt_log = root / "codex_prompt.txt"
+            env = {
+                "HOME": str(home),
+                "PATH": _hermetic_path(bin_dir),
+                "FAKE_CALL_LOG": str(root / "asr.json"),
+                "FAKE_CODEX_PROMPT": str(codex_prompt_log),
+            }
+            stdout = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout", stdout):
+                rc = qwen_transcribe.main([str(audio), "--local", "--no-vad", "--output-dir", str(out_dir)])
+
+            self.assertEqual(rc, 0)
+            self.assertTrue(codex_prompt_log.is_file(), "Expected codex to run by default")
+            self.assertIn("已使用 codex 完成转录校订", stdout.getvalue())
+            self.assertEqual(sorted(p.name for p in out_dir.iterdir()), ["talk.txt"])
+            final_txt = (out_dir / "talk.txt").read_text(encoding="utf-8")
+            self.assertIn("今天用克劳德和agented reg做演示。", final_txt)
+            self.assertFalse((out_dir / "talk.reviewed.txt").exists())
+            self.assertFalse((out_dir / "talk.reviewed.changes.json").exists())
+
+    def test_default_codex_missing_or_failing_prints_notice_and_keeps_raw_without_aborting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            audio = root / "talk.mp3"
+            audio.write_bytes(b"fake")
+            _write_executable(bin_dir / "mlx-qwen3-asr", FAKE_MLX_QWEN)
+
+            # Case A: codex missing from PATH
+            out_missing = root / "out_missing"
+            env_missing = {
+                "HOME": str(home),
+                "PATH": str(bin_dir),
+                "FAKE_CALL_LOG": str(root / "asr_missing.json"),
+            }
+            stdout_a = io.StringIO()
+            with mock.patch.dict(os.environ, env_missing, clear=True), mock.patch("sys.stdout", stdout_a):
+                rc_a = qwen_transcribe.main([str(audio), "--local", "--no-vad", "--output-dir", str(out_missing)])
+            self.assertEqual(rc_a, 0)
+            self.assertIn("codex 未被调用", stdout_a.getvalue())
+            self.assertEqual(
+                (out_missing / "talk.txt").read_text(encoding="utf-8").strip(),
+                "今天用克劳德和agented reg做演示。",
+            )
+
+            # Case B: codex exists on PATH but exits with failure
+            _write_executable(bin_dir / "codex", "import sys\nsys.exit(1)\n")
+            out_fail = root / "out_fail"
+            env_fail = {
+                "HOME": str(home),
+                "PATH": _hermetic_path(bin_dir),
+                "FAKE_CALL_LOG": str(root / "asr_fail.json"),
+            }
+            stdout_b = io.StringIO()
+            with mock.patch.dict(os.environ, env_fail, clear=True), mock.patch("sys.stdout", stdout_b):
+                rc_b = qwen_transcribe.main([str(audio), "--local", "--no-vad", "--output-dir", str(out_fail)])
+            self.assertEqual(rc_b, 0)
+            self.assertIn("codex 未被调用", stdout_b.getvalue())
+            self.assertEqual(
+                (out_fail / "talk.txt").read_text(encoding="utf-8").strip(),
+                "今天用克劳德和agented reg做演示。",
+            )
+
+    def test_no_polish_skips_codex_and_polish_claude_uses_claude_cli_directly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            audio = root / "talk.mp3"
+            audio.write_bytes(b"fake")
+            _write_executable(bin_dir / "mlx-qwen3-asr", FAKE_MLX_QWEN)
+            _write_executable(bin_dir / "codex", FAKE_CODEX)
+            _write_executable(bin_dir / "claude", FAKE_CLAUDE)
+
+            # --no-polish skips codex even when installed
+            out_skip = root / "out_skip"
+            codex_log = root / "should_not_exist.txt"
+            env_skip = {
+                "HOME": str(home),
+                "PATH": _hermetic_path(bin_dir),
+                "FAKE_CALL_LOG": str(root / "asr_skip.json"),
+                "FAKE_CODEX_PROMPT": str(codex_log),
+            }
+            with mock.patch.dict(os.environ, env_skip, clear=True):
+                rc_skip = qwen_transcribe.main([
+                    str(audio), "--local", "--no-vad", "--no-polish", "--output-dir", str(out_skip)
+                ])
+            self.assertEqual(rc_skip, 0)
+            self.assertFalse(codex_log.exists())
+            self.assertEqual(
+                (out_skip / "talk.txt").read_text(encoding="utf-8").strip(),
+                "今天用克劳德和agented reg做演示。",
+            )
+
+            # --polish claude calls claude CLI and overwrites final talk.txt directly
+            out_claude = root / "out_claude"
+            claude_log = root / "claude_prompt.txt"
+            env_claude = {
+                "HOME": str(home),
+                "PATH": _hermetic_path(bin_dir),
+                "FAKE_CALL_LOG": str(root / "asr_claude.json"),
+                "FAKE_CLAUDE_PROMPT": str(claude_log),
+            }
+            stdout_c = io.StringIO()
+            with mock.patch.dict(os.environ, env_claude, clear=True), mock.patch("sys.stdout", stdout_c):
+                rc_claude = qwen_transcribe.main([
+                    str(audio), "--local", "--no-vad", "--polish", "claude", "--output-dir", str(out_claude)
+                ])
+            self.assertEqual(rc_claude, 0)
+            self.assertTrue(claude_log.is_file())
+            self.assertIn("已使用 claude 完成转录校订", stdout_c.getvalue())
+            self.assertEqual(sorted(p.name for p in out_claude.iterdir()), ["talk.txt"])
+            self.assertEqual(
+                (out_claude / "talk.txt").read_text(encoding="utf-8").strip(),
+                "今天用Claude和agented reg做演示。",
+            )
 
 
 if __name__ == "__main__":

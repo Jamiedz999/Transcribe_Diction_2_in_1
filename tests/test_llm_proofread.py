@@ -1044,6 +1044,62 @@ class TestDictationProofread(unittest.TestCase):
         self.assertIn("成语", system_msg)
         self.assertIn("固定", system_msg)
 
+    def test_dictation_prompt_supports_faithful_polish_self_correction_and_redundancy(self) -> None:
+        recorded_system: list[str] = []
+
+        def fake_post(
+            _url: str,
+            _headers: dict[str, str],
+            body: dict[str, object],
+            _timeout: float,
+        ) -> dict[str, object]:
+            messages = body["messages"]
+            assert isinstance(messages, list)
+            recorded_system.append(str(messages[0]["content"]))
+            return {"choices": [{"message": {"content": '{"text": "今天4点钟去超市"}'}}]}
+
+        cfg = LLMConfig(base_url="https://api.example.com/v1", api_key="k", model="m", timeout=5.0)
+        client = OpenAICompatibleClient(cfg, http_post=fake_post)
+        result = proofread_dictation("今天3点钟，哦不对，4点钟要去超市", client)
+
+        self.assertEqual(result, "今天4点钟去超市")
+        self.assertEqual(len(recorded_system), 1)
+        system_msg = recorded_system[0]
+        # Faithful polish: self-correction, spoken redundancy compression, contrast protection, mixed language
+        self.assertIn("自我更正", system_msg)
+        self.assertIn("重复", system_msg)
+        self.assertIn("不改变原意", system_msg)
+        self.assertIn("本来", system_msg)
+        self.assertIn("翻译", system_msg)
+
+    def test_proofread_dictation_rejects_wild_hallucinated_expansion(self) -> None:
+        def fake_post(
+            _url: str,
+            _headers: dict[str, str],
+            _body: dict[str, object],
+            _timeout: float,
+        ) -> dict[str, object]:
+            # Hallucinated essay way longer than the short dictation input
+            bloated = "好的，我完全理解你的意思，下面我为你详细展开说明今天去超市的完整计划和注意事项。" * 5
+            return {"choices": [{"message": {"content": json.dumps({"text": bloated}, ensure_ascii=False)}}]}
+
+        cfg = LLMConfig(base_url="https://api.example.com/v1", api_key="k", model="m", timeout=5.0)
+        client = OpenAICompatibleClient(cfg, http_post=fake_post)
+        with self.assertRaises(TransientProofreadError):
+            proofread_dictation("今天3点钟，哦不对，4点钟要去超市", client)
+
+    def test_transcript_proofread_prompt_supports_contextual_speculation_with_marker_and_no_deletion(self) -> None:
+        from core.llm_proofread import PROOFREAD_SYSTEM_PROMPT
+
+        # Must preserve speaker's original words/structure without deleting for fact-check
+        self.assertIn("保留原话", PROOFREAD_SYSTEM_PROMPT)
+        self.assertIn("不删除", PROOFREAD_SYSTEM_PROMPT)
+        # Must instruct contextual speculation for unclear/nonsensical segments with explicit marker
+        self.assertIn("上下文", PROOFREAD_SYSTEM_PROMPT)
+        self.assertIn("推测", PROOFREAD_SYSTEM_PROMPT)
+        self.assertIn("（推测）", PROOFREAD_SYSTEM_PROMPT)
+        self.assertIn("通俗易懂", PROOFREAD_SYSTEM_PROMPT)
+
 
 class _KeepAliveTestServer:
     """Real loopback HTTP/1.1 (or HTTPS) Keep-Alive server for testing connection reuse & recovery."""
