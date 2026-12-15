@@ -68,6 +68,10 @@ try:
 except ImportError:
     import textproc as _textproc
 try:
+    import dictation.output_mute as _output_mute
+except ImportError:
+    import output_mute as _output_mute
+try:
     import dictation.postprocess as _postprocess
 except ImportError:
     import postprocess as _postprocess
@@ -101,6 +105,8 @@ extract_corrections = _textproc.extract_corrections
 load_hotwords_file = _textproc.load_hotwords_file
 load_replacements_file = _textproc.load_replacements_file
 sanitize_hotword = _textproc.sanitize_hotword
+
+OutputMuteGuard = _output_mute.OutputMuteGuard
 
 _load_settings_file = _postprocess.load_settings
 _toggle_setting = _postprocess.toggle_setting
@@ -516,6 +522,7 @@ class Dictation:
         self.recording = False
         self.pending = 0  # 正在排队/识别的任务数
         self.settings = load_settings()
+        self.output_mute = OutputMuteGuard(logger=log)
         self.recorder = None
         self.stream_session: StreamingDictationSession | None = None
         self._stream_cursor = 0
@@ -558,31 +565,40 @@ class Dictation:
         self._do_start(use_vp)
 
     def _do_start(self, use_vp: bool) -> None:
-        rec = None
-        if use_vp:
-            try:
-                rec = HybridRecorder()
-                rec.start()
-            except Exception:  # noqa: BLE001
-                log.exception("回声消除启动失败，改用原始录音")
-                rec = None
-        if rec is None:
-            try:
-                rec = RawRecorder()
-                rec.start()
-            except Exception:  # noqa: BLE001
-                log.exception("打开麦克风失败")
-                self.starting = False
-                self.hud.flash("麦克风打开失败")
+        auto_mute = bool(self.settings.get("auto_mute_output")) and not use_vp
+        started = False
+        try:
+            if auto_mute:
+                self.output_mute.mute_for_recording()
+            rec = None
+            if use_vp:
+                try:
+                    rec = HybridRecorder()
+                    rec.start()
+                except Exception:  # noqa: BLE001
+                    log.exception("回声消除启动失败，改用原始录音")
+                    rec = None
+            if rec is None:
+                try:
+                    rec = RawRecorder()
+                    rec.start()
+                except Exception:  # noqa: BLE001
+                    log.exception("打开麦克风失败")
+                    self.starting = False
+                    self.hud.flash("麦克风打开失败")
+                    return
+            self.starting = False
+            if self.cancel_start:
+                rec.stop()
+                self.hud.hide()
+                log.info("录音在准备阶段被取消")
                 return
-        self.starting = False
-        if self.cancel_start:
-            rec.stop()
-            self.hud.hide()
-            log.info("录音在准备阶段被取消")
-            return
-        self.recorder = rec
-        self.recording = True
+            self.recorder = rec
+            self.recording = True
+            started = True
+        finally:
+            if not started:
+                self.output_mute.restore()
         self.rec_id += 1
         rid = self.rec_id
         self.hud.show("rec", "录音中")
@@ -650,14 +666,17 @@ class Dictation:
         session, self.stream_session = self.stream_session, None
         tail_audio = np.zeros(0, dtype=np.float32)
         tail_sr = 16000
-        if rec is not None and session is not None and session.active:
-            try:
-                tail_audio, tail_sr, self._stream_cursor = rec.read_new(self._stream_cursor)
-            except Exception:  # noqa: BLE001
-                log.exception("读取流式尾部音频出错，将回退到整段识别")
-                session.abort()
-                session = None
-        audio, sr = rec.stop() if rec is not None else (np.zeros(0, dtype=np.float32), 16000)
+        try:
+            if rec is not None and session is not None and session.active:
+                try:
+                    tail_audio, tail_sr, self._stream_cursor = rec.read_new(self._stream_cursor)
+                except Exception:  # noqa: BLE001
+                    log.exception("读取流式尾部音频出错，将回退到整段识别")
+                    session.abort()
+                    session = None
+            audio, sr = rec.stop() if rec is not None else (np.zeros(0, dtype=np.float32), 16000)
+        finally:
+            self.output_mute.restore()
         dur = len(audio) / sr if sr else 0
         log.info("结束录音 %.2fs", dur)
         if dur < MIN_RECORD_SEC:
@@ -912,6 +931,10 @@ class Dictation:
             log.exception("启动本地共享 ASR 服务失败（不影响语音输入）")
 
     def stop_services(self) -> None:
+        try:
+            self.output_mute.restore()
+        except Exception:  # noqa: BLE001
+            log.exception("恢复系统输出静音状态出错")
         session, self.stream_session = self.stream_session, None
         if session is not None:
             session.abort()
@@ -1249,12 +1272,42 @@ class MenuController(NSObject):
             return
         NSWorkspace.sharedWorkspace().openFile_withApplication_(str(path), "TextEdit")
 
+    def _sync_audio_mode_menu_states(self) -> None:
+        auto_mute_item = getattr(self, "auto_mute_item", None)
+        if auto_mute_item is not None:
+            auto_mute_item.setState_(1 if DICT.settings.get("auto_mute_output") else 0)
+        echo_cancel_item = getattr(self, "echo_cancel_item", None)
+        if echo_cancel_item is not None:
+            echo_cancel_item.setState_(1 if DICT.settings.get("echo_cancel") else 0)
+
+    def toggleAutoMuteOutput_(self, sender) -> None:
+        was_echo_cancel = bool(DICT.settings.get("echo_cancel"))
+        on = _toggle_setting(SETTINGS_FILE, DICT.settings, "auto_mute_output")
+        sender.setState_(1 if on else 0)
+        self._sync_audio_mode_menu_states()
+        if on and was_echo_cancel:
+            release_warm_vp()
+        if not on:
+            DICT.output_mute.restore()
+        log.info(
+            "录音时自动静音外放：%s（回声消除+降噪：%s）",
+            "开" if on else "关",
+            "开" if DICT.settings.get("echo_cancel") else "关",
+        )
+
     def toggleEchoCancel_(self, sender) -> None:
         on = _toggle_setting(SETTINGS_FILE, DICT.settings, "echo_cancel")
         sender.setState_(1 if on else 0)
-        if not on:
+        self._sync_audio_mode_menu_states()
+        if on:
+            DICT.output_mute.restore()
+        else:
             release_warm_vp()
-        log.info("回声消除+降噪：%s", "开" if on else "关")
+        log.info(
+            "回声消除+降噪：%s（录音时自动静音外放：%s）",
+            "开" if on else "关",
+            "开" if DICT.settings.get("auto_mute_output") else "关",
+        )
 
     def toggleLLMPolish_(self, sender) -> None:
         on = _toggle_setting(SETTINGS_FILE, DICT.settings, "llm_polish")
@@ -1368,11 +1421,19 @@ def main() -> None:
     DICT.status_menu_item.setEnabled_(False)
     menu.addItem_(DICT.status_menu_item)
     menu.addItem_(NSMenuItem.separatorItem())
+    auto_mute_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+        "录音时自动静音外放", "toggleAutoMuteOutput:", ""
+    )
+    auto_mute_item.setTarget_(controller)
+    auto_mute_item.setState_(1 if DICT.settings.get("auto_mute_output") else 0)
+    controller.auto_mute_item = auto_mute_item
+    menu.addItem_(auto_mute_item)
     ec = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
         "回声消除+降噪", "toggleEchoCancel:", ""
     )
     ec.setTarget_(controller)
     ec.setState_(1 if DICT.settings.get("echo_cancel") else 0)
+    controller.echo_cancel_item = ec
     menu.addItem_(ec)
     llm_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
         "大模型校对（可选联网）", "toggleLLMPolish:", ""
