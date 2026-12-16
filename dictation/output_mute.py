@@ -1,9 +1,11 @@
 """macOS CoreAudio output mute guard for zero-latency speaker muting during dictation."""
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 import ctypes
 from dataclasses import dataclass
 import logging
+import signal
 import sys
 import threading
 from typing import Any, Protocol
@@ -225,7 +227,7 @@ class OutputMuteGuard:
     ) -> None:
         self._backend: OutputMuteBackend = backend if backend is not None else CoreAudioMuteBackend()
         self._logger = logger if logger is not None else logging.getLogger("qwen-dictation")
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._snapshot: _MuteSnapshot | None = None
 
     @property
@@ -330,3 +332,61 @@ class OutputMuteGuard:
             if all_ok:
                 self._logger.info("录音结束：已恢复设备 %s 的原有外放状态", snap.device_id)
             return all_ok
+
+
+DEFAULT_SHUTDOWN_SIGNALS: tuple[int, ...] = tuple(
+    int(sig)
+    for name in ("SIGTERM", "SIGINT", "SIGHUP")
+    if (sig := getattr(signal, name, None)) is not None
+)
+
+
+def install_shutdown_handlers(
+    on_shutdown: Callable[[], Any],
+    *,
+    signals: Sequence[int] | None = None,
+    signal_fn: Callable[[int, Any], Any] = signal.signal,
+    exit_fn: Callable[[int], Any] = sys.exit,
+    logger: logging.Logger | None = None,
+) -> dict[int, Any]:
+    """Install SIGTERM/SIGINT/SIGHUP handlers that run ``on_shutdown`` once before terminating.
+
+    Returns ``{signum: previous_handler}`` for every signal registered successfully.
+    """
+    active_logger = logger if logger is not None else logging.getLogger("qwen-dictation")
+    target_signals = tuple(DEFAULT_SHUTDOWN_SIGNALS if signals is None else signals)
+    lock = threading.RLock()
+    handled = False
+    previous: dict[int, Any] = {}
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        nonlocal handled
+        should_run = False
+        with lock:
+            if not handled:
+                handled = True
+                should_run = True
+        if should_run:
+            try:
+                sig_name = signal.Signals(signum).name
+            except Exception:  # noqa: BLE001
+                sig_name = str(signum)
+            try:
+                active_logger.info("收到退出信号 %s（%s），正在恢复系统外放并停止服务", sig_name, signum)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                on_shutdown()
+            except Exception:  # noqa: BLE001
+                try:
+                    active_logger.exception("退出信号清理回调出错")
+                except Exception:  # noqa: BLE001
+                    pass
+        exit_fn(128 + int(signum))
+
+    for sig in target_signals:
+        try:
+            previous[int(sig)] = signal_fn(sig, _handle_signal)
+        except (ValueError, OSError) as exc:
+            active_logger.warning("注册退出信号处理器失败（sig=%s）：%s", sig, exc)
+    return previous

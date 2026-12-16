@@ -8,6 +8,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -785,10 +786,42 @@ class TestOutputMuteInstallAndAppWiring(unittest.TestCase):
                 assert backend.muted is False
                 assert events == ["raw_start", "raw_stop"], events
 
-                # Verify menu item title exists in app.py source.
+                # 7. AppDelegate.applicationWillTerminate_ restores muted speakers during active recording!
+                d.settings["auto_mute_output"] = True
+                events.clear()
+                backend.muted = False
+                d.start_recording()
+                assert backend.muted is True
+                app_delegate = app_mod.AppDelegate.alloc().init()
+                app_delegate.applicationWillTerminate_(None)
+                assert backend.muted is False, "applicationWillTerminate_ must restore speaker mute"
+
+                # 8. Signal handler wired for SIGTERM/SIGINT restores muted speakers during active recording!
+                import signal as _sig
+                events.clear()
+                backend.muted = False
+                d.start_recording()
+                assert backend.muted is True
+                registered = {{}}
+                exit_codes = []
+                app_mod.install_shutdown_handlers(
+                    d.stop_services,
+                    signal_fn=lambda s, h: registered.setdefault(int(s), h),
+                    exit_fn=lambda code: exit_codes.append(code),
+                    logger=app_mod.log,
+                )
+                assert int(_sig.SIGTERM) in registered and int(_sig.SIGINT) in registered
+                registered[int(_sig.SIGTERM)](int(_sig.SIGTERM), None)
+                assert backend.muted is False, "SIGTERM handler must restore speaker mute"
+                assert exit_codes == [128 + int(_sig.SIGTERM)], exit_codes
+
+                # Verify menu item title, AppDelegate & signal handler wiring exist in app.py source.
                 app_src = (repo_root / "dictation" / "app.py").read_text(encoding="utf-8")
                 assert "录音时自动静音外放" in app_src
                 assert "toggleAutoMuteOutput:" in app_src
+                assert "applicationWillTerminate_" in app_src
+                assert "setDelegate_" in app_src
+                assert "install_shutdown_handlers" in app_src
                 print("APP_WIRING_OK")
                 """
             )
@@ -804,6 +837,103 @@ class TestOutputMuteInstallAndAppWiring(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
             self.assertIn("APP_WIRING_OK", proc.stdout)
+
+    def test_install_shutdown_handlers_restores_mute_on_signals_and_real_sigterm(self) -> None:
+        from dictation.output_mute import install_shutdown_handlers
+
+        backend = FakeMuteBackend(default_device=71, device_elements={71: (0,)}, mute_states={(71, 0): False})
+        guard = OutputMuteGuard(backend=backend, logger=logging.getLogger("test.output_mute.signals"))
+        self.assertTrue(guard.mute_for_recording())
+        self.assertTrue(backend.mute_states[(71, 0)])
+
+        registered: dict[int, object] = {}
+        exit_codes: list[int] = []
+        shutdown_calls = 0
+
+        def _on_shutdown() -> None:
+            nonlocal shutdown_calls
+            shutdown_calls += 1
+            guard.restore()
+
+        def _fake_signal(sig: int, handler: object) -> str:
+            registered[int(sig)] = handler
+            return f"prev_{int(sig)}"
+
+        prev = install_shutdown_handlers(
+            _on_shutdown,
+            signal_fn=_fake_signal,
+            exit_fn=exit_codes.append,
+            logger=logging.getLogger("test.output_mute.signals"),
+        )
+        self.assertIn(int(signal.SIGTERM), registered)
+        self.assertIn(int(signal.SIGINT), registered)
+        self.assertEqual(prev[int(signal.SIGTERM)], f"prev_{int(signal.SIGTERM)}")
+
+        # Trigger SIGTERM handler -> restores speaker mute and exits with 128 + SIGTERM.
+        handler = registered[int(signal.SIGTERM)]
+        assert callable(handler)
+        handler(int(signal.SIGTERM), None)
+        self.assertFalse(backend.mute_states[(71, 0)])
+        self.assertFalse(guard.active)
+        self.assertEqual(shutdown_calls, 1)
+        self.assertEqual(exit_codes, [128 + int(signal.SIGTERM)])
+
+        # Duplicate SIGINT firing after SIGTERM must not re-run shutdown callback.
+        handler(int(signal.SIGINT), None)
+        self.assertEqual(shutdown_calls, 1)
+        self.assertEqual(exit_codes, [128 + int(signal.SIGTERM), 128 + int(signal.SIGINT)])
+
+        # Real OS SIGTERM delivered to a child process with active OutputMuteGuard restores mute before exit.
+        repo_root = Path(__file__).resolve().parent.parent
+        child_code = textwrap.dedent(
+            f"""
+            import sys, time
+            sys.path.insert(0, {str(repo_root)!r})
+            from dictation.output_mute import OutputMuteGuard, install_shutdown_handlers
+
+            class _Backend:
+                muted = False
+                def get_default_output_device(self): return 71
+                def probe_mutable_elements(self, d): return (0,)
+                def get_mute(self, d, e): return self.muted
+                def set_mute(self, d, e, m):
+                    self.muted = m
+                    print(f"MUTE_STATE={{m}}", flush=True)
+
+            b = _Backend()
+            g = OutputMuteGuard(backend=b)
+            g.mute_for_recording()
+            install_shutdown_handlers(g.restore)
+            print("READY", flush=True)
+            while True:
+                time.sleep(0.05)
+            """
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child_code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert proc.stdout is not None
+            lines_seen: list[str] = []
+            for _ in range(5):
+                line = proc.stdout.readline().strip()
+                lines_seen.append(line)
+                if line == "READY":
+                    break
+            self.assertIn("READY", lines_seen)
+            proc.send_signal(signal.SIGTERM)
+            out, err = proc.communicate(timeout=3.0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+        all_out = "\n".join(lines_seen) + "\n" + out
+        self.assertEqual(proc.returncode, 128 + int(signal.SIGTERM), msg=f"out={all_out}\nerr={err}")
+        self.assertIn("MUTE_STATE=True", all_out)
+        self.assertIn("MUTE_STATE=False", all_out)
 
 
 if __name__ == "__main__":

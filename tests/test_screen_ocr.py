@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import contextlib
 import importlib.util
 import io
 import json
@@ -16,6 +17,7 @@ import textwrap
 import threading
 import time
 import unittest
+from unittest import mock
 
 from core.asr_server import ASRJobCoordinator, PRIORITY_DICTATION
 from core.llm_proofread import LLMConfig, OpenAICompatibleClient
@@ -615,6 +617,39 @@ class TestAsyncScreenOcrLifecycle(unittest.TestCase):
         self.assertEqual(len(backend.captured_images), 1)
         self.assertTrue(backend.captured_images[0].released)
 
+    def test_worker_runs_entire_capture_and_ocr_lifecycle_inside_autorelease_pool(self) -> None:
+        import dictation.screen_ocr as so
+
+        for case_name, ocr_err in (("happy_path", None), ("ocr_error", RuntimeError("vision boom"))):
+            with self.subTest(case=case_name):
+                backend = _FakeScreenOcrBackend(ocr_error=ocr_err)
+
+                @contextlib.contextmanager
+                def _tracking_pool():
+                    backend.events.append("pool_enter")
+                    try:
+                        yield
+                    finally:
+                        backend.events.append("pool_exit")
+
+                with mock.patch.object(so, "_autorelease_context", side_effect=_tracking_pool):
+                    job = start_screen_ocr_async(backend=backend, own_pid=4242)
+                    res = job.collect(timeout_sec=2.0)
+
+                if ocr_err is None:
+                    self.assertTrue(res.ok)
+                else:
+                    self.assertEqual(res.skipped_reason, "ocr_error")
+
+                self.assertIn("pool_enter", backend.events)
+                self.assertIn("pool_exit", backend.events)
+                enter_idx = backend.events.index("pool_enter")
+                exit_idx = backend.events.index("pool_exit")
+                self.assertLess(enter_idx, backend.events.index("get_frontmost_app"))
+                self.assertLess(backend.events.index("find_window:777"), exit_idx)
+                self.assertLess(backend.events.index("capture:104"), exit_idx)
+                self.assertLess(backend.events.index("release_image"), exit_idx)
+
 
 class _FakePoint:
     def __init__(self, x: float, y: float) -> None:
@@ -1176,7 +1211,7 @@ class TestFlatInstallAndAppWiring(unittest.TestCase):
 
                 # 2. Toggling ON without Screen Recording permission requests permission ONCE & flashes guidance.
                 controller = app_mod.MenuController.alloc().init()
-                item = _FakeMenuItem("看屏取词（实验）", "toggleScreenOcr:", "")
+                item = _FakeMenuItem("看屏取词", "toggleScreenOcr:", "")
                 controller.toggleScreenOcr_(item)
                 assert d.settings["screen_ocr"] is True
                 assert item.state == 1
@@ -1245,10 +1280,10 @@ class TestFlatInstallAndAppWiring(unittest.TestCase):
                 assert captured_post["hotwords"] == ["StaticTerm", "ProjectOrion", "ClickHouse", "林致远"], captured_post
                 assert "BOTTOM: 林致远用 ClickHouse" in captured_post["screen_text"], captured_post
 
-                # 7. Verify menu item title & selector exist in app.py source.
+                # 7. Verify exact menu item title ("看屏取词") & selector exist in app.py source.
                 app_src = (repo_root / "dictation" / "app.py").read_text(encoding="utf-8")
-                assert "看屏取词" in app_src
-                assert "toggleScreenOcr:" in app_src
+                assert '"看屏取词", "toggleScreenOcr:"' in app_src
+                assert "看屏取词（实验）" not in app_src
                 print("SCREEN_OCR_APP_WIRING_OK")
                 """
             )
@@ -1264,6 +1299,239 @@ class TestFlatInstallAndAppWiring(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
             self.assertIn("SCREEN_OCR_APP_WIRING_OK", proc.stdout)
+
+    @unittest.skipUnless(_HAS_NUMPY, "numpy not installed in this interpreter")
+    def test_screen_ocr_on_with_llm_polish_off_captures_title_selection_and_electron_security(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            harness = textwrap.dedent(
+                f"""
+                import os, sys, types
+                from pathlib import Path
+                repo_root = Path({str(repo_root)!r})
+                sys.path.insert(0, str(repo_root))
+
+                class _DummyObj:
+                    def __getattr__(self, _name):
+                        return lambda *a, **kw: self
+                    def __call__(self, *a, **kw):
+                        return self
+
+                appkit = types.ModuleType("AppKit")
+                for attr in (
+                    "NSApplication", "NSApplicationActivationPolicyAccessory",
+                    "NSBackingStoreBuffered", "NSColor", "NSEvent", "NSFont",
+                    "NSFontWeightMedium", "NSImage", "NSMakeRect", "NSMenu",
+                    "NSMenuItem", "NSMouseInRect", "NSPanel", "NSPasteboard",
+                    "NSPasteboardItem", "NSPasteboardTypeString", "NSScreen",
+                    "NSStatusBar", "NSStatusWindowLevel", "NSTextField",
+                    "NSVariableStatusItemLength", "NSView",
+                    "NSWindowCollectionBehaviorCanJoinAllSpaces",
+                    "NSWindowCollectionBehaviorFullScreenAuxiliary",
+                    "NSWindowCollectionBehaviorStationary",
+                    "NSWindowStyleMaskBorderless",
+                    "NSWindowStyleMaskNonactivatingPanel",
+                    "NSWorkspace",
+                ):
+                    setattr(appkit, attr, _DummyObj())
+                sys.modules["AppKit"] = appkit
+
+                foundation = types.ModuleType("Foundation")
+                class _NSObject:
+                    @classmethod
+                    def alloc(cls):
+                        return cls()
+                    def init(self):
+                        return self
+                foundation.NSObject = _NSObject
+                sys.modules["Foundation"] = foundation
+
+                quartz = types.ModuleType("Quartz")
+                quartz.CABasicAnimation = _DummyObj()
+                sys.modules["Quartz"] = quartz
+                sys.modules["ApplicationServices"] = types.ModuleType("ApplicationServices")
+
+                pyobjc_tools = types.ModuleType("PyObjCTools")
+                app_helper = types.ModuleType("PyObjCTools.AppHelper")
+                app_helper.callLater = lambda *a, **kw: None
+                app_helper.callAfter = lambda *a, **kw: None
+                app_helper.runEventLoop = lambda *a, **kw: None
+                pyobjc_tools.AppHelper = app_helper
+                sys.modules["PyObjCTools"] = pyobjc_tools
+                sys.modules["PyObjCTools.AppHelper"] = app_helper
+
+                import numpy as np
+
+                class FakeRawRecorder:
+                    name = "原始麦克风(测试)"
+                    sr = 16000
+                    streaming_supported = False
+                    def start(self):
+                        pass
+                    def read_new(self, cursor):
+                        return np.zeros(0, dtype=np.float32), self.sr, cursor
+                    def stop(self):
+                        t = np.arange(16000, dtype=np.float32) / 16000.0
+                        return (0.15 * np.sin(2.0 * np.pi * 180.0 * t)).astype(np.float32), self.sr
+
+                rec_mod = types.ModuleType("recorder")
+                rec_mod.RawRecorder = FakeRawRecorder
+                rec_mod.HybridRecorder = FakeRawRecorder
+                rec_mod.release_warm_vp = lambda: None
+                sys.modules["recorder"] = rec_mod
+
+                _orig_stdout, _orig_stderr = sys.stdout, sys.stderr
+                import dictation.app as app_mod
+                sys.stdout, sys.stderr = _orig_stdout, _orig_stderr
+                from dictation import screen_ocr as so
+                from dictation.ax_context import CursorContext
+
+                app_mod.HUD = lambda: _DummyObj()
+                app_mod.frontmost_bundle_id = lambda: "com.electron.lark"
+                app_mod.frontmost_app_name = lambda: "Lark"
+                app_mod.is_secure_event_input_enabled = lambda: False
+
+                ax_state = {{"electron_enabled": False, "password_field": False, "enable_calls": 0}}
+
+                def _fake_ax_enable():
+                    ax_state["enable_calls"] += 1
+                    ax_state["electron_enabled"] = True
+
+                def _fake_capture_ctx(**_kw):
+                    # Electron exposes password role & selection ONLY after AXManualAccessibility is enabled.
+                    if not ax_state["electron_enabled"]:
+                        return CursorContext(skipped_reason="no_focused_element")
+                    if ax_state["password_field"]:
+                        return CursorContext(is_secure_field=True, skipped_reason="secure_text_field")
+                    return CursorContext(
+                        window_title="飞书文档 - 欧阳修",
+                        selected_text="SileroVAD 令狐冲",
+                        before_cursor="前文",
+                        is_secure_field=False,
+                    )
+
+                def _fake_is_secure_focused(*_a, **_kw):
+                    return ax_state["electron_enabled"] and ax_state["password_field"]
+
+                app_mod.ax_enable_for_frontmost_app = _fake_ax_enable
+                app_mod.capture_cursor_context = _fake_capture_ctx
+                app_mod.is_secure_focused_element = _fake_is_secure_focused
+
+                ocr_calls = []
+                def _fake_start_ocr(**kwargs):
+                    ocr_calls.append(kwargs)
+                    if kwargs.get("is_secure_field"):
+                        return so.ScreenOcrJob(
+                            started_at=0.0,
+                            immediate_result=so.ScreenOcrResult(skipped_reason="secure_field"),
+                        )
+                    distilled = so.distill_screen_context(
+                        [so.OcrLine("PyTorch FastAPI", confidence=0.99)],
+                        window_title=kwargs.get("window_title", ""),
+                        selected_text=kwargs.get("selected_text", ""),
+                    )
+                    return so.ScreenOcrJob(
+                        started_at=0.0,
+                        immediate_result=so.ScreenOcrResult(
+                            en_hotwords=distilled.en_hotwords,
+                            zh_hotwords=distilled.zh_hotwords,
+                            dynamic_hotwords=distilled.dynamic_hotwords,
+                            screen_text=distilled.screen_text,
+                            window_title=kwargs.get("window_title", ""),
+                        ),
+                    )
+                app_mod.start_screen_ocr_async = _fake_start_ocr
+
+                d = app_mod.Dictation()
+                app_mod.DICT = d
+                d.settings["screen_ocr"] = True
+                d.settings["llm_polish"] = False
+                d.settings["streaming_dictation"] = False
+
+                # Capture submitted jobs without running MLX worker.
+                submitted_jobs = []
+                class _FakeFut:
+                    def add_done_callback(self, cb):
+                        pass
+                def _fake_submit(fn, priority=0):
+                    submitted_jobs.append(fn)
+                    return _FakeFut()
+                d.coordinator.submit = _fake_submit
+
+                # Case 1: screen_ocr=True, llm_polish=False on normal Electron field ->
+                # MUST call ax_enable_for_frontmost_app, forward window_title & selected_text into dynamic hotwords,
+                # and keep cloud llm_polish strictly OFF!
+                d.start_recording()
+                assert ax_state["enable_calls"] >= 1, "must enable AX for Electron when screen_ocr=True"
+                assert len(ocr_calls) == 1, ocr_calls
+                assert ocr_calls[0]["window_title"] == "飞书文档 - 欧阳修", ocr_calls[0]
+                assert ocr_calls[0]["selected_text"] == "SileroVAD 令狐冲", ocr_calls[0]
+                assert ocr_calls[0]["is_secure_field"] is False, ocr_calls[0]
+                res = d._screen_ocr_job.collect(timeout_sec=1.0)
+                assert "SileroVAD" in res.dynamic_hotwords, res.dynamic_hotwords
+                assert "令狐冲" in res.dynamic_hotwords, res.dynamic_hotwords
+                assert "欧阳修" in res.dynamic_hotwords, res.dynamic_hotwords
+
+                # Run the submitted job and verify llm_enabled=False (no cloud polish call).
+                d.stop_recording()
+                assert len(submitted_jobs) == 1
+                captured_post = {{}}
+                class _FakeGuardRes:
+                    intercepted = False
+                    intercept_reason = None
+                    raw_text = "测试动态热词"
+                d.vad_guard.transcribe_with_guards = lambda audio, sr, **kw: _FakeGuardRes()
+                def _fake_post(raw_text, **kw):
+                    captured_post.update(kw)
+                    return app_mod._postprocess.PostprocessResult(
+                        raw_text=raw_text, cleaned_text=raw_text, final_text=raw_text, used_llm=False
+                    )
+                app_mod.postprocess_utterance = _fake_post
+                fake_mlx = types.ModuleType("mlx_qwen3_asr")
+                fake_mlx.transcribe = lambda *a, **kw: types.SimpleNamespace(text="ok")
+                sys.modules["mlx_qwen3_asr"] = fake_mlx
+                submitted_jobs[0](object())
+                assert captured_post["llm_enabled"] is False, captured_post
+                assert captured_post["cursor_context"] is None, captured_post
+                assert "SileroVAD" in captured_post["hotwords"] and "令狐冲" in captured_post["hotwords"], captured_post
+
+                # Case 2: Electron password field with screen_ocr=True, llm_polish=False ->
+                # MUST enable AX, detect AXSecureTextField, and skip Screen OCR!
+                ax_state["electron_enabled"] = False
+                ax_state["password_field"] = True
+                ax_state["enable_calls"] = 0
+                ocr_calls.clear()
+                submitted_jobs.clear()
+                d.start_recording()
+                assert ax_state["enable_calls"] >= 1, "must enable AX for Electron password check"
+                assert len(ocr_calls) == 1
+                assert ocr_calls[0]["is_secure_field"] is True, ocr_calls[0]
+                assert ocr_calls[0]["window_title"] == "", ocr_calls[0]
+                assert ocr_calls[0]["selected_text"] == "", ocr_calls[0]
+
+                # Even if focus leaves password field before stop_recording, screen_ocr_job from password start is dropped!
+                ax_state["password_field"] = False
+                d.stop_recording()
+                assert len(submitted_jobs) == 1
+                captured_post.clear()
+                submitted_jobs[0](object())
+                assert captured_post["screen_text"] is None, captured_post
+                print("SCREEN_OCR_LLM_OFF_OK")
+                """
+            )
+            env = dict(os.environ)
+            env["HOME"] = str(tmp_path)
+            env["QWEN_ASR_SERVER_DISABLE"] = "1"
+            proc = subprocess.run(
+                [sys.executable, "-c", harness],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+            self.assertIn("SCREEN_OCR_LLM_OFF_OK", proc.stdout)
 
 
 if __name__ == "__main__":

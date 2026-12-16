@@ -16,15 +16,13 @@ import sys
 import threading
 import time
 from typing import Any, Protocol
-import unicodedata
 
 try:
     import core.textproc as _textproc
 except ImportError:
-    try:
-        import textproc as _textproc  # type: ignore[no-redef]
-    except ImportError:
-        _textproc = None  # type: ignore[assignment]
+    import textproc as _textproc  # type: ignore[no-redef]
+
+sanitize_hotword = _textproc.sanitize_hotword
 
 DEFAULT_MAX_EN_HOTWORDS = 10
 DEFAULT_MAX_ZH_HOTWORDS = 6
@@ -256,32 +254,14 @@ class OcrLine:
     bbox: tuple[float, float, float, float] | None = None
 
 
-_EXTRA_EDGE_STRIP = frozenset("`~<>|\u200b\u200c\u200d\ufeff")
+@dataclass
+class _TermScore:
+    """Aggregated hotword candidate score and ordering metadata."""
 
-
-def _sanitize_term(term: str) -> str:
-    if _textproc is not None and callable(getattr(_textproc, "sanitize_hotword", None)):
-        return str(_textproc.sanitize_hotword(term))
-    if not term:
-        return ""
-    start = 0
-    end = len(term)
-    while start < end and (
-        term[start].isspace()
-        or term[start] in _EXTRA_EDGE_STRIP
-        or unicodedata.category(term[start]).startswith("P")
-    ):
-        start += 1
-    while end > start and (
-        term[end - 1].isspace()
-        or term[end - 1] in _EXTRA_EDGE_STRIP
-        or unicodedata.category(term[end - 1]).startswith("P")
-    ):
-        end -= 1
-    cleaned = term[start:end]
-    if not cleaned or "\n" in cleaned or "\r" in cleaned:
-        return ""
-    return cleaned
+    term: str
+    best_score: float
+    count: int
+    first_idx: int
 
 
 _EN_UI_STOPWORDS = frozenset(
@@ -512,7 +492,7 @@ def _clean_en_scan_text(text: str) -> str:
 def _validate_zh_hotword(raw: str) -> str:
     if not raw or _ZH_SENTENCE_PUNCT_RE.search(raw):
         return ""
-    cleaned = _sanitize_term(raw)
+    cleaned = sanitize_hotword(raw)
     if not cleaned or not _has_cjk(cleaned):
         return ""
     if len(cleaned) < 2 or len(cleaned) > 10:
@@ -530,7 +510,7 @@ def _extract_en_and_zh_hotwords(
     max_en: int = DEFAULT_MAX_EN_HOTWORDS,
     max_zh: int = DEFAULT_MAX_ZH_HOTWORDS,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    en_stats: dict[str, list[Any]] = {}  # key -> [best_form, best_score, count, first_idx]
+    en_stats: dict[str, _TermScore] = {}
     en_order = 0
 
     def _record_en(text: str, source_bonus: float, confidence: float = 1.0) -> None:
@@ -547,14 +527,14 @@ def _extract_en_and_zh_hotwords(
             score = shape_score + source_bonus + min(0.5, max(0.0, confidence) * 0.5)
             entry = en_stats.get(key)
             if entry is None:
-                en_stats[key] = [tok, score, 1, en_order]
+                en_stats[key] = _TermScore(term=tok, best_score=score, count=1, first_idx=en_order)
                 en_order += 1
             else:
-                entry[0] = _prefer_en_casing(entry[0], tok)
-                entry[1] = max(entry[1], score)
-                entry[2] += 1
+                entry.term = _prefer_en_casing(entry.term, tok)
+                entry.best_score = max(entry.best_score, score)
+                entry.count += 1
 
-    zh_stats: dict[str, list[Any]] = {}  # key -> [term, best_score, count, first_idx]
+    zh_stats: dict[str, _TermScore] = {}
     zh_order = 0
 
     def _record_zh(raw_term: str, score: float) -> None:
@@ -565,11 +545,11 @@ def _extract_en_and_zh_hotwords(
         key = cleaned.casefold()
         entry = zh_stats.get(key)
         if entry is None:
-            zh_stats[key] = [cleaned, score, 1, zh_order]
+            zh_stats[key] = _TermScore(term=cleaned, best_score=score, count=1, first_idx=zh_order)
             zh_order += 1
         else:
-            entry[1] = max(entry[1], score)
-            entry[2] += 1
+            entry.best_score = max(entry.best_score, score)
+            entry.count += 1
 
     # 1. Selected text (highest priority)
     if selected_text and selected_text.strip():
@@ -603,17 +583,17 @@ def _extract_en_and_zh_hotwords(
 
     en_ranked = sorted(
         en_stats.values(),
-        key=lambda item: (-(item[1] + min(item[2] - 1, 3) * 0.6), item[3]),
+        key=lambda item: (-(item.best_score + min(item.count - 1, 3) * 0.6), item.first_idx),
     )
     zh_ranked = sorted(
         zh_stats.values(),
-        key=lambda item: (-(item[1] + min(item[2] - 1, 3) * 0.4), item[3]),
+        key=lambda item: (-(item.best_score + min(item.count - 1, 3) * 0.4), item.first_idx),
     )
 
     en_limit = max(0, int(max_en))
     zh_limit = max(0, int(max_zh))
-    en_terms = tuple(item[0] for item in en_ranked[:en_limit])
-    zh_terms = tuple(item[0] for item in zh_ranked[:zh_limit])
+    en_terms = tuple(item.term for item in en_ranked[:en_limit])
+    zh_terms = tuple(item.term for item in zh_ranked[:zh_limit])
     return en_terms, zh_terms
 
 
@@ -647,7 +627,7 @@ def merge_static_and_dynamic_hotwords(
     seen: set[str] = set()
     for seq in (static_hotwords, dynamic_hotwords):
         for raw in seq:
-            cleaned = _sanitize_term(str(raw or ""))
+            cleaned = sanitize_hotword(str(raw or ""))
             if not cleaned:
                 continue
             key = cleaned.casefold()
@@ -984,19 +964,16 @@ def start_screen_ocr_async(
     effective_own_pid = os.getpid() if own_pid is None else int(own_pid)
     job = ScreenOcrJob(started_at=t0, logger=active_logger)
 
-    def _worker() -> None:
+    def _run_capture_and_ocr() -> ScreenOcrResult:
         eff_bundle = bundle_id
         eff_title = window_title
         try:
             if _is_secure_now():
-                job._finish(
-                    ScreenOcrResult(
-                        bundle_id=eff_bundle,
-                        skipped_reason="secure_field",
-                        elapsed_ms=_elapsed_ms(),
-                    )
+                return ScreenOcrResult(
+                    bundle_id=eff_bundle,
+                    skipped_reason="secure_field",
+                    elapsed_ms=_elapsed_ms(),
                 )
-                return
 
             pid, detected_bundle, _app_name = active_backend.get_frontmost_app()
             if not eff_bundle and detected_bundle:
@@ -1007,35 +984,26 @@ def start_screen_ocr_async(
                 is_secure_field=_is_secure_now(),
             )
             if sens:
-                job._finish(
-                    ScreenOcrResult(
-                        bundle_id=eff_bundle,
-                        skipped_reason=reason or "sensitive_app",
-                        elapsed_ms=_elapsed_ms(),
-                    )
+                return ScreenOcrResult(
+                    bundle_id=eff_bundle,
+                    skipped_reason=reason or "sensitive_app",
+                    elapsed_ms=_elapsed_ms(),
                 )
-                return
 
             if pid is None or pid <= 0 or pid == effective_own_pid:
-                job._finish(
-                    ScreenOcrResult(
-                        bundle_id=eff_bundle,
-                        skipped_reason="no_window",
-                        elapsed_ms=_elapsed_ms(),
-                    )
+                return ScreenOcrResult(
+                    bundle_id=eff_bundle,
+                    skipped_reason="no_window",
+                    elapsed_ms=_elapsed_ms(),
                 )
-                return
 
             target = active_backend.find_frontmost_window(pid, effective_own_pid)
             if target is None:
-                job._finish(
-                    ScreenOcrResult(
-                        bundle_id=eff_bundle,
-                        skipped_reason="no_window",
-                        elapsed_ms=_elapsed_ms(),
-                    )
+                return ScreenOcrResult(
+                    bundle_id=eff_bundle,
+                    skipped_reason="no_window",
+                    elapsed_ms=_elapsed_ms(),
                 )
-                return
 
             if not eff_title and target.window_title:
                 eff_title = target.window_title
@@ -1045,26 +1013,20 @@ def start_screen_ocr_async(
                 is_secure_field=_is_secure_now(),
             )
             if sens_win:
-                job._finish(
-                    ScreenOcrResult(
-                        bundle_id=eff_bundle,
-                        skipped_reason=win_reason or "sensitive_window",
-                        elapsed_ms=_elapsed_ms(),
-                    )
+                return ScreenOcrResult(
+                    bundle_id=eff_bundle,
+                    skipped_reason=win_reason or "sensitive_window",
+                    elapsed_ms=_elapsed_ms(),
                 )
-                return
 
             image = active_backend.capture_window_image(target.window_id)
             if image is None:
-                job._finish(
-                    ScreenOcrResult(
-                        bundle_id=eff_bundle,
-                        window_title=eff_title,
-                        skipped_reason="capture_failed",
-                        elapsed_ms=_elapsed_ms(),
-                    )
+                return ScreenOcrResult(
+                    bundle_id=eff_bundle,
+                    window_title=eff_title,
+                    skipped_reason="capture_failed",
+                    elapsed_ms=_elapsed_ms(),
                 )
-                return
 
             try:
                 raw_lines = active_backend.recognize_text(image)
@@ -1084,41 +1046,39 @@ def start_screen_ocr_async(
                 min_confidence=min_confidence,
             )
             if not distilled.dynamic_hotwords and not distilled.screen_text:
-                job._finish(
-                    ScreenOcrResult(
-                        bundle_id=eff_bundle,
-                        window_title=eff_title,
-                        skipped_reason="empty_ocr",
-                        elapsed_ms=_elapsed_ms(),
-                    )
-                )
-                return
-
-            job._finish(
-                ScreenOcrResult(
-                    en_hotwords=distilled.en_hotwords,
-                    zh_hotwords=distilled.zh_hotwords,
-                    dynamic_hotwords=distilled.dynamic_hotwords,
-                    screen_text=distilled.screen_text,
-                    window_title=eff_title,
+                return ScreenOcrResult(
                     bundle_id=eff_bundle,
-                    raw_line_count=distilled.raw_line_count,
-                    raw_char_count=distilled.raw_char_count,
-                    truncated=distilled.truncated,
+                    window_title=eff_title,
+                    skipped_reason="empty_ocr",
                     elapsed_ms=_elapsed_ms(),
-                    skipped_reason=None,
                 )
+
+            return ScreenOcrResult(
+                en_hotwords=distilled.en_hotwords,
+                zh_hotwords=distilled.zh_hotwords,
+                dynamic_hotwords=distilled.dynamic_hotwords,
+                screen_text=distilled.screen_text,
+                window_title=eff_title,
+                bundle_id=eff_bundle,
+                raw_line_count=distilled.raw_line_count,
+                raw_char_count=distilled.raw_char_count,
+                truncated=distilled.truncated,
+                elapsed_ms=_elapsed_ms(),
+                skipped_reason=None,
             )
         except Exception as exc:  # noqa: BLE001
             active_logger.warning("看屏取词后台任务异常：%s", exc)
-            job._finish(
-                ScreenOcrResult(
-                    bundle_id=eff_bundle,
-                    window_title=eff_title,
-                    skipped_reason="ocr_error",
-                    elapsed_ms=_elapsed_ms(),
-                )
+            return ScreenOcrResult(
+                bundle_id=eff_bundle,
+                window_title=eff_title,
+                skipped_reason="ocr_error",
+                elapsed_ms=_elapsed_ms(),
             )
+
+    def _worker() -> None:
+        with _autorelease_context():
+            result = _run_capture_and_ocr()
+        job._finish(result)
 
     thread = threading.Thread(target=_worker, name="screen-ocr-once", daemon=True)
     thread.start()

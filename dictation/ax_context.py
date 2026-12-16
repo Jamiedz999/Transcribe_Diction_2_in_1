@@ -34,18 +34,20 @@ def is_secure_event_input_enabled() -> bool:
     if sys.platform != "darwin":
         return False
     fn = _CARBON_SECURE_FN
-    if fn is None and not _CARBON_LOAD_ATTEMPTED:
+    if fn is None:
         with _CARBON_LOCK:
             if not _CARBON_LOAD_ATTEMPTED:
-                _CARBON_LOAD_ATTEMPTED = True
+                loaded_fn: Callable[[], int] | None = None
                 try:
                     carbon = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
                     secure_fn = carbon.IsSecureEventInputEnabled
                     secure_fn.argtypes = []
                     secure_fn.restype = ctypes.c_uint8
-                    _CARBON_SECURE_FN = secure_fn
+                    loaded_fn = secure_fn
                 except Exception:  # noqa: BLE001
-                    _CARBON_SECURE_FN = None
+                    loaded_fn = None
+                _CARBON_SECURE_FN = loaded_fn
+                _CARBON_LOAD_ATTEMPTED = True
             fn = _CARBON_SECURE_FN
     if fn is None:
         return False
@@ -191,18 +193,25 @@ class MacOSAXReader:
     ) -> None:
         self._ax_module = ax_module
         self._ax_loaded = ax_module is not None
+        self._ax_lock = threading.Lock()
         self._secure_input_fn = secure_input_fn or is_secure_event_input_enabled
 
     def _ax(self) -> Any | None:
-        if not self._ax_loaded:
-            self._ax_loaded = True
-            try:
-                import ApplicationServices as _ax  # type: ignore[import-not-found]
-            except Exception:  # noqa: BLE001
-                self._ax_module = None
-            else:
-                self._ax_module = _ax
-        return self._ax_module
+        mod = self._ax_module
+        if mod is not None:
+            return mod
+        with self._ax_lock:
+            if not self._ax_loaded:
+                loaded: Any | None = None
+                try:
+                    import ApplicationServices as _ax  # type: ignore[import-not-found]
+                except Exception:  # noqa: BLE001
+                    loaded = None
+                else:
+                    loaded = _ax
+                self._ax_module = loaded
+                self._ax_loaded = True
+            return self._ax_module
 
     def _set_timeout(self, ax: Any, element: Any, timeout_sec: float) -> None:
         if element is None or timeout_sec <= 0:
@@ -348,14 +357,19 @@ class MacOSAXReader:
         return str(val) if isinstance(val, str) else None
 
 
+_DEFAULT_READER_LOCK = threading.Lock()
 _DEFAULT_READER: MacOSAXReader | None = None
 
 
 def _get_default_reader() -> MacOSAXReader:
     global _DEFAULT_READER
-    if _DEFAULT_READER is None:
-        _DEFAULT_READER = MacOSAXReader()
-    return _DEFAULT_READER
+    reader = _DEFAULT_READER
+    if reader is not None:
+        return reader
+    with _DEFAULT_READER_LOCK:
+        if _DEFAULT_READER is None:
+            _DEFAULT_READER = MacOSAXReader()
+        return _DEFAULT_READER
 
 
 def is_secure_focused_element(
