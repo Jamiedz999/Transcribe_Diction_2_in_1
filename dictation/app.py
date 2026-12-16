@@ -126,6 +126,7 @@ is_secure_focused_element = _ax_context.is_secure_focused_element
 should_skip_auto_learning = _ax_context.should_skip_auto_learning
 
 OutputMuteGuard = _output_mute.OutputMuteGuard
+install_shutdown_handlers = _output_mute.install_shutdown_handlers
 
 _load_settings_file = _postprocess.load_settings
 _toggle_setting = _postprocess.toggle_setting
@@ -553,7 +554,10 @@ class Dictation:
         self.pending = 0  # 正在排队/识别的任务数
         self.settings = load_settings()
         self.output_mute = OutputMuteGuard(logger=log)
-        self.vad_guard = DictationVadGuard(logger=log)
+        self.vad_guard = DictationVadGuard(
+            normalizer=getattr(_audio_prep, "normalize_speech_loudness", None),
+            logger=log,
+        )
         self.recorder = None
         self.stream_session: StreamingDictationSession | None = None
         self._stream_cursor = 0
@@ -638,9 +642,11 @@ class Dictation:
         log.info("开始录音（%s）sr=%s", rec.name, rec.sr)
         self._cursor_context = None
         self._screen_ocr_job = None
-        if bool(self.settings.get("llm_polish")):
+        llm_enabled = bool(self.settings.get("llm_polish"))
+        screen_ocr_enabled = bool(self.settings.get("screen_ocr"))
+        if llm_enabled or screen_ocr_enabled:
             self._cursor_context = self._capture_cursor_context_safely()
-        if bool(self.settings.get("screen_ocr")):
+        if screen_ocr_enabled:
             self._screen_ocr_job = self._start_screen_ocr_safely(self._cursor_context)
         if not self.ready:
             self.coordinator.warmup()  # 边录音边加载模型
@@ -740,9 +746,12 @@ class Dictation:
         try:
             if cursor_ctx is not None:
                 is_secure = bool(cursor_ctx.is_secure_field) or is_secure_event_input_enabled()
+                if not is_secure and cursor_ctx.skipped_reason in ("not_trusted", "ax_error"):
+                    is_secure = is_secure_focused_element()
                 window_title = cursor_ctx.window_title
                 selected_text = cursor_ctx.selected_text
             else:
+                ax_enable_for_frontmost_app()
                 is_secure = is_secure_focused_element()
                 window_title = ""
                 selected_text = ""
@@ -795,7 +804,11 @@ class Dictation:
         app_name = frontmost_app_name()
         llm_enabled = bool(self.settings.get("llm_polish"))
         cursor_ctx: CursorContext | None = None
-        secure_on_stop = is_secure_focused_element() if (llm_enabled or screen_ocr_job is not None) else False
+        if llm_enabled or screen_ocr_job is not None:
+            ax_enable_for_frontmost_app()
+            secure_on_stop = is_secure_focused_element()
+        else:
+            secure_on_stop = False
         if secure_on_stop:
             if screen_ocr_job is not None:
                 log.info("结束录音时焦点为密码框/安全输入框，放弃本次看屏上下文")
@@ -810,6 +823,8 @@ class Dictation:
                 cursor_ctx = self._capture_cursor_context_safely()
             if cursor_ctx is not None and cursor_ctx.is_secure_field:
                 screen_ocr_job = None
+        elif captured_ctx is not None and captured_ctx.is_secure_field:
+            screen_ocr_job = None
         if screen_ocr_job is not None and is_sensitive_screen_target(bundle_id=frontmost_bundle_id()):
             log.info("结束录音时前台为敏感应用，放弃本次看屏上下文")
             screen_ocr_job = None
@@ -908,22 +923,18 @@ class Dictation:
         context_str = " ".join(hotwords_list)
         screen_text = screen_res.screen_text if (screen_res is not None and screen_res.screen_text) else None
 
+        prepared_16k = _audio_prep.prepare_batch_audio(job.audio, job.sr, normalize_loudness=False)
+
         def _batch_transcribe(audio_arr, audio_sr: int, ctx: str) -> str:
-            prepared = _audio_prep.prepare_batch_audio(audio_arr, audio_sr)
-            if prepared.loudness is not None and prepared.loudness.applied:
-                log.info(
-                    "远场响度温和拉升 +%.1fdB（RMS %.4f -> %.4f%s）",
-                    prepared.loudness.gain_db,
-                    prepared.loudness.rms_before,
-                    prepared.loudness.rms_after,
-                    "，已峰值限幅" if prepared.loudness.peak_limited else "",
-                )
-            result = transcribe((prepared.audio, prepared.sample_rate), model=model_obj, context=ctx)
+            if audio_sr != _audio_prep.TARGET_SAMPLE_RATE:
+                audio_arr = _audio_prep.resample_to_16k(audio_arr, audio_sr)
+                audio_sr = _audio_prep.TARGET_SAMPLE_RATE
+            result = transcribe((audio_arr, audio_sr), model=model_obj, context=ctx)
             return (result.text or "").strip()
 
         guarded = self.vad_guard.transcribe_with_guards(
-            job.audio,
-            job.sr,
+            prepared_16k.audio,
+            prepared_16k.sample_rate,
             batch_transcribe=_batch_transcribe,
             hotwords=hotwords_list,
             context_str=context_str,
@@ -1494,7 +1505,7 @@ class MenuController(NSObject):
     def toggleScreenOcr_(self, sender) -> None:
         on = _toggle_setting(SETTINGS_FILE, DICT.settings, "screen_ocr")
         sender.setState_(1 if on else 0)
-        log.info("看屏取词（实验）：%s", "开" if on else "关")
+        log.info("看屏取词：%s", "开" if on else "关")
         if on and not has_screen_capture_permission():
             log.info("已开启看屏取词，但缺少「屏幕录制」权限，发起一次系统授权请求并提示用户")
             request_screen_capture_permission()
@@ -1524,6 +1535,13 @@ class MenuController(NSObject):
         if DICT is not None:
             DICT.stop_services()
         NSApplication.sharedApplication().terminate_(None)
+
+
+class AppDelegate(NSObject):
+    def applicationWillTerminate_(self, notification) -> None:
+        log.info("收到系统退出通知（applicationWillTerminate）")
+        if DICT is not None:
+            DICT.stop_services()
 
 
 DICT: Dictation | None = None
@@ -1582,6 +1600,8 @@ def main() -> None:
     app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
 
     DICT = Dictation()
+    app_delegate = AppDelegate.alloc().init()
+    app.setDelegate_(app_delegate)
 
     # 菜单栏图标
     status_item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSVariableStatusItemLength)
@@ -1638,7 +1658,7 @@ def main() -> None:
     stream_item.setState_(1 if DICT.settings.get("streaming_dictation", True) else 0)
     menu.addItem_(stream_item)
     screen_ocr_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-        "看屏取词（实验）", "toggleScreenOcr:", ""
+        "看屏取词", "toggleScreenOcr:", ""
     )
     screen_ocr_item.setTarget_(controller)
     screen_ocr_item.setState_(1 if DICT.settings.get("screen_ocr", False) else 0)
@@ -1661,7 +1681,7 @@ def main() -> None:
         mi.setTarget_(controller)
         menu.addItem_(mi)
     status_item.setMenu_(menu)
-    _KEEP = (status_item, controller, menu, profile_submenu)  # 防止被回收
+    _KEEP = (status_item, controller, menu, profile_submenu, app_delegate)  # 防止被回收
 
     # 权限：输入监控（监听 Fn）、辅助功能（模拟粘贴、读输入框）
     if not Quartz.CGPreflightListenEventAccess():
@@ -1679,6 +1699,7 @@ def main() -> None:
     DICT.install_tap()
     DICT.start_services()
     atexit.register(DICT.stop_services)
+    install_shutdown_handlers(DICT.stop_services, logger=log)
     if not (Quartz.CGPreflightListenEventAccess() and Quartz.CGPreflightPostEventAccess()):
         DICT.set_status("请在系统设置里授予权限")
         AppHelper.callLater(2.0, _wait_permissions_then_restart)

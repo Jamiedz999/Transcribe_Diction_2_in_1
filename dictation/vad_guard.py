@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import inspect
 import logging
 import math
 import re
@@ -62,12 +63,13 @@ class VadGuardConfig:
     vad_min_silence_ms: int = 400
     edge_pad_ms: int = 450
 
-    # Soft-speech boost & re-check parameters
+    # Soft-speech boost & re-check parameters (aligned with dictation/audio_prep.py #28)
     min_boost_recheck_sec: float = 0.5
     target_rms_dbfs: float = -20.0
-    silence_floor_dbfs: float = -68.0
-    max_gain_db: float = 28.0
-    peak_limit: float = 0.95
+    silence_floor_dbfs: float = -54.0
+    max_gain_db: float = 20.0
+    peak_limit: float = 0.89
+    min_boost_db: float = 3.0
 
     # Hallucination guard (speech rate + 80-400 Hz F0 vocal periodicity)
     hallucination_max_clip_sec: float = 30.0
@@ -94,6 +96,10 @@ class BoostResult:
     applied: bool
     gain_db: float
     active_rms_dbfs: float
+    rms_before: float = 0.0
+    rms_after: float = 0.0
+    peak_limited: bool = False
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -146,6 +152,9 @@ class VadAnalysisResult:
     original_duration_sec: float
     boost_rescued: bool = False
     boost_gain_db: float = 0.0
+    normalized_in_vad: bool = False
+    f0_rescued: bool = False
+    periodicity: VocalPeriodicityResult | None = None
     degraded: bool = False
     degraded_reason: str | None = None
 
@@ -178,12 +187,12 @@ def _compute_active_rms(arr: np.ndarray, sample_rate: int) -> float:
     return float(np.percentile(frame_rms, 90))
 
 
-def _soft_limit(audio: np.ndarray, peak_limit: float) -> np.ndarray:
+def _soft_limit(audio: np.ndarray, peak_limit: float) -> tuple[np.ndarray, bool]:
     ceiling = max(0.1, min(1.0, float(peak_limit)))
-    knee = ceiling * 0.88
+    knee = ceiling * 0.70
     abs_x = np.abs(audio)
-    if float(np.max(abs_x)) <= knee:
-        return audio.astype(np.float32, copy=False)
+    if audio.size == 0 or float(np.max(abs_x)) <= knee:
+        return audio.astype(np.float32, copy=False), False
     headroom = max(1e-6, ceiling - knee)
     out = audio.astype(np.float64, copy=True)
     over = abs_x > knee
@@ -191,7 +200,7 @@ def _soft_limit(audio: np.ndarray, peak_limit: float) -> np.ndarray:
     compressed = knee + headroom * np.tanh(excess)
     out[over] = np.sign(out[over]) * compressed
     np.clip(out, -ceiling, ceiling, out=out)
-    return out.astype(np.float32)
+    return out.astype(np.float32), True
 
 
 def boost_soft_speech(
@@ -199,37 +208,106 @@ def boost_soft_speech(
     *,
     sample_rate: int = SAMPLE_RATE,
     target_rms_dbfs: float = -20.0,
-    silence_floor_dbfs: float = -68.0,
-    max_gain_db: float = 28.0,
-    peak_limit: float = 0.95,
+    silence_floor_dbfs: float = -54.0,
+    max_gain_db: float = 20.0,
+    peak_limit: float = 0.89,
+    min_boost_db: float = 3.0,
 ) -> BoostResult:
-    """Gently lift quiet speech toward target RMS with a silence floor, max gain cap, and soft limiter."""
+    """Gently lift quiet speech toward target RMS with a silence floor, max gain cap, and soft limiter.
+
+    Delegates to ``audio_prep.normalize_speech_loudness`` when installed so VAD rescue and batch
+    preparation share a single source of truth; keeps an aligned pure-NumPy fallback otherwise.
+    """
+    if _audio_prep is not None and callable(getattr(_audio_prep, "normalize_speech_loudness", None)):
+        res = _audio_prep.normalize_speech_loudness(
+            audio,
+            sample_rate=sample_rate,
+            target_dbfs=target_rms_dbfs,
+            silence_floor_dbfs=silence_floor_dbfs,
+            max_gain_db=max_gain_db,
+            peak_ceiling=peak_limit,
+            min_boost_db=min_boost_db,
+        )
+        active_dbfs = 20.0 * math.log10(max(res.rms_before, 1e-12)) if res.rms_before > 0.0 else -120.0
+        return BoostResult(
+            audio=res.audio,
+            applied=bool(res.applied),
+            gain_db=float(res.gain_db),
+            active_rms_dbfs=active_dbfs,
+            rms_before=float(res.rms_before),
+            rms_after=float(res.rms_after),
+            peak_limited=bool(res.peak_limited),
+            reason=str(res.reason),
+        )
+
     arr = np.asarray(audio, dtype=np.float32).reshape(-1)
     if arr.size == 0:
-        return BoostResult(audio=arr, applied=False, gain_db=0.0, active_rms_dbfs=-120.0)
+        return BoostResult(
+            audio=arr,
+            applied=False,
+            gain_db=0.0,
+            active_rms_dbfs=-120.0,
+            rms_before=0.0,
+            rms_after=0.0,
+            peak_limited=False,
+            reason="empty",
+        )
 
     active_rms = _compute_active_rms(arr, sample_rate)
     active_rms_dbfs = 20.0 * math.log10(max(active_rms, 1e-12))
 
     if active_rms_dbfs < silence_floor_dbfs:
-        return BoostResult(audio=arr.copy(), applied=False, gain_db=0.0, active_rms_dbfs=active_rms_dbfs)
+        return BoostResult(
+            audio=arr.copy(),
+            applied=False,
+            gain_db=0.0,
+            active_rms_dbfs=active_rms_dbfs,
+            rms_before=active_rms,
+            rms_after=active_rms,
+            peak_limited=False,
+            reason="below_silence_floor",
+        )
 
     desired_gain_db = target_rms_dbfs - active_rms_dbfs
-    if desired_gain_db <= 0.5:
-        return BoostResult(audio=arr.copy(), applied=False, gain_db=0.0, active_rms_dbfs=active_rms_dbfs)
+    if desired_gain_db < min_boost_db:
+        return BoostResult(
+            audio=arr.copy(),
+            applied=False,
+            gain_db=0.0,
+            active_rms_dbfs=active_rms_dbfs,
+            rms_before=active_rms,
+            rms_after=active_rms,
+            peak_limited=False,
+            reason="already_loud_enough",
+        )
 
+    capped = desired_gain_db > max_gain_db
     gain_db = min(float(max_gain_db), float(desired_gain_db))
     if gain_db <= 0.0:
-        return BoostResult(audio=arr.copy(), applied=False, gain_db=0.0, active_rms_dbfs=active_rms_dbfs)
+        return BoostResult(
+            audio=arr.copy(),
+            applied=False,
+            gain_db=0.0,
+            active_rms_dbfs=active_rms_dbfs,
+            rms_before=active_rms,
+            rms_after=active_rms,
+            peak_limited=False,
+            reason="already_loud_enough",
+        )
 
     linear_gain = 10.0 ** (gain_db / 20.0)
     boosted = arr.astype(np.float64) * linear_gain
-    limited = _soft_limit(boosted, peak_limit=peak_limit)
+    limited, peak_limited = _soft_limit(boosted, peak_limit=peak_limit)
+    after_rms = _compute_active_rms(limited, sample_rate)
     return BoostResult(
         audio=limited,
         applied=True,
         gain_db=gain_db,
         active_rms_dbfs=active_rms_dbfs,
+        rms_before=active_rms,
+        rms_after=after_rms,
+        peak_limited=peak_limited,
+        reason="boosted_gain_capped" if capped else "boosted",
     )
 
 
@@ -577,6 +655,26 @@ def _resample_16k(audio: np.ndarray, sample_rate: int) -> np.ndarray:
     return np.interp(dst_x, src_x, arr).astype(np.float32)
 
 
+def _call_normalizer(normalizer: Callable[..., Any], audio: np.ndarray, sample_rate: int) -> Any:
+    try:
+        sig = inspect.signature(normalizer)
+    except (TypeError, ValueError):
+        return normalizer(audio, sample_rate=sample_rate)
+
+    params = sig.parameters
+    if "sample_rate" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return normalizer(audio, sample_rate=sample_rate)
+
+    positional = [
+        p
+        for p in params.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if len(positional) >= 2 or any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params.values()):
+        return normalizer(audio, sample_rate)
+    return normalizer(audio)
+
+
 def _apply_normalizer(
     audio: np.ndarray,
     sample_rate: int,
@@ -592,20 +690,31 @@ def _apply_normalizer(
             silence_floor_dbfs=config.silence_floor_dbfs,
             max_gain_db=config.max_gain_db,
             peak_limit=config.peak_limit,
+            min_boost_db=config.min_boost_db,
+        )
+
+    out = _call_normalizer(normalizer, audio, sample_rate)
+
+    if isinstance(out, BoostResult):
+        return out
+    if hasattr(out, "audio") and hasattr(out, "applied") and hasattr(out, "gain_db"):
+        boosted_arr = np.asarray(getattr(out, "audio"), dtype=np.float32).reshape(-1)
+        rms_before = float(getattr(out, "rms_before", 0.0))
+        rms_after = float(getattr(out, "rms_after", rms_before))
+        active_dbfs = 20.0 * math.log10(max(rms_before, 1e-12)) if rms_before > 0.0 else -120.0
+        return BoostResult(
+            audio=boosted_arr,
+            applied=bool(getattr(out, "applied")),
+            gain_db=float(getattr(out, "gain_db")),
+            active_rms_dbfs=active_dbfs,
+            rms_before=rms_before,
+            rms_after=rms_after,
+            peak_limited=bool(getattr(out, "peak_limited", False)),
+            reason=str(getattr(out, "reason", "")),
         )
 
     before_rms = _compute_active_rms(audio, sample_rate)
     before_dbfs = 20.0 * math.log10(max(before_rms, 1e-12))
-    try:
-        out = normalizer(audio, sample_rate=sample_rate)
-    except TypeError:
-        try:
-            out = normalizer(audio, sample_rate)
-        except TypeError:
-            out = normalizer(audio)
-
-    if isinstance(out, BoostResult):
-        return out
     if hasattr(out, "audio"):
         boosted_arr = np.asarray(getattr(out, "audio"), dtype=np.float32).reshape(-1)
     elif isinstance(out, tuple) and out:
@@ -620,7 +729,14 @@ def _apply_normalizer(
     else:
         gain_db = 0.0
         applied = bool(boosted_arr.shape == audio.shape and not np.allclose(boosted_arr, audio))
-    return BoostResult(audio=boosted_arr, applied=applied, gain_db=gain_db, active_rms_dbfs=before_dbfs)
+    return BoostResult(
+        audio=boosted_arr,
+        applied=applied,
+        gain_db=gain_db,
+        active_rms_dbfs=before_dbfs,
+        rms_before=before_rms,
+        rms_after=after_rms,
+    )
 
 
 class DictationVadGuard:
@@ -745,6 +861,10 @@ class DictationVadGuard:
         work_16k = audio_16k
         boost_rescued = False
         boost_gain_db = 0.0
+        f0_candidate_orig: np.ndarray | None = None
+        f0_candidate_16k: np.ndarray | None = None
+        f0_boost_applied = False
+        f0_boost_gain = 0.0
 
         try:
             raw_spans = self._extract_raw_spans(vad, audio_16k)
@@ -764,13 +884,86 @@ class DictationVadGuard:
                         work_16k = boosted_16k
                         boost_rescued = True
                         boost_gain_db = boosted.gain_db
+                    else:
+                        f0_candidate_orig = boosted.audio
+                        f0_candidate_16k = boosted_16k
+                        f0_boost_applied = True
+                        f0_boost_gain = boosted.gain_db
+                else:
+                    is_below_floor = (
+                        boosted.reason in ("below_silence_floor", "empty")
+                        or boosted.active_rms_dbfs < self.config.silence_floor_dbfs
+                    )
+                    if not is_below_floor:
+                        f0_candidate_orig = orig_audio
+                        f0_candidate_16k = audio_16k
         except Exception as exc:  # noqa: BLE001
             reason = str(exc) or exc.__class__.__name__
             self._logger.warning("Silero VAD 运行异常，已平滑降级为原始流程（原因：%s）", reason)
             return self._degraded_result(orig_audio, sr, audio_16k, orig_dur, reason)
 
-        elapsed_ms = (time.monotonic() - t0) * 1000.0
         if not raw_spans:
+            if f0_candidate_16k is not None and f0_candidate_orig is not None:
+                periodicity = analyze_vocal_periodicity(
+                    f0_candidate_16k,
+                    sample_rate=SAMPLE_RATE,
+                    config=self.config,
+                )
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+                if periodicity.has_vocal_periodicity:
+                    f0_desc = f"{periodicity.median_f0_hz:.0f}Hz" if periodicity.median_f0_hz is not None else "n/a"
+                    boost_desc = f"放大 +%.1fdB 后" % f0_boost_gain if f0_boost_applied else ""
+                    self._logger.info(
+                        "VAD %s未检出人声，但 80–400 Hz 基频周期检验救回（F0≈%s, voiced=%d/%d, ratio=%.2f，用时 %.1fms）",
+                        boost_desc,
+                        f0_desc,
+                        periodicity.voiced_frames,
+                        periodicity.active_frames,
+                        periodicity.voiced_ratio,
+                        elapsed_ms,
+                    )
+                    return VadAnalysisResult(
+                        has_speech=True,
+                        trimmed_audio=f0_candidate_orig,
+                        trimmed_sr=sr,
+                        trimmed_16k=f0_candidate_16k,
+                        raw_spans=(),
+                        effective_speech_sec=max(periodicity.voiced_sec, 0.05),
+                        trim_start_sec=0.0,
+                        trim_end_sec=orig_dur,
+                        original_duration_sec=orig_dur,
+                        boost_rescued=f0_boost_applied,
+                        boost_gain_db=f0_boost_gain,
+                        normalized_in_vad=True,
+                        f0_rescued=True,
+                        periodicity=periodicity,
+                        degraded=False,
+                        degraded_reason=None,
+                    )
+                self._logger.info(
+                    "VAD 拦截：%.2fs 音频%s未检测到有效人声，且缺少 80–400 Hz 人声基频周期振动"
+                    "（voiced=%d/%d, ratio=%.2f，用时 %.1fms）",
+                    orig_dur,
+                    "放大后仍" if f0_boost_applied else "",
+                    periodicity.voiced_frames,
+                    periodicity.active_frames,
+                    periodicity.voiced_ratio,
+                    elapsed_ms,
+                )
+                return VadAnalysisResult(
+                    has_speech=False,
+                    trimmed_audio=np.zeros(0, dtype=np.float32),
+                    trimmed_sr=sr,
+                    trimmed_16k=np.zeros(0, dtype=np.float32),
+                    raw_spans=(),
+                    effective_speech_sec=0.0,
+                    trim_start_sec=0.0,
+                    trim_end_sec=0.0,
+                    original_duration_sec=orig_dur,
+                    periodicity=periodicity,
+                )
+
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
             self._logger.info("VAD 拦截：%.2fs 音频未检测到有效人声（用时 %.1fms）", orig_dur, elapsed_ms)
             return VadAnalysisResult(
                 has_speech=False,
@@ -783,6 +976,8 @@ class DictationVadGuard:
                 trim_end_sec=0.0,
                 original_duration_sec=orig_dur,
             )
+
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
 
         effective_speech_sec = float(sum(seg.duration_sec for seg in raw_spans))
         pad_16k = int(round(SAMPLE_RATE * self.config.edge_pad_ms / 1000.0))
@@ -828,13 +1023,14 @@ class DictationVadGuard:
             original_duration_sec=orig_dur,
             boost_rescued=boost_rescued,
             boost_gain_db=boost_gain_db,
+            normalized_in_vad=boost_rescued,
             degraded=False,
             degraded_reason=None,
         )
 
     def _prepare_batch_audio(self, vad_res: VadAnalysisResult) -> np.ndarray:
-        """Return trimmed audio gently boosted if quiet (no-op when already loud, rescued, or VAD degraded)."""
-        if vad_res.degraded or vad_res.boost_rescued or vad_res.trimmed_audio.size == 0:
+        """Return trimmed audio gently normalized ONCE if quiet (no-op when already loud or normalized)."""
+        if vad_res.normalized_in_vad or vad_res.boost_rescued or vad_res.trimmed_audio.size == 0:
             return vad_res.trimmed_audio
         boosted = _apply_normalizer(
             vad_res.trimmed_audio,
@@ -842,7 +1038,16 @@ class DictationVadGuard:
             normalizer=self._normalizer,
             config=self.config,
         )
-        return boosted.audio if boosted.applied else vad_res.trimmed_audio
+        if boosted.applied:
+            self._logger.info(
+                "远场响度温和拉升 +%.1fdB（RMS %.4f -> %.4f%s）",
+                boosted.gain_db,
+                boosted.rms_before,
+                boosted.rms_after,
+                "，已峰值限幅" if boosted.peak_limited else "",
+            )
+            return boosted.audio
+        return vad_res.trimmed_audio
 
     def transcribe_with_guards(
         self,
@@ -885,13 +1090,14 @@ class DictationVadGuard:
         used_streaming = False
         used_batch_fallback = False
 
-        if vad_res.boost_rescued:
+        if vad_res.boost_rescued or vad_res.f0_rescued:
             if streaming_session is not None:
                 streaming_session.abort()
                 used_batch_fallback = True
             t0 = time.monotonic()
             raw_text = (batch_transcribe(_get_batch_audio(), trimmed_sr, context_str) or "").strip()
-            self._logger.info("轻声救回整段识别 %.2fs 音频用时 %.2fs", trimmed_dur, time.monotonic() - t0)
+            rescue_label = "基频检验救回" if vad_res.f0_rescued else "轻声救回"
+            self._logger.info("%s整段识别 %.2fs 音频用时 %.2fs", rescue_label, trimmed_dur, time.monotonic() - t0)
         elif streaming_session is not None:
             fin = streaming_session.finalize_on_worker(
                 model_obj,

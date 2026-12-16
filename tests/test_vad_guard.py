@@ -1,13 +1,17 @@
 """Unit and integration tests for dictation/vad_guard.py (GitHub Issue #26)."""
 from __future__ import annotations
 
+import contextlib
 import logging
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -445,11 +449,134 @@ class TestDictationVadGuardAnalyze(unittest.TestCase):
         res_clicks = guard.analyze_audio(_make_keyboard_clicks(2.0, sr=sr), sr)
         self.assertFalse(res_clicks.has_speech)
 
-        # Very quiet speech (-60 dBFS, where un-boosted Silero misses it) gets rescued by soft-speech boost
-        very_quiet = _make_voiced_speech(2.0, f0_hz=150.0, sr=sr, rms=0.0009)
-        res_soft = guard.analyze_audio(very_quiet, sr)
+        # Quiet far-field speech (-36 dBFS, above -54 dBFS silence floor) missed by un-boosted Silero gets rescued
+        quiet_far_field = _make_voiced_speech(2.0, f0_hz=280.0, sr=sr, rms=0.0158)
+        res_soft = guard.analyze_audio(quiet_far_field, sr)
         self.assertTrue(res_soft.has_speech)
         self.assertTrue(res_soft.boost_rescued)
+        self.assertLessEqual(res_soft.boost_gain_db, 20.0 + 1e-6)
+        self.assertLessEqual(float(np.max(np.abs(res_soft.trimmed_audio))), 0.89 + 1e-6)
+
+        # Ultra-faint audio below -54 dBFS silence floor (-60 dBFS) must NOT be boosted even by soft-speech retry
+        below_floor = _make_voiced_speech(2.0, f0_hz=150.0, sr=sr, rms=0.0009)
+        res_below = guard.analyze_audio(below_floor, sr)
+        self.assertFalse(res_below.has_speech)
+        self.assertFalse(res_below.boost_rescued)
+
+    def test_post_boost_zero_vad_checks_f0_and_intercepts_fan_noise_and_clicks_with_log(self) -> None:
+        sr = 16000
+        # VAD misses even after boost (e.g. threshold 0.99); fan noise & clicks are above -54 dBFS
+        for label, noise in (
+            ("quiet_fan_rumble", _make_fan_rumble(2.0, sr=sr, rms=0.012)),
+            ("loud_fan_rumble", _make_fan_rumble(2.0, sr=sr, rms=0.12)),
+            ("keyboard_clicks", _make_keyboard_clicks(2.0, sr=sr)),
+        ):
+            with self.subTest(case=label):
+                fake_vad = _EnergyFakeVad(rms_threshold=0.99)
+                guard = DictationVadGuard(vad_factory=lambda fv=fake_vad: fv)
+                with self.assertLogs("qwen-dictation", level="INFO") as cm:
+                    res = guard.analyze_audio(noise, sr)
+
+                self.assertFalse(res.has_speech)
+                self.assertFalse(res.f0_rescued)
+                self.assertIsNotNone(res.periodicity)
+                assert res.periodicity is not None
+                self.assertFalse(res.periodicity.has_vocal_periodicity)
+                logs = "\n".join(cm.output)
+                self.assertIn("80–400 Hz", logs)
+                self.assertIn("voiced=", logs)
+
+                # End-to-end transcribe_with_guards aborts streaming, skips ASR, and returns NO_SPEECH_HUD_HINT.
+                session = _FakeStreamingSession("噪音产生的幻觉")
+                batch_called = False
+
+                def _batch(_a, _sr, _ctx):
+                    nonlocal batch_called
+                    batch_called = True
+                    return "should not run"
+
+                g_res = guard.transcribe_with_guards(
+                    noise,
+                    sr,
+                    batch_transcribe=_batch,
+                    streaming_session=session,
+                )
+                self.assertTrue(g_res.intercepted)
+                self.assertEqual(g_res.intercept_reason, "no_speech")
+                self.assertEqual(g_res.hud_hint, NO_SPEECH_HUD_HINT)
+                self.assertTrue(session.aborted)
+                self.assertFalse(batch_called)
+
+    def test_post_boost_zero_vad_rescues_real_voiced_150hz_speech_via_f0_and_keeps_post_asr_guards(self) -> None:
+        sr = 16000
+        # Quiet far-field 150 Hz voiced speech (-36 dBFS, above -54 dBFS) missed by VAD even after boost
+        voiced_quiet = _make_voiced_speech(2.0, f0_hz=150.0, sr=sr, rms=0.0158)
+        fake_vad = _EnergyFakeVad(rms_threshold=0.99)
+        norm_calls = 0
+
+        from dictation.audio_prep import normalize_speech_loudness
+
+        def _counting_norm(audio: np.ndarray, *, sample_rate: int = 16000):
+            nonlocal norm_calls
+            norm_calls += 1
+            return normalize_speech_loudness(audio, sample_rate=sample_rate)
+
+        guard = DictationVadGuard(vad_factory=lambda: fake_vad, normalizer=_counting_norm)
+        with self.assertLogs("qwen-dictation", level="INFO") as cm:
+            res = guard.analyze_audio(voiced_quiet, sr)
+
+        self.assertTrue(res.has_speech)
+        self.assertTrue(res.f0_rescued)
+        self.assertTrue(res.boost_rescued)
+        self.assertTrue(res.normalized_in_vad)
+        self.assertIsNotNone(res.periodicity)
+        assert res.periodicity is not None
+        self.assertTrue(res.periodicity.has_vocal_periodicity)
+        self.assertAlmostEqual(res.periodicity.median_f0_hz or 0.0, 150.0, delta=25.0)
+        self.assertLessEqual(float(np.max(np.abs(res.trimmed_audio))), 0.89 + 1e-6)
+        self.assertGreater(float(np.sqrt(np.mean(res.trimmed_audio**2))), 0.06)
+        self.assertTrue(any("80–400 Hz" in line and "救回" in line for line in cm.output), cm.output)
+
+        # Through transcribe_with_guards: aborts streaming, proceeds to batch ASR with boosted audio
+        # (normalized strictly ONCE), AND post-ASR hotword-dump circuit breaker still applies!
+        norm_calls = 0
+        session = _FakeStreamingSession("")
+        hotwords = ["Qwen3-ASR", "PyTorch", "Kubernetes", "Silero"]
+        seen_batch: list[tuple[np.ndarray, int, str]] = []
+
+        def _batch_fn(audio, audio_sr, ctx):
+            seen_batch.append((audio.copy(), audio_sr, ctx))
+            if ctx:
+                return "Qwen3-ASR PyTorch Kubernetes Silero"
+            return "被基频检验救回的真实轻声语音"
+
+        g_res = guard.transcribe_with_guards(
+            voiced_quiet,
+            sr,
+            batch_transcribe=_batch_fn,
+            hotwords=hotwords,
+            context_str=" ".join(hotwords),
+            streaming_session=session,
+        )
+        self.assertFalse(g_res.intercepted)
+        self.assertTrue(g_res.vad_analysis.f0_rescued)
+        self.assertTrue(g_res.used_batch_fallback)
+        self.assertTrue(g_res.hotword_dump_retried)
+        self.assertTrue(session.aborted)
+        self.assertEqual(norm_calls, 1, "F0-rescued boosted audio must not be double-normalized")
+        self.assertEqual(len(seen_batch), 2)
+        self.assertEqual(seen_batch[1][2], "")
+        self.assertEqual(g_res.raw_text, "被基频检验救回的真实轻声语音")
+
+        # Also verify loud (-18 dBFS) voiced 150 Hz speech missed by VAD is rescued via F0 without altering gain.
+        voiced_loud = _make_voiced_speech(1.5, f0_hz=150.0, sr=sr, rms=0.12)
+        norm_calls = 0
+        res_loud = guard.analyze_audio(voiced_loud, sr)
+        self.assertTrue(res_loud.has_speech)
+        self.assertTrue(res_loud.f0_rescued)
+        self.assertFalse(res_loud.boost_rescued)
+        self.assertTrue(res_loud.normalized_in_vad)
+        np.testing.assert_array_equal(res_loud.trimmed_audio, voiced_loud)
 
 
 class _FakeStreamingSession:
@@ -884,6 +1011,264 @@ class TestGuardedTranscriptionPipeline(unittest.TestCase):
         self.assertIn("DictationVadGuard", app_src)
         self.assertIn("transcribe_with_guards", app_src)
         self.assertIn("NO_SPEECH_HUD_HINT", app_src)
+
+    def test_default_vad_guard_aligns_with_audio_prep_silence_floor_gain_cap_peak_ceiling_and_near_field_passthrough(
+        self,
+    ) -> None:
+        import dictation.vad_guard as vg
+
+        cfg = VadGuardConfig()
+        self.assertEqual(cfg.silence_floor_dbfs, -54.0)
+        self.assertEqual(cfg.max_gain_db, 20.0)
+        self.assertEqual(cfg.peak_limit, 0.89)
+        self.assertEqual(cfg.min_boost_db, 3.0)
+
+        sr = 16000
+        # 1. Audio below -54 dBFS silence floor (-60 dBFS, rms=0.001) must NEVER be boosted.
+        below_floor = _make_voiced_speech(1.5, f0_hz=150.0, sr=sr, rms=0.001)
+        # 2. Normal clear near-field speech (-22 dBFS, rms=0.0794) must pass through untouched.
+        near_field = _make_voiced_speech(1.5, f0_hz=175.0, sr=sr, rms=0.0794)
+        # 3. Very quiet whisper just above silence floor (-49 dBFS, rms=0.0035) + spike -> max +20 dB & peak <= 0.89.
+        whisper = _make_voiced_speech(1.5, f0_hz=180.0, sr=sr, rms=0.0035)
+        whisper[sr // 2] = 0.25
+
+        for label, use_audio_prep in (("unified_audio_prep", True), ("standalone_fallback", False)):
+            with self.subTest(mode=label):
+                ctx = contextlib.nullcontext() if use_audio_prep else mock.patch.object(vg, "_audio_prep", None)
+                with ctx:
+                    res_floor = boost_soft_speech(below_floor, sample_rate=sr)
+                    self.assertFalse(res_floor.applied)
+                    self.assertEqual(res_floor.gain_db, 0.0)
+                    np.testing.assert_array_equal(res_floor.audio, below_floor)
+
+                    res_near = boost_soft_speech(near_field, sample_rate=sr)
+                    self.assertFalse(res_near.applied)
+                    self.assertEqual(res_near.gain_db, 0.0)
+                    np.testing.assert_array_equal(res_near.audio, near_field)
+
+                    res_whisper = boost_soft_speech(whisper, sample_rate=sr)
+                    self.assertTrue(res_whisper.applied)
+                    self.assertLessEqual(res_whisper.gain_db, 20.0 + 1e-6)
+                    self.assertLessEqual(float(np.max(np.abs(res_whisper.audio))), 0.89 + 1e-6)
+
+        # VAD soft-speech retry must NOT boost audio below -54 dBFS silence floor.
+        fake_vad = _EnergyFakeVad(rms_threshold=0.03)
+        guard = DictationVadGuard(vad_factory=lambda: fake_vad)
+        res_vad_floor = guard.analyze_audio(below_floor, sr)
+        self.assertFalse(res_vad_floor.has_speech)
+        self.assertFalse(res_vad_floor.boost_rescued)
+        self.assertEqual(fake_vad.calls, 1)
+
+    def test_app_run_dictation_job_resamples_once_and_normalizes_at_most_once_without_double_boost(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            harness = textwrap.dedent(
+                f"""
+                import os, sys, types
+                from pathlib import Path
+                repo_root = Path({str(repo_root)!r})
+                sys.path.insert(0, str(repo_root))
+
+                class _DummyObj:
+                    def __getattr__(self, _name):
+                        return lambda *a, **kw: self
+                    def __call__(self, *a, **kw):
+                        return self
+
+                appkit = types.ModuleType("AppKit")
+                for attr in (
+                    "NSApplication", "NSApplicationActivationPolicyAccessory",
+                    "NSBackingStoreBuffered", "NSColor", "NSEvent", "NSFont",
+                    "NSFontWeightMedium", "NSImage", "NSMakeRect", "NSMenu",
+                    "NSMenuItem", "NSMouseInRect", "NSPanel", "NSPasteboard",
+                    "NSPasteboardItem", "NSPasteboardTypeString", "NSScreen",
+                    "NSStatusBar", "NSStatusWindowLevel", "NSTextField",
+                    "NSVariableStatusItemLength", "NSView",
+                    "NSWindowCollectionBehaviorCanJoinAllSpaces",
+                    "NSWindowCollectionBehaviorFullScreenAuxiliary",
+                    "NSWindowCollectionBehaviorStationary",
+                    "NSWindowStyleMaskBorderless",
+                    "NSWindowStyleMaskNonactivatingPanel",
+                    "NSWorkspace",
+                ):
+                    setattr(appkit, attr, _DummyObj())
+                sys.modules["AppKit"] = appkit
+
+                foundation = types.ModuleType("Foundation")
+                class _NSObject:
+                    @classmethod
+                    def alloc(cls):
+                        return cls()
+                    def init(self):
+                        return self
+                foundation.NSObject = _NSObject
+                sys.modules["Foundation"] = foundation
+
+                quartz = types.ModuleType("Quartz")
+                quartz.CABasicAnimation = _DummyObj()
+                sys.modules["Quartz"] = quartz
+                sys.modules["ApplicationServices"] = types.ModuleType("ApplicationServices")
+
+                pyobjc_tools = types.ModuleType("PyObjCTools")
+                app_helper = types.ModuleType("PyObjCTools.AppHelper")
+                app_helper.callLater = lambda *a, **kw: None
+                app_helper.callAfter = lambda *a, **kw: None
+                app_helper.runEventLoop = lambda *a, **kw: None
+                pyobjc_tools.AppHelper = app_helper
+                sys.modules["PyObjCTools"] = pyobjc_tools
+                sys.modules["PyObjCTools.AppHelper"] = app_helper
+
+                rec_mod = types.ModuleType("recorder")
+                rec_mod.RawRecorder = _DummyObj
+                rec_mod.HybridRecorder = _DummyObj
+                rec_mod.release_warm_vp = lambda: None
+                sys.modules["recorder"] = rec_mod
+
+                import numpy as np
+                _orig_stdout, _orig_stderr = sys.stdout, sys.stderr
+                import dictation.app as app_mod
+                sys.stdout, sys.stderr = _orig_stdout, _orig_stderr
+                from dictation import audio_prep as ap
+
+                app_mod.HUD = lambda: _DummyObj()
+                app_mod.HOTWORDS_FILE.parent.mkdir(parents=True, exist_ok=True)
+                app_mod.HOTWORDS_FILE.write_text("Alpha\\nBeta\\nGamma\\nDelta\\n", encoding="utf-8")
+
+                # Instrument audio_prep resample_audio and normalize_speech_loudness counts.
+                counts = {{"resample_non_identity": 0, "normalize": 0}}
+                orig_resample = ap.resample_audio
+                orig_normalize = ap.normalize_speech_loudness
+
+                def _counting_resample(audio, sr_from, sr_to=ap.TARGET_SAMPLE_RATE):
+                    if int(sr_from) != int(sr_to):
+                        counts["resample_non_identity"] += 1
+                    return orig_resample(audio, sr_from, sr_to)
+
+                def _counting_normalize(audio, **kw):
+                    counts["normalize"] += 1
+                    return orig_normalize(audio, **kw)
+
+                ap.resample_audio = _counting_resample
+                ap.normalize_speech_loudness = _counting_normalize
+
+                d = app_mod.Dictation()
+                assert d.vad_guard._normalizer is _counting_normalize, (
+                    f"app.Dictation must inject audio_prep.normalize_speech_loudness, got {{d.vad_guard._normalizer!r}}"
+                )
+
+                class _ThresholdVad:
+                    def __init__(self, thresh):
+                        self.thresh = thresh
+                    def predict_probabilities(self, waveform, *, sample_rate=16000):
+                        arr = np.asarray(waveform, dtype=np.float32).reshape(-1)
+                        out = []
+                        for off in range(0, len(arr), 512):
+                            c = arr[off:off+512]
+                            rms = float(np.sqrt(np.mean(c**2))) if c.size else 0.0
+                            out.append(0.92 if rms >= self.thresh else 0.02)
+                        return out
+
+                transcribed_inputs = []
+                fake_mlx = types.ModuleType("mlx_qwen3_asr")
+                def _fake_transcribe(inp, model=None, context=""):
+                    arr, sr = inp
+                    transcribed_inputs.append((np.asarray(arr, dtype=np.float32).copy(), sr, context))
+                    if context and "Alpha" in context and len(transcribed_inputs) == 1:
+                        return types.SimpleNamespace(text="Alpha Beta Gamma Delta")
+                    return types.SimpleNamespace(text="正常识别结果")
+                fake_mlx.transcribe = _fake_transcribe
+                sys.modules["mlx_qwen3_asr"] = fake_mlx
+
+                def _make_voice(dur, sr, rms, f0=170.0):
+                    t = np.arange(int(dur * sr), dtype=np.float64) / sr
+                    w = np.sin(2.0 * np.pi * f0 * t) + 0.4 * np.sin(2.0 * np.pi * 2.0 * f0 * t)
+                    w = w / np.sqrt(np.mean(w**2)) * rms
+                    return w.astype(np.float32)
+
+                # Case A: 48 kHz quiet far-field (-36 dBFS, rms=0.0158) + transient spike -> rescued by VAD boost!
+                # Must resample ONCE, normalize ONCE, peak <= 0.89, boosted toward -20 dBFS (~0.10).
+                d.vad_guard._vad = _ThresholdVad(0.04)
+                counts["resample_non_identity"] = 0
+                counts["normalize"] = 0
+                transcribed_inputs.clear()
+                clip_a = np.zeros(48000 * 2, dtype=np.float32)
+                clip_a[24000:72000] = _make_voice(1.0, 48000, rms=0.0158)
+                clip_a[48000] = 0.30  # spike
+                res_a = d._run_dictation_job(
+                    object(),
+                    app_mod._ASRJob(audio=clip_a, sr=48000, app_name="Notes", llm_enabled=False),
+                )
+                assert res_a.final_text == "正常识别结果", res_a
+                assert counts["resample_non_identity"] == 1, f"expected 1 resample, got {{counts}}"
+                assert counts["normalize"] == 1, f"expected 1 normalize (no double boost), got {{counts}}"
+                asr_audio_a, asr_sr_a, _ = transcribed_inputs[-1]
+                assert asr_sr_a == 16000
+                assert float(np.max(np.abs(asr_audio_a))) <= 0.89 + 1e-6, float(np.max(np.abs(asr_audio_a)))
+                rms_a = float(np.sqrt(np.mean(asr_audio_a**2)))
+                assert 0.05 < rms_a < 0.16, rms_a
+
+                # Case B: 48 kHz quiet far-field (-36 dBFS) caught on 1st VAD pass + hotword-dump retry ->
+                # still resamples ONCE and normalizes ONCE!
+                d.vad_guard._vad = _ThresholdVad(0.01)
+                counts["resample_non_identity"] = 0
+                counts["normalize"] = 0
+                transcribed_inputs.clear()
+                clip_b = _make_voice(1.5, 48000, rms=0.0158)
+                res_b = d._run_dictation_job(
+                    object(),
+                    app_mod._ASRJob(audio=clip_b, sr=48000, app_name="Notes", llm_enabled=False),
+                )
+                assert res_b.final_text == "正常识别结果", res_b
+                assert len(transcribed_inputs) == 2, f"expected hotword dump retry, got {{len(transcribed_inputs)}}"
+                assert counts["resample_non_identity"] == 1, f"expected 1 resample, got {{counts}}"
+                assert counts["normalize"] == 1, f"expected 1 normalize across retry, got {{counts}}"
+
+                # Case C: 48 kHz clear near-field (-22 dBFS, rms=0.0794) -> resamples ONCE, untouched gain!
+                counts["resample_non_identity"] = 0
+                counts["normalize"] = 0
+                transcribed_inputs.clear()
+                clip_c = _make_voice(1.5, 48000, rms=0.0794)
+                res_c = d._run_dictation_job(
+                    object(),
+                    app_mod._ASRJob(audio=clip_c, sr=48000, app_name="Notes", llm_enabled=False),
+                )
+                assert counts["resample_non_identity"] == 1, counts
+                assert counts["normalize"] == 1, counts
+                asr_audio_c, asr_sr_c, _ = transcribed_inputs[-1]
+                rms_c = float(np.sqrt(np.mean(asr_audio_c[64:-64]**2)))
+                assert abs(rms_c - 0.0794) < 0.005, f"near-field -22 dBFS was altered: rms={{rms_c}}"
+
+                # Case D: 48 kHz faint audio below -54 dBFS (-60 dBFS, rms=0.001) -> NEVER boosted, intercepted!
+                d.vad_guard._vad = _ThresholdVad(0.03)
+                counts["resample_non_identity"] = 0
+                counts["normalize"] = 0
+                transcribed_inputs.clear()
+                clip_d = _make_voice(1.5, 48000, rms=0.001)
+                res_d = d._run_dictation_job(
+                    object(),
+                    app_mod._ASRJob(audio=clip_d, sr=48000, app_name="Notes", llm_enabled=False),
+                )
+                assert res_d.final_text == "" and res_d.skipped_reason == "no_speech", res_d
+                assert counts["resample_non_identity"] == 1, counts
+                assert counts["normalize"] == 1, counts
+                assert transcribed_inputs == [], "must intercept below -54 dBFS without calling ASR"
+
+                print("UNIFIED_AUDIO_PIPELINE_OK")
+                """
+            )
+            env = dict(os.environ)
+            env["HOME"] = str(tmp_path)
+            env["QWEN_ASR_SERVER_DISABLE"] = "1"
+            proc = subprocess.run(
+                [sys.executable, "-c", harness],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+            self.assertIn("UNIFIED_AUDIO_PIPELINE_OK", proc.stdout)
 
 
 if __name__ == "__main__":

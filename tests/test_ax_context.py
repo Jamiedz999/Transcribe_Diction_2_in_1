@@ -8,7 +8,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from unittest import mock
 
 from dictation.ax_context import (
     MAX_AFTER_CURSOR_CHARS,
@@ -559,6 +561,137 @@ class TestMacOSAXReaderAndPackaging(unittest.TestCase):
         # 5. _run_dictation_job forwards cursor_context into postprocess_utterance
         run_src = ast.get_source_segment(app_src, fn_map["_run_dictation_job"]) or ""
         self.assertIn("cursor_context=job.cursor_context", run_src)
+
+
+class TestLazyLoaderThreadSafety(unittest.TestCase):
+    def test_concurrent_is_secure_event_input_enabled_never_observes_uninitialized_none(self) -> None:
+        import dictation.ax_context as ax_ctx
+
+        orig_fn = ax_ctx._CARBON_SECURE_FN
+        orig_attempted = ax_ctx._CARBON_LOAD_ATTEMPTED
+
+        def _restore() -> None:
+            ax_ctx._CARBON_SECURE_FN = orig_fn
+            ax_ctx._CARBON_LOAD_ATTEMPTED = orig_attempted
+
+        self.addCleanup(_restore)
+        ax_ctx._CARBON_SECURE_FN = None
+        ax_ctx._CARBON_LOAD_ATTEMPTED = False
+
+        in_cdll = threading.Event()
+        release_cdll = threading.Event()
+        cdll_calls = 0
+
+        class _FakeCarbonFn:
+            argtypes: list[object] = []
+            restype: object = None
+
+            def __call__(self) -> int:
+                return 1
+
+        class _FakeCarbonLib:
+            IsSecureEventInputEnabled = _FakeCarbonFn()
+
+        def _slow_cdll(_path: str) -> object:
+            nonlocal cdll_calls
+            cdll_calls += 1
+            in_cdll.set()
+            release_cdll.wait(timeout=2.0)
+            return _FakeCarbonLib()
+
+        results: list[bool] = []
+        results_lock = threading.Lock()
+        peer_started = threading.Barrier(4)
+
+        def _first_caller() -> None:
+            res = ax_ctx.is_secure_event_input_enabled()
+            with results_lock:
+                results.append(res)
+
+        def _peer_caller() -> None:
+            peer_started.wait(timeout=2.0)
+            res = ax_ctx.is_secure_event_input_enabled()
+            with results_lock:
+                results.append(res)
+
+        with mock.patch.object(ax_ctx.sys, "platform", "darwin"), mock.patch.object(
+            ax_ctx.ctypes, "CDLL", side_effect=_slow_cdll
+        ):
+            t1 = threading.Thread(target=_first_caller)
+            t1.start()
+            self.assertTrue(in_cdll.wait(timeout=2.0))
+
+            peers = [threading.Thread(target=_peer_caller) for _ in range(4)]
+            for t in peers:
+                t.start()
+            # Give peers time to reach the lazy-load fast path while t1 is still inside CDLL.
+            threading.Event().wait(0.05)
+            release_cdll.set()
+
+            t1.join(timeout=2.0)
+            for t in peers:
+                t.join(timeout=2.0)
+
+        self.assertEqual(cdll_calls, 1)
+        self.assertEqual(len(results), 5)
+        self.assertTrue(all(results), msg=f"concurrent callers observed False during CDLL init: {results}")
+
+    def test_concurrent_macos_ax_reader_lazy_import_never_observes_none(self) -> None:
+        import builtins
+
+        reader = MacOSAXReader(secure_input_fn=lambda: False)
+        in_import = threading.Event()
+        release_import = threading.Event()
+        import_calls = 0
+        real_import = builtins.__import__
+
+        class _FakeAXModule:
+            @staticmethod
+            def AXIsProcessTrusted() -> bool:
+                return True
+
+        def _slow_import(name: str, *args: object, **kwargs: object) -> object:
+            nonlocal import_calls
+            if name == "ApplicationServices":
+                import_calls += 1
+                in_import.set()
+                release_import.wait(timeout=2.0)
+                return _FakeAXModule()
+            return real_import(name, *args, **kwargs)
+
+        results: list[bool] = []
+        results_lock = threading.Lock()
+        peer_started = threading.Barrier(4)
+
+        def _first_caller() -> None:
+            res = reader.is_process_trusted()
+            with results_lock:
+                results.append(res)
+
+        def _peer_caller() -> None:
+            peer_started.wait(timeout=2.0)
+            res = reader.is_process_trusted()
+            with results_lock:
+                results.append(res)
+
+        with mock.patch.object(builtins, "__import__", side_effect=_slow_import):
+            t1 = threading.Thread(target=_first_caller)
+            t1.start()
+            self.assertTrue(in_import.wait(timeout=2.0))
+
+            peers = [threading.Thread(target=_peer_caller) for _ in range(4)]
+            for t in peers:
+                t.start()
+            threading.Event().wait(0.05)
+            release_import.set()
+
+            t1.join(timeout=2.0)
+            for t in peers:
+                t.join(timeout=2.0)
+
+        self.assertEqual(import_calls, 1)
+        self.assertEqual(len(results), 5)
+        self.assertTrue(all(results), msg=f"concurrent callers observed False during AX import: {results}")
 
 
 if __name__ == "__main__":
