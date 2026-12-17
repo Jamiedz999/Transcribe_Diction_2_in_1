@@ -68,13 +68,33 @@ try:
 except ImportError:
     import textproc as _textproc
 try:
+    import dictation.ax_context as _ax_context
+except ImportError:
+    import ax_context as _ax_context
+try:
+    import dictation.output_mute as _output_mute
+except ImportError:
+    import output_mute as _output_mute
+try:
     import dictation.postprocess as _postprocess
 except ImportError:
     import postprocess as _postprocess
 try:
+    import dictation.screen_ocr as _screen_ocr
+except ImportError:
+    import screen_ocr as _screen_ocr
+try:
+    import dictation.audio_prep as _audio_prep
+except ImportError:
+    import audio_prep as _audio_prep
+try:
     import dictation.streaming as _streaming
 except ImportError:
     import streaming as _streaming
+try:
+    import dictation.vad_guard as _vad_guard
+except ImportError:
+    import vad_guard as _vad_guard
 try:
     import core.asr_server as _asr_server
 except ImportError:
@@ -98,6 +118,16 @@ load_hotwords_file = _textproc.load_hotwords_file
 load_replacements_file = _textproc.load_replacements_file
 sanitize_hotword = _textproc.sanitize_hotword
 
+CursorContext = _ax_context.CursorContext
+capture_cursor_context = _ax_context.capture_cursor_context
+extract_ax_range = _ax_context.extract_ax_range
+is_secure_event_input_enabled = _ax_context.is_secure_event_input_enabled
+is_secure_focused_element = _ax_context.is_secure_focused_element
+should_skip_auto_learning = _ax_context.should_skip_auto_learning
+
+OutputMuteGuard = _output_mute.OutputMuteGuard
+install_shutdown_handlers = _output_mute.install_shutdown_handlers
+
 _load_settings_file = _postprocess.load_settings
 _toggle_setting = _postprocess.toggle_setting
 build_profile_menu_entries = _postprocess.build_profile_menu_entries
@@ -107,6 +137,15 @@ ensure_llm_config_file = _postprocess.ensure_llm_config_file
 postprocess_utterance = _postprocess.postprocess_utterance
 set_active_llm_profile = _postprocess.set_active_llm_profile
 
+DEFAULT_OCR_COLLECT_WAIT_SEC = _screen_ocr.DEFAULT_COLLECT_WAIT_SEC
+SCREEN_RECORDING_HUD_HINT = _screen_ocr.SCREEN_RECORDING_HUD_HINT
+ScreenOcrJob = _screen_ocr.ScreenOcrJob
+has_screen_capture_permission = _screen_ocr.has_screen_capture_permission
+is_sensitive_screen_target = _screen_ocr.is_sensitive_screen_target
+merge_static_and_dynamic_hotwords = _screen_ocr.merge_static_and_dynamic_hotwords
+request_screen_capture_permission = _screen_ocr.request_screen_capture_permission
+start_screen_ocr_async = _screen_ocr.start_screen_ocr_async
+
 DEFAULT_STREAM_POLL_SEC = _streaming.DEFAULT_STREAM_POLL_SEC
 StreamingDictationSession = _streaming.StreamingDictationSession
 StreamingRuntime = _streaming.StreamingRuntime
@@ -114,6 +153,10 @@ compute_hud_width = _streaming.compute_hud_width
 format_hud_caption = _streaming.format_hud_caption
 load_mlx_streaming_runtime = _streaming.load_mlx_streaming_runtime
 should_start_streaming = _streaming.should_start_streaming
+
+DictationVadGuard = _vad_guard.DictationVadGuard
+INTERCEPT_SKIP_REASONS = _vad_guard.INTERCEPT_SKIP_REASONS
+NO_SPEECH_HUD_HINT = _vad_guard.NO_SPEECH_HUD_HINT
 
 ASRJobCoordinator = _asr_server.ASRJobCoordinator
 DEFAULT_SERVER_PORT = _asr_server.DEFAULT_SERVER_PORT
@@ -281,11 +324,7 @@ def ax_selected_range(el) -> tuple[int, int] | None:
     v = _ax_get(el, AX.kAXSelectedTextRangeAttribute)
     if v is None:
         return None
-    try:
-        ok, rng = AX.AXValueGetValue(v, AX.kAXValueCFRangeType, None)
-    except Exception:  # noqa: BLE001
-        return None
-    return (int(rng.location), int(rng.length)) if ok else None
+    return extract_ax_range(v, ax_module=AX)
 
 
 def ax_selected_text(el) -> str | None:
@@ -491,6 +530,8 @@ class _ASRJob:
     llm_enabled: bool
     streaming_session: StreamingDictationSession | None = None
     streaming_tail_16k: object = None
+    cursor_context: CursorContext | None = None
+    screen_ocr_job: ScreenOcrJob | None = None
 
 
 class Dictation:
@@ -512,6 +553,11 @@ class Dictation:
         self.recording = False
         self.pending = 0  # 正在排队/识别的任务数
         self.settings = load_settings()
+        self.output_mute = OutputMuteGuard(logger=log)
+        self.vad_guard = DictationVadGuard(
+            normalizer=getattr(_audio_prep, "normalize_speech_loudness", None),
+            logger=log,
+        )
         self.recorder = None
         self.stream_session: StreamingDictationSession | None = None
         self._stream_cursor = 0
@@ -523,7 +569,10 @@ class Dictation:
         self.rec_id = 0
         self.edit_record: dict | None = None
         self.edit_seq = 0
+        self._cursor_context: CursorContext | None = None
+        self._screen_ocr_job: ScreenOcrJob | None = None
         self.last_text = ""  # 最近一次识别结果，供菜单“复制上一次识别结果”使用
+        self.last_pre_polish_text = ""  # 最近一次润色前原文，供菜单“复制上一次润色前原文”使用
         # Fn 键状态
         self.fn_down = False
         self.fn_combo = False
@@ -553,35 +602,52 @@ class Dictation:
         self._do_start(use_vp)
 
     def _do_start(self, use_vp: bool) -> None:
-        rec = None
-        if use_vp:
-            try:
-                rec = HybridRecorder()
-                rec.start()
-            except Exception:  # noqa: BLE001
-                log.exception("回声消除启动失败，改用原始录音")
-                rec = None
-        if rec is None:
-            try:
-                rec = RawRecorder()
-                rec.start()
-            except Exception:  # noqa: BLE001
-                log.exception("打开麦克风失败")
-                self.starting = False
-                self.hud.flash("麦克风打开失败")
+        auto_mute = bool(self.settings.get("auto_mute_output")) and not use_vp
+        started = False
+        try:
+            if auto_mute:
+                self.output_mute.mute_for_recording()
+            rec = None
+            if use_vp:
+                try:
+                    rec = HybridRecorder()
+                    rec.start()
+                except Exception:  # noqa: BLE001
+                    log.exception("回声消除启动失败，改用原始录音")
+                    rec = None
+            if rec is None:
+                try:
+                    rec = RawRecorder()
+                    rec.start()
+                except Exception:  # noqa: BLE001
+                    log.exception("打开麦克风失败")
+                    self.starting = False
+                    self.hud.flash("麦克风打开失败")
+                    return
+            self.starting = False
+            if self.cancel_start:
+                rec.stop()
+                self.hud.hide()
+                log.info("录音在准备阶段被取消")
                 return
-        self.starting = False
-        if self.cancel_start:
-            rec.stop()
-            self.hud.hide()
-            log.info("录音在准备阶段被取消")
-            return
-        self.recorder = rec
-        self.recording = True
+            self.recorder = rec
+            self.recording = True
+            started = True
+        finally:
+            if not started:
+                self.output_mute.restore()
         self.rec_id += 1
         rid = self.rec_id
         self.hud.show("rec", "录音中")
         log.info("开始录音（%s）sr=%s", rec.name, rec.sr)
+        self._cursor_context = None
+        self._screen_ocr_job = None
+        llm_enabled = bool(self.settings.get("llm_polish"))
+        screen_ocr_enabled = bool(self.settings.get("screen_ocr"))
+        if llm_enabled or screen_ocr_enabled:
+            self._cursor_context = self._capture_cursor_context_safely()
+        if screen_ocr_enabled:
+            self._screen_ocr_job = self._start_screen_ocr_safely(self._cursor_context)
         if not self.ready:
             self.coordinator.warmup()  # 边录音边加载模型
 
@@ -589,7 +655,22 @@ class Dictation:
         self.stream_session = None
         streaming_enabled = bool(self.settings.get("streaming_dictation", True))
         if should_start_streaming(streaming_enabled, rec):
-            hotwords_ctx = " ".join(load_hotwords_file(HOTWORDS_FILE))
+            static_hotwords = load_hotwords_file(HOTWORDS_FILE)
+            hotwords_ctx = " ".join(static_hotwords)
+            ocr_job = self._screen_ocr_job
+            context_provider = None
+            if ocr_job is not None:
+                def _stream_context_provider(
+                    _base: list[str] = static_hotwords,
+                    _base_ctx: str = hotwords_ctx,
+                    _job: ScreenOcrJob = ocr_job,
+                ) -> str:
+                    res = _job.peek()
+                    if res is None or not res.dynamic_hotwords:
+                        return _base_ctx
+                    return " ".join(merge_static_and_dynamic_hotwords(_base, res.dynamic_hotwords))
+
+                context_provider = _stream_context_provider
             with self._stream_runtime_lock:
                 runtime_loaded = self._stream_runtime_loaded
                 runtime = self._stream_runtime
@@ -597,6 +678,7 @@ class Dictation:
                 coordinator=self.coordinator,
                 model_id=MODEL,
                 context=hotwords_ctx,
+                context_provider=context_provider,
                 runtime=runtime,
                 runtime_provider=None if runtime_loaded else self._resolve_streaming_runtime_on_worker,
                 on_partial=lambda text, _rid=rid: AppHelper.callAfter(self._on_streaming_partial, _rid, text),
@@ -639,20 +721,72 @@ class Dictation:
         if self.recording and self.rec_id == rid:
             self.hud.update_live_text(text)
 
+    def _capture_cursor_context_safely(self) -> CursorContext:
+        try:
+            if is_secure_event_input_enabled():
+                log.info("光标上下文跳过：系统处于安全输入模式")
+                return CursorContext(is_secure_field=True, skipped_reason="secure_event_input")
+            ax_enable_for_frontmost_app()
+            ctx = capture_cursor_context(logger=log)
+            if not ctx.is_secure_field and not ctx.is_empty:
+                log.info(
+                    "已采集光标上下文（用时 %.1fms，标题=%d字，前文=%d字，选中=%d字，后文=%d字）",
+                    ctx.elapsed_ms,
+                    len(ctx.window_title),
+                    len(ctx.before_cursor),
+                    len(ctx.selected_text),
+                    len(ctx.after_cursor),
+                )
+            return ctx
+        except Exception:  # noqa: BLE001
+            log.exception("采集光标上下文失败，已静默降级")
+            return CursorContext(skipped_reason="ax_error")
+
+    def _start_screen_ocr_safely(self, cursor_ctx: CursorContext | None) -> ScreenOcrJob | None:
+        try:
+            if cursor_ctx is not None:
+                is_secure = bool(cursor_ctx.is_secure_field) or is_secure_event_input_enabled()
+                if not is_secure and cursor_ctx.skipped_reason in ("not_trusted", "ax_error"):
+                    is_secure = is_secure_focused_element()
+                window_title = cursor_ctx.window_title
+                selected_text = cursor_ctx.selected_text
+            else:
+                ax_enable_for_frontmost_app()
+                is_secure = is_secure_focused_element()
+                window_title = ""
+                selected_text = ""
+            return start_screen_ocr_async(
+                bundle_id=frontmost_bundle_id(),
+                window_title=window_title,
+                selected_text=selected_text,
+                is_secure_field=is_secure,
+                own_pid=os.getpid(),
+                secure_input_check=is_secure_event_input_enabled,
+                logger=log,
+            )
+        except Exception:  # noqa: BLE001
+            log.exception("启动后台看屏取词失败，已静默降级")
+            return None
+
     def stop_recording(self) -> None:
         self.recording = False
         rec, self.recorder = self.recorder, None
         session, self.stream_session = self.stream_session, None
+        captured_ctx, self._cursor_context = self._cursor_context, None
+        screen_ocr_job, self._screen_ocr_job = self._screen_ocr_job, None
         tail_audio = np.zeros(0, dtype=np.float32)
         tail_sr = 16000
-        if rec is not None and session is not None and session.active:
-            try:
-                tail_audio, tail_sr, self._stream_cursor = rec.read_new(self._stream_cursor)
-            except Exception:  # noqa: BLE001
-                log.exception("读取流式尾部音频出错，将回退到整段识别")
-                session.abort()
-                session = None
-        audio, sr = rec.stop() if rec is not None else (np.zeros(0, dtype=np.float32), 16000)
+        try:
+            if rec is not None and session is not None and session.active:
+                try:
+                    tail_audio, tail_sr, self._stream_cursor = rec.read_new(self._stream_cursor)
+                except Exception:  # noqa: BLE001
+                    log.exception("读取流式尾部音频出错，将回退到整段识别")
+                    session.abort()
+                    session = None
+            audio, sr = rec.stop() if rec is not None else (np.zeros(0, dtype=np.float32), 16000)
+        finally:
+            self.output_mute.restore()
         dur = len(audio) / sr if sr else 0
         log.info("结束录音 %.2fs", dur)
         if dur < MIN_RECORD_SEC:
@@ -669,6 +803,31 @@ class Dictation:
         self.pending += 1
         app_name = frontmost_app_name()
         llm_enabled = bool(self.settings.get("llm_polish"))
+        cursor_ctx: CursorContext | None = None
+        if llm_enabled or screen_ocr_job is not None:
+            ax_enable_for_frontmost_app()
+            secure_on_stop = is_secure_focused_element()
+        else:
+            secure_on_stop = False
+        if secure_on_stop:
+            if screen_ocr_job is not None:
+                log.info("结束录音时焦点为密码框/安全输入框，放弃本次看屏上下文")
+                screen_ocr_job = None
+            if llm_enabled:
+                log.info("结束录音时焦点为密码框/安全输入框，不发送光标上下文")
+                cursor_ctx = CursorContext(is_secure_field=True, skipped_reason="secure_focus_on_stop")
+        elif llm_enabled:
+            if captured_ctx is not None:
+                cursor_ctx = captured_ctx
+            else:
+                cursor_ctx = self._capture_cursor_context_safely()
+            if cursor_ctx is not None and cursor_ctx.is_secure_field:
+                screen_ocr_job = None
+        elif captured_ctx is not None and captured_ctx.is_secure_field:
+            screen_ocr_job = None
+        if screen_ocr_job is not None and is_sensitive_screen_target(bundle_id=frontmost_bundle_id()):
+            log.info("结束录音时前台为敏感应用，放弃本次看屏上下文")
+            screen_ocr_job = None
         self.hud.show("busy", "识别中…" if self.ready else "加载模型并识别…")
         job = _ASRJob(
             audio=audio,
@@ -677,6 +836,8 @@ class Dictation:
             llm_enabled=llm_enabled,
             streaming_session=session,
             streaming_tail_16k=tail_16k,
+            cursor_context=cursor_ctx,
+            screen_ocr_job=screen_ocr_job,
         )
         fut = self.coordinator.submit(
             lambda model_obj, _job=job: self._run_dictation_job(model_obj, _job),
@@ -685,12 +846,19 @@ class Dictation:
 
         def _on_done(done_fut) -> None:
             text = ""
+            pre_polish = ""
+            empty_hint = "没有识别到内容"
             try:
-                text = done_fut.result() or ""
+                outcome = done_fut.result()
+                if outcome is not None:
+                    text = outcome.final_text
+                    pre_polish = outcome.cleaned_text or outcome.raw_text
+                    if not text and getattr(outcome, "skipped_reason", None) in INTERCEPT_SKIP_REASONS:
+                        empty_hint = NO_SPEECH_HUD_HINT
             except Exception:  # noqa: BLE001
                 log.exception("识别失败")
-                AppHelper.callAfter(self.hud.flash, "识别失败")
-            AppHelper.callAfter(self.on_result, text)
+                empty_hint = "识别失败"
+            AppHelper.callAfter(self.on_result, text, pre_polish, empty_hint)
 
         fut.add_done_callback(_on_done)
 
@@ -737,39 +905,63 @@ class Dictation:
         log.info("闲置 %d 分钟，已释放模型", IDLE_UNLOAD_SEC // 60)
         AppHelper.callAfter(self.set_status, "空闲，模型已释放（按 Fn 自动加载）")
 
-    def _run_dictation_job(self, model_obj, job: _ASRJob) -> str:
+    def _run_dictation_job(self, model_obj, job: _ASRJob) -> _postprocess.PostprocessResult:
         from mlx_qwen3_asr import transcribe
 
-        hotwords_list = load_hotwords_file(HOTWORDS_FILE)
+        static_hotwords = load_hotwords_file(HOTWORDS_FILE)
+        screen_res = None
+        if job.screen_ocr_job is not None:
+            is_secure_job = bool(job.cursor_context is not None and job.cursor_context.is_secure_field)
+            if not is_secure_job:
+                try:
+                    screen_res = job.screen_ocr_job.collect(timeout_sec=DEFAULT_OCR_COLLECT_WAIT_SEC)
+                except Exception:  # noqa: BLE001
+                    log.exception("获取看屏取词结果失败，已忽略")
+                    screen_res = None
+        dynamic_hotwords = screen_res.dynamic_hotwords if screen_res is not None else ()
+        hotwords_list = merge_static_and_dynamic_hotwords(static_hotwords, dynamic_hotwords)
         context_str = " ".join(hotwords_list)
-        audio_dur = len(job.audio) / job.sr if job.sr else 0.0
+        screen_text = screen_res.screen_text if (screen_res is not None and screen_res.screen_text) else None
 
-        def _batch_transcribe(m) -> str:
-            result = transcribe((job.audio, job.sr), model=m, context=context_str)
+        prepared_16k = _audio_prep.prepare_batch_audio(job.audio, job.sr, normalize_loudness=False)
+
+        def _batch_transcribe(audio_arr, audio_sr: int, ctx: str) -> str:
+            if audio_sr != _audio_prep.TARGET_SAMPLE_RATE:
+                audio_arr = _audio_prep.resample_to_16k(audio_arr, audio_sr)
+                audio_sr = _audio_prep.TARGET_SAMPLE_RATE
+            result = transcribe((audio_arr, audio_sr), model=model_obj, context=ctx)
             return (result.text or "").strip()
 
-        if job.streaming_session is not None:
-            fin = job.streaming_session.finalize_on_worker(
-                model_obj,
-                job.streaming_tail_16k,
-                batch_transcribe=_batch_transcribe,
-                audio_duration_sec=audio_dur,
+        guarded = self.vad_guard.transcribe_with_guards(
+            prepared_16k.audio,
+            prepared_16k.sample_rate,
+            batch_transcribe=_batch_transcribe,
+            hotwords=hotwords_list,
+            context_str=context_str,
+            streaming_session=job.streaming_session,
+            streaming_tail_16k=job.streaming_tail_16k,
+            model_obj=model_obj,
+        )
+        if guarded.intercepted:
+            return _postprocess.PostprocessResult(
+                raw_text="",
+                cleaned_text="",
+                final_text="",
+                used_llm=False,
+                skipped_reason=guarded.intercept_reason or "no_speech",
             )
-            raw = fin.raw_text
-        else:
-            t = time.time()
-            raw = _batch_transcribe(model_obj)
-            log.info("识别 %.2fs 音频用时 %.2fs", audio_dur, time.time() - t)
 
         outcome = postprocess_utterance(
-            raw,
+            guarded.raw_text,
             hotwords=hotwords_list,
             replacements=load_replacements(),
             llm_enabled=job.llm_enabled,
             app_name=job.app_name,
+            cursor_context=job.cursor_context,
+            screen_text=screen_text,
             logger=log,
         )
-        return outcome.final_text
+        return outcome
 
     def _handle_server_transcribe(self, req: TranscribeRequest, coord: ASRJobCoordinator) -> dict:
         t0 = time.time()
@@ -894,7 +1086,12 @@ class Dictation:
             log.exception("启动本地共享 ASR 服务失败（不影响语音输入）")
 
     def stop_services(self) -> None:
+        try:
+            self.output_mute.restore()
+        except Exception:  # noqa: BLE001
+            log.exception("恢复系统输出静音状态出错")
         session, self.stream_session = self.stream_session, None
+        self._screen_ocr_job = None
         if session is not None:
             session.abort()
         server, self.server = self.server, None
@@ -912,15 +1109,21 @@ class Dictation:
         except Exception:  # noqa: BLE001
             log.exception("关闭大模型校对连接出错")
 
-    def on_result(self, text: str) -> None:
+    def on_result(
+        self,
+        text: str,
+        raw_before_polish: str = "",
+        empty_hint: str = "没有识别到内容",
+    ) -> None:
         self.pending -= 1
         if not self.recording and self.pending == 0:
             self.hud.hide()
         if not text:
-            if not self.recording:
-                self.hud.flash("没有识别到内容")
+            if not self.recording and empty_hint:
+                self.hud.flash(empty_hint)
             return
         self.last_text = text
+        self.last_pre_polish_text = raw_before_polish or text
         # 粘贴永远放在学习之前，学习相关的任何问题都不能影响粘贴；
         # 缺少辅助功能权限或粘贴异常时，保留文字在剪贴板中以便手动 ⌘V。
         delivery = deliver_text(
@@ -949,8 +1152,19 @@ class Dictation:
         bundle = frontmost_bundle_id()
         if bundle in NO_LEARN_APPS:
             return
+        if is_secure_event_input_enabled():
+            log.info("系统处于安全输入模式，跳过自动学习回读")
+            return
         ax_enable_for_frontmost_app()
         el = ax_focused_element()
+        skip, reason = should_skip_auto_learning(
+            bundle_id=bundle,
+            no_learn_apps=NO_LEARN_APPS,
+            element=el,
+        )
+        if skip:
+            log.info("当前焦点为密码框/受保护输入（%s），跳过自动学习回读", reason)
+            return
         after = ax_text(el)
         if after is None or len(after) > 200_000:
             log.info("%s 的输入框不支持读取内容，本次不参与自动学习", bundle)
@@ -981,6 +1195,9 @@ class Dictation:
         if rec is None or (only_id is not None and rec["id"] != only_id):
             return
         self.edit_record = None
+        if is_secure_focused_element(rec["el"]):
+            log.info("输入框当前处于安全输入状态，跳过自动学习回读")
+            return
         now = ax_text(rec["el"])
         if now is None:
             return
@@ -1004,8 +1221,14 @@ class Dictation:
 
     # ---- Fn+Shift：选中文字加入热词
     def add_selected_hotword(self) -> None:
+        if is_secure_event_input_enabled():
+            log.info("系统处于安全输入模式，跳过选中加入热词")
+            return
         try:
             el = ax_focused_element()
+            if el is not None and is_secure_focused_element(el):
+                log.info("当前焦点为密码框，跳过选中加入热词")
+                return
             sel = ax_selected_text(el)
         except Exception:  # noqa: BLE001
             log.exception("读取选中文字失败，改用复制")
@@ -1230,12 +1453,42 @@ class MenuController(NSObject):
             return
         NSWorkspace.sharedWorkspace().openFile_withApplication_(str(path), "TextEdit")
 
+    def _sync_audio_mode_menu_states(self) -> None:
+        auto_mute_item = getattr(self, "auto_mute_item", None)
+        if auto_mute_item is not None:
+            auto_mute_item.setState_(1 if DICT.settings.get("auto_mute_output") else 0)
+        echo_cancel_item = getattr(self, "echo_cancel_item", None)
+        if echo_cancel_item is not None:
+            echo_cancel_item.setState_(1 if DICT.settings.get("echo_cancel") else 0)
+
+    def toggleAutoMuteOutput_(self, sender) -> None:
+        was_echo_cancel = bool(DICT.settings.get("echo_cancel"))
+        on = _toggle_setting(SETTINGS_FILE, DICT.settings, "auto_mute_output")
+        sender.setState_(1 if on else 0)
+        self._sync_audio_mode_menu_states()
+        if on and was_echo_cancel:
+            release_warm_vp()
+        if not on:
+            DICT.output_mute.restore()
+        log.info(
+            "录音时自动静音外放：%s（回声消除+降噪：%s）",
+            "开" if on else "关",
+            "开" if DICT.settings.get("echo_cancel") else "关",
+        )
+
     def toggleEchoCancel_(self, sender) -> None:
         on = _toggle_setting(SETTINGS_FILE, DICT.settings, "echo_cancel")
         sender.setState_(1 if on else 0)
-        if not on:
+        self._sync_audio_mode_menu_states()
+        if on:
+            DICT.output_mute.restore()
+        else:
             release_warm_vp()
-        log.info("回声消除+降噪：%s", "开" if on else "关")
+        log.info(
+            "回声消除+降噪：%s（录音时自动静音外放：%s）",
+            "开" if on else "关",
+            "开" if DICT.settings.get("auto_mute_output") else "关",
+        )
 
     def toggleLLMPolish_(self, sender) -> None:
         on = _toggle_setting(SETTINGS_FILE, DICT.settings, "llm_polish")
@@ -1249,12 +1502,27 @@ class MenuController(NSObject):
         sender.setState_(1 if on else 0)
         log.info("流式实时识别：%s", "开" if on else "关")
 
-    def copyLast_(self, sender) -> None:
-        if DICT.last_text:
-            copy_text(DICT.last_text)
-            DICT.hud.flash("已复制上一次识别结果，按 ⌘V 粘贴", 2.5, mode="ok")
+    def toggleScreenOcr_(self, sender) -> None:
+        on = _toggle_setting(SETTINGS_FILE, DICT.settings, "screen_ocr")
+        sender.setState_(1 if on else 0)
+        log.info("看屏取词：%s", "开" if on else "关")
+        if on and not has_screen_capture_permission():
+            log.info("已开启看屏取词，但缺少「屏幕录制」权限，发起一次系统授权请求并提示用户")
+            request_screen_capture_permission()
+            DICT.hud.flash(SCREEN_RECORDING_HUD_HINT, 4.0, mode="info")
+
+    def _copy_and_flash(self, text: str, label: str) -> None:
+        if text:
+            copy_text(text)
+            DICT.hud.flash(f"已复制{label}，按 ⌘V 粘贴", 2.5, mode="ok")
         else:
             DICT.hud.flash("还没有识别结果", 1.8)
+
+    def copyLast_(self, sender) -> None:
+        self._copy_and_flash(DICT.last_text, "上一次识别结果")
+
+    def copyLastRaw_(self, sender) -> None:
+        self._copy_and_flash(DICT.last_pre_polish_text, "上一次润色前原文")
 
     def openLog_(self, sender) -> None:
         NSWorkspace.sharedWorkspace().openFile_withApplication_(str(LOG_FILE), "Console")
@@ -1267,6 +1535,13 @@ class MenuController(NSObject):
         if DICT is not None:
             DICT.stop_services()
         NSApplication.sharedApplication().terminate_(None)
+
+
+class AppDelegate(NSObject):
+    def applicationWillTerminate_(self, notification) -> None:
+        log.info("收到系统退出通知（applicationWillTerminate）")
+        if DICT is not None:
+            DICT.stop_services()
 
 
 DICT: Dictation | None = None
@@ -1325,6 +1600,8 @@ def main() -> None:
     app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
 
     DICT = Dictation()
+    app_delegate = AppDelegate.alloc().init()
+    app.setDelegate_(app_delegate)
 
     # 菜单栏图标
     status_item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSVariableStatusItemLength)
@@ -1343,11 +1620,19 @@ def main() -> None:
     DICT.status_menu_item.setEnabled_(False)
     menu.addItem_(DICT.status_menu_item)
     menu.addItem_(NSMenuItem.separatorItem())
+    auto_mute_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+        "录音时自动静音外放", "toggleAutoMuteOutput:", ""
+    )
+    auto_mute_item.setTarget_(controller)
+    auto_mute_item.setState_(1 if DICT.settings.get("auto_mute_output") else 0)
+    controller.auto_mute_item = auto_mute_item
+    menu.addItem_(auto_mute_item)
     ec = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
         "回声消除+降噪", "toggleEchoCancel:", ""
     )
     ec.setTarget_(controller)
     ec.setState_(1 if DICT.settings.get("echo_cancel") else 0)
+    controller.echo_cancel_item = ec
     menu.addItem_(ec)
     llm_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
         "大模型校对（可选联网）", "toggleLLMPolish:", ""
@@ -1372,9 +1657,16 @@ def main() -> None:
     stream_item.setTarget_(controller)
     stream_item.setState_(1 if DICT.settings.get("streaming_dictation", True) else 0)
     menu.addItem_(stream_item)
+    screen_ocr_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+        "看屏取词", "toggleScreenOcr:", ""
+    )
+    screen_ocr_item.setTarget_(controller)
+    screen_ocr_item.setState_(1 if DICT.settings.get("screen_ocr", False) else 0)
+    menu.addItem_(screen_ocr_item)
     menu.addItem_(NSMenuItem.separatorItem())
     for title, action in (
         ("复制上一次识别结果", "copyLast:"),
+        ("复制上一次润色前原文", "copyLastRaw:"),
         ("编辑热词…", "openHotwords:"),
         ("编辑替换规则…", "openReplacements:"),
         ("编辑大模型配置…", "openLLMConfig:"),
@@ -1389,7 +1681,7 @@ def main() -> None:
         mi.setTarget_(controller)
         menu.addItem_(mi)
     status_item.setMenu_(menu)
-    _KEEP = (status_item, controller, menu, profile_submenu)  # 防止被回收
+    _KEEP = (status_item, controller, menu, profile_submenu, app_delegate)  # 防止被回收
 
     # 权限：输入监控（监听 Fn）、辅助功能（模拟粘贴、读输入框）
     if not Quartz.CGPreflightListenEventAccess():
@@ -1397,15 +1689,17 @@ def main() -> None:
     if not Quartz.CGPreflightPostEventAccess():
         Quartz.CGRequestPostEventAccess()
     log.info(
-        "权限：输入监控=%s 辅助功能=%s 读输入框=%s",
+        "权限：输入监控=%s 辅助功能=%s 读输入框=%s 屏幕录制=%s",
         Quartz.CGPreflightListenEventAccess(),
         Quartz.CGPreflightPostEventAccess(),
         bool(AX.AXIsProcessTrusted()),
+        has_screen_capture_permission(),
     )
 
     DICT.install_tap()
     DICT.start_services()
     atexit.register(DICT.stop_services)
+    install_shutdown_handlers(DICT.stop_services, logger=log)
     if not (Quartz.CGPreflightListenEventAccess() and Quartz.CGPreflightPostEventAccess()):
         DICT.set_status("请在系统设置里授予权限")
         AppHelper.callLater(2.0, _wait_permissions_then_restart)

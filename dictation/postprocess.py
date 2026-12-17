@@ -8,6 +8,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import threading
 import time
 import unicodedata
@@ -39,10 +40,29 @@ normalize_chinese_numbers = _textproc.normalize_chinese_numbers
 
 DEFAULT_SETTINGS: dict[str, bool] = {
     "echo_cancel": False,
+    "auto_mute_output": True,
     "llm_polish": False,
     "streaming_dictation": True,
+    "screen_ocr": False,
+}
+MUTUALLY_EXCLUSIVE_SETTINGS: dict[str, tuple[str, ...]] = {
+    "auto_mute_output": ("echo_cancel",),
+    "echo_cancel": ("auto_mute_output",),
 }
 DEFAULT_LLM_MIN_CHARS = 6
+_SELF_CORRECTION_CUE_RE = re.compile(
+    r"(?:"
+    r"不对|不是|说错了|错了|重说|改成|换成|改|准确来说|确切地说|或者说"
+    r"|(?:^|[，,。、；;\s])不(?:[，,。、；;\s]|$)"
+    r"|\b(?:i\s+mean|wait\s+no|actually|sorry)\b"
+    r"|(?:^|[\s,，。、])no(?:\s*[,，]|\s+)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _has_self_correction_cue(text: str) -> bool:
+    return bool(_SELF_CORRECTION_CUE_RE.search(text))
 
 _CLIENT_CACHE_LOCK = threading.Lock()
 _cached_client_key: tuple[LLMConfig, object] | None = None
@@ -140,6 +160,10 @@ def load_settings(path: Path) -> dict[str, object]:
     merged: dict[str, object] = {**DEFAULT_SETTINGS, **raw}
     for key in DEFAULT_SETTINGS:
         merged[key] = bool(merged.get(key))
+    # Enforce mutual exclusion deterministically: legacy or conflicting configs with
+    # echo_cancel=True keep echo_cancel so existing users aren't unexpectedly muted.
+    if merged.get("echo_cancel") and merged.get("auto_mute_output"):
+        merged["auto_mute_output"] = False
     return merged
 
 
@@ -152,9 +176,12 @@ def save_settings(path: Path, settings: Mapping[str, object]) -> None:
 
 
 def toggle_setting(path: Path, settings: dict[str, object], key: str) -> bool:
-    """Flip a boolean setting in place, save it to disk, and return the new state."""
+    """Flip a boolean setting in place, enforce mutual exclusion, save atomically, and return the new state."""
     new_value = not bool(settings.get(key))
     settings[key] = new_value
+    if new_value:
+        for other_key in MUTUALLY_EXCLUSIVE_SETTINGS.get(key, ()):
+            settings[other_key] = False
     save_settings(path, settings)
     return new_value
 
@@ -174,6 +201,12 @@ def postprocess_utterance(
     replacements: Sequence[tuple[str, str]] = (),
     llm_enabled: bool = False,
     app_name: str | None = None,
+    window_title: str | None = None,
+    before_cursor: str | None = None,
+    after_cursor: str | None = None,
+    selected_text: str | None = None,
+    screen_text: str | None = None,
+    cursor_context: object | None = None,
     config_path: Path | None = None,
     env: Mapping[str, str] | None = None,
     client_factory: Callable[[LLMConfig], OpenAICompatibleClient] | None = None,
@@ -213,7 +246,7 @@ def postprocess_utterance(
         )
 
     effective_len = _effective_char_count(cleaned)
-    if effective_len < DEFAULT_LLM_MIN_CHARS:
+    if effective_len < DEFAULT_LLM_MIN_CHARS and not _has_self_correction_cue(cleaned):
         active_logger.info("大模型校对跳过（短句 %d 字 < %d）", effective_len, DEFAULT_LLM_MIN_CHARS)
         return PostprocessResult(
             raw_text=raw,
@@ -222,6 +255,37 @@ def postprocess_utterance(
             used_llm=False,
             skipped_reason="too_short",
         )
+
+    is_secure_field = bool(getattr(cursor_context, "is_secure_field", False)) if cursor_context is not None else False
+    if is_secure_field:
+        active_logger.info("密码框安全保护：本次云端润色不附带光标或屏幕上下文")
+        eff_window_title = None
+        eff_before = None
+        eff_after = None
+        eff_selected = None
+        eff_screen = None
+    else:
+        eff_window_title = (
+            window_title
+            if window_title is not None
+            else (getattr(cursor_context, "window_title", None) if cursor_context is not None else None)
+        )
+        eff_before = (
+            before_cursor
+            if before_cursor is not None
+            else (getattr(cursor_context, "before_cursor", None) if cursor_context is not None else None)
+        )
+        eff_after = (
+            after_cursor
+            if after_cursor is not None
+            else (getattr(cursor_context, "after_cursor", None) if cursor_context is not None else None)
+        )
+        eff_selected = (
+            selected_text
+            if selected_text is not None
+            else (getattr(cursor_context, "selected_text", None) if cursor_context is not None else None)
+        )
+        eff_screen = screen_text
 
     t0 = time.monotonic()
     try:
@@ -236,6 +300,11 @@ def postprocess_utterance(
             client,
             hotwords=hotwords,
             app_name=app_name,
+            window_title=eff_window_title,
+            before_cursor=eff_before,
+            after_cursor=eff_after,
+            selected_text=eff_selected,
+            screen_text=eff_screen,
         )
     except Exception as exc:  # noqa: BLE001
         elapsed = time.monotonic() - t0

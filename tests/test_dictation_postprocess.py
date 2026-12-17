@@ -34,21 +34,36 @@ class TestDictationSettings(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             settings_file = Path(tmp) / "settings.json"
 
-            # Missing file falls back to safe offline defaults (streaming enabled by default).
+            # Missing file falls back to safe offline defaults (streaming + auto_mute_output enabled by default).
             initial = load_settings(settings_file)
             self.assertEqual(
                 initial,
-                {"echo_cancel": False, "llm_polish": False, "streaming_dictation": True},
+                {
+                    "echo_cancel": False,
+                    "auto_mute_output": True,
+                    "llm_polish": False,
+                    "streaming_dictation": True,
+                    "screen_ocr": False,
+                },
             )
             self.assertFalse(DEFAULT_SETTINGS["llm_polish"])
             self.assertTrue(DEFAULT_SETTINGS["streaming_dictation"])
+            self.assertTrue(DEFAULT_SETTINGS["auto_mute_output"])
+            self.assertFalse(DEFAULT_SETTINGS["screen_ocr"])
 
-            # Existing legacy settings file with only echo_cancel remains compatible.
+            # Existing legacy settings file with only echo_cancel=True keeps echo_cancel
+            # and disables auto_mute_output deterministically so existing users aren't unexpectedly muted.
             settings_file.write_text(json.dumps({"echo_cancel": True}), encoding="utf-8")
             legacy = load_settings(settings_file)
             self.assertEqual(
                 legacy,
-                {"echo_cancel": True, "llm_polish": False, "streaming_dictation": True},
+                {
+                    "echo_cancel": True,
+                    "auto_mute_output": False,
+                    "llm_polish": False,
+                    "streaming_dictation": True,
+                    "screen_ocr": False,
+                },
             )
 
             # Toggling llm_polish persists to disk and survives reload.
@@ -56,22 +71,94 @@ class TestDictationSettings(unittest.TestCase):
             self.assertTrue(new_state)
             self.assertEqual(
                 load_settings(settings_file),
-                {"echo_cancel": True, "llm_polish": True, "streaming_dictation": True},
+                {
+                    "echo_cancel": True,
+                    "auto_mute_output": False,
+                    "llm_polish": True,
+                    "streaming_dictation": True,
+                    "screen_ocr": False,
+                },
             )
 
             # Toggling streaming_dictation off persists across restarts (battery-saving mode).
             self.assertFalse(toggle_setting(settings_file, legacy, "streaming_dictation"))
             self.assertEqual(
                 load_settings(settings_file),
-                {"echo_cancel": True, "llm_polish": True, "streaming_dictation": False},
+                {
+                    "echo_cancel": True,
+                    "auto_mute_output": False,
+                    "llm_polish": True,
+                    "streaming_dictation": False,
+                    "screen_ocr": False,
+                },
             )
 
             # Toggling llm_polish off again returns to purely offline mode while keeping streaming_dictation off.
             self.assertFalse(toggle_setting(settings_file, legacy, "llm_polish"))
             self.assertEqual(
                 load_settings(settings_file),
-                {"echo_cancel": True, "llm_polish": False, "streaming_dictation": False},
+                {
+                    "echo_cancel": True,
+                    "auto_mute_output": False,
+                    "llm_polish": False,
+                    "streaming_dictation": False,
+                    "screen_ocr": False,
+                },
             )
+
+            # Toggling screen_ocr on and off persists across restarts.
+            self.assertTrue(toggle_setting(settings_file, legacy, "screen_ocr"))
+            self.assertTrue(load_settings(settings_file)["screen_ocr"])
+            self.assertFalse(toggle_setting(settings_file, legacy, "screen_ocr"))
+            self.assertFalse(load_settings(settings_file)["screen_ocr"])
+
+    def test_auto_mute_output_defaults_on_and_enforces_mutual_exclusion_with_echo_cancel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_file = Path(tmp) / "settings.json"
+
+            # 1. Fresh install defaults: auto_mute_output=True, echo_cancel=False.
+            settings = load_settings(settings_file)
+            self.assertTrue(settings["auto_mute_output"])
+            self.assertFalse(settings["echo_cancel"])
+
+            # 2. Turning echo_cancel ON automatically turns auto_mute_output OFF and persists atomically.
+            self.assertTrue(toggle_setting(settings_file, settings, "echo_cancel"))
+            self.assertTrue(settings["echo_cancel"])
+            self.assertFalse(settings["auto_mute_output"])
+            reloaded = load_settings(settings_file)
+            self.assertTrue(reloaded["echo_cancel"])
+            self.assertFalse(reloaded["auto_mute_output"])
+
+            # 3. Turning auto_mute_output ON automatically turns echo_cancel OFF and persists atomically.
+            self.assertTrue(toggle_setting(settings_file, settings, "auto_mute_output"))
+            self.assertTrue(settings["auto_mute_output"])
+            self.assertFalse(settings["echo_cancel"])
+            reloaded = load_settings(settings_file)
+            self.assertTrue(reloaded["auto_mute_output"])
+            self.assertFalse(reloaded["echo_cancel"])
+
+            # 4. Turning auto_mute_output OFF leaves BOTH off and persists across restarts.
+            self.assertFalse(toggle_setting(settings_file, settings, "auto_mute_output"))
+            self.assertFalse(settings["auto_mute_output"])
+            self.assertFalse(settings["echo_cancel"])
+            reloaded = load_settings(settings_file)
+            self.assertFalse(reloaded["auto_mute_output"])
+            self.assertFalse(reloaded["echo_cancel"])
+
+            # 5. Hand-edited settings file with BOTH True resolves deterministically to echo_cancel=True, auto_mute_output=False.
+            settings_file.write_text(
+                json.dumps({"echo_cancel": True, "auto_mute_output": True}),
+                encoding="utf-8",
+            )
+            resolved = load_settings(settings_file)
+            self.assertTrue(resolved["echo_cancel"])
+            self.assertFalse(resolved["auto_mute_output"])
+
+            # 6. Legacy file with echo_cancel=False (no auto_mute_output key) enables default auto_mute_output=True.
+            settings_file.write_text(json.dumps({"echo_cancel": False}), encoding="utf-8")
+            legacy_off = load_settings(settings_file)
+            self.assertFalse(legacy_off["echo_cancel"])
+            self.assertTrue(legacy_off["auto_mute_output"])
 
     def test_corrupt_or_non_dict_settings_file_falls_back_to_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -80,14 +167,35 @@ class TestDictationSettings(unittest.TestCase):
                 settings_file.write_text(bad, encoding="utf-8")
                 self.assertEqual(
                     load_settings(settings_file),
-                    {"echo_cancel": False, "llm_polish": False, "streaming_dictation": True},
+                    {
+                        "echo_cancel": False,
+                        "auto_mute_output": True,
+                        "llm_polish": False,
+                        "streaming_dictation": True,
+                        "screen_ocr": False,
+                    },
                 )
 
             nested = Path(tmp) / "sub" / "settings.json"
-            save_settings(nested, {"echo_cancel": False, "llm_polish": True, "streaming_dictation": False})
+            save_settings(
+                nested,
+                {
+                    "echo_cancel": False,
+                    "auto_mute_output": False,
+                    "llm_polish": True,
+                    "streaming_dictation": False,
+                    "screen_ocr": True,
+                },
+            )
             self.assertEqual(
                 load_settings(nested),
-                {"echo_cancel": False, "llm_polish": True, "streaming_dictation": False},
+                {
+                    "echo_cancel": False,
+                    "auto_mute_output": False,
+                    "llm_polish": True,
+                    "streaming_dictation": False,
+                    "screen_ocr": True,
+                },
             )
 
 
@@ -220,6 +328,53 @@ class TestDictationPostprocessPipeline(unittest.TestCase):
             self.assertFalse(empty_res.used_llm)
             self.assertEqual(empty_res.skipped_reason, "empty")
             self.assertFalse(called)
+
+    def test_short_utterance_with_self_correction_cue_bypasses_min_char_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "llm.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "base_url": "https://api.example.com/v1",
+                        "api_key": "sk-short-repair",
+                        "model": "gemini-2.5-flash-lite",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            calls: list[str] = []
+
+            def make_client(cfg: LLMConfig) -> OpenAICompatibleClient:
+                def fake_post(_url, _headers, body, _timeout):
+                    user_msg = str(body["messages"][1]["content"])
+                    calls.append(user_msg)
+                    if "周三，不，周四" in user_msg:
+                        return {"choices": [{"message": {"content": '{"text": "周四"}'}}]}
+                    if "A，不对，B" in user_msg:
+                        return {"choices": [{"message": {"content": '{"text": "B"}'}}]}
+                    return {"choices": [{"message": {"content": '{"text": "4pm"}'}}]}
+
+                return OpenAICompatibleClient(cfg, http_post=fake_post)
+
+            for raw, expected in (
+                ("周三，不，周四", "周四"),
+                ("A，不对，B", "B"),
+                ("3点改4点", "4pm"),
+                ("3点，no，4点", "4pm"),
+                ("3pm, no, 4pm", "4pm"),
+            ):
+                res = postprocess_utterance(
+                    raw,
+                    llm_enabled=True,
+                    config_path=cfg_path,
+                    env={},
+                    client_factory=make_client,
+                )
+                self.assertTrue(res.used_llm, f"Expected LLM to run for {raw!r}")
+                self.assertEqual(res.final_text, expected)
+                self.assertIsNone(res.skipped_reason)
+
+            self.assertEqual(len(calls), 5)
 
     def test_falls_back_immediately_on_missing_credentials_timeout_network_http_and_bad_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1273,6 +1428,139 @@ class TestDictationChineseNumberNormalization(unittest.TestCase):
             self.assertIn("5分钟", seen_user_prompts[0])
             self.assertIn("327条", seen_user_prompts[0])
             self.assertIn("十分顺利", seen_user_prompts[0])
+
+
+class TestDictationCursorContextForwarding(unittest.TestCase):
+    def tearDown(self) -> None:
+        from dictation.postprocess import close_dictation_llm_client
+
+        close_dictation_llm_client()
+
+    def test_postprocess_utterance_forwards_cursor_and_screen_context_in_xml(self) -> None:
+        import xml.etree.ElementTree as ET
+        from dictation.ax_context import CursorContext
+
+        seen_prompts: list[str] = []
+
+        def make_client(cfg: LLMConfig) -> OpenAICompatibleClient:
+            def fake_post(_u, _h, body, _t):
+                seen_prompts.append(str(body["messages"][1]["content"]))
+                return {"choices": [{"message": {"content": '{"text": "请帮我把 PyTorch 脚本跑一下。"}'}}]}
+
+            return OpenAICompatibleClient(cfg, http_post=fake_post)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "llm.json"
+            cfg_file.write_text(
+                json.dumps({"base_url": "https://api.example.com/v1", "api_key": "k", "model": "m"}),
+                encoding="utf-8",
+            )
+            ctx = CursorContext(
+                window_title="train.py — Cursor",
+                before_cursor="模型刚训练完，",
+                selected_text="旧脚本",
+                after_cursor="，然后导出权重。",
+            )
+            res = postprocess_utterance(
+                "嗯，请帮我把派托奇脚本跑一下",
+                hotwords=["PyTorch"],
+                llm_enabled=True,
+                app_name="Cursor",
+                cursor_context=ctx,
+                screen_text="Epoch 5 loss=0.12",
+                config_path=cfg_file,
+                env={},
+                client_factory=make_client,
+            )
+            self.assertTrue(res.used_llm)
+            self.assertEqual(res.final_text, "请帮我把 PyTorch 脚本跑一下。")
+            root = ET.fromstring(f"<root>{seen_prompts[-1]}</root>")
+            ctx_el = root.find("context")
+            assert ctx_el is not None
+            self.assertEqual(ctx_el.findtext("app"), "Cursor")
+            self.assertEqual(ctx_el.findtext("window_title"), "train.py — Cursor")
+            self.assertEqual(ctx_el.findtext("hotwords"), "PyTorch")
+            self.assertEqual(ctx_el.findtext("before_cursor"), "模型刚训练完，")
+            self.assertEqual(ctx_el.findtext("selected_text"), "旧脚本")
+            self.assertEqual(ctx_el.findtext("after_cursor"), "，然后导出权重。")
+            self.assertEqual(ctx_el.findtext("screen_context"), "Epoch 5 loss=0.12")
+            self.assertEqual(root.findtext("dictation"), "请帮我把派托奇脚本跑一下")
+
+            # Also supports direct keyword arguments without CursorContext object.
+            res2 = postprocess_utterance(
+                "继续测试直接关键字参数传入",
+                llm_enabled=True,
+                window_title="notes.md",
+                before_cursor="前面一段话",
+                after_cursor="后面一段话",
+                selected_text="选中段",
+                config_path=cfg_file,
+                env={},
+                client_factory=make_client,
+            )
+            self.assertTrue(res2.used_llm)
+            root2 = ET.fromstring(f"<root>{seen_prompts[-1]}</root>")
+            ctx_el2 = root2.find("context")
+            assert ctx_el2 is not None
+            self.assertEqual(ctx_el2.findtext("window_title"), "notes.md")
+            self.assertEqual(ctx_el2.findtext("before_cursor"), "前面一段话")
+            self.assertEqual(ctx_el2.findtext("selected_text"), "选中段")
+            self.assertEqual(ctx_el2.findtext("after_cursor"), "后面一段话")
+
+    def test_postprocess_utterance_withholds_all_cursor_and_screen_context_for_secure_field(self) -> None:
+        import xml.etree.ElementTree as ET
+        from dictation.ax_context import CursorContext
+
+        seen_prompts: list[str] = []
+
+        def make_client(cfg: LLMConfig) -> OpenAICompatibleClient:
+            def fake_post(_u, _h, body, _t):
+                seen_prompts.append(str(body["messages"][1]["content"]))
+                return {"choices": [{"message": {"content": '{"text": "帮我填一下这个表单"}'}}]}
+
+            return OpenAICompatibleClient(cfg, http_post=fake_post)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "llm.json"
+            cfg_file.write_text(
+                json.dumps({"base_url": "https://api.example.com/v1", "api_key": "k", "model": "m"}),
+                encoding="utf-8",
+            )
+            secure_ctx = CursorContext(
+                window_title="1Password Login",
+                before_cursor="super-secret-before",
+                after_cursor="super-secret-after",
+                selected_text="super-secret-sel",
+                is_secure_field=True,
+                skipped_reason="secure_text_field",
+            )
+            res = postprocess_utterance(
+                "帮我填一下这个表单",
+                llm_enabled=True,
+                app_name="Safari",
+                before_cursor="should-also-be-stripped",
+                screen_text="secret-screen-text",
+                cursor_context=secure_ctx,
+                config_path=cfg_file,
+                env={},
+                client_factory=make_client,
+            )
+            self.assertTrue(res.used_llm)
+            prompt = seen_prompts[-1]
+            for forbidden in (
+                "1Password Login",
+                "super-secret",
+                "should-also-be-stripped",
+                "secret-screen-text",
+                "<window_title>",
+                "<before_cursor>",
+                "<after_cursor>",
+                "<selected_text>",
+                "<screen_context>",
+            ):
+                self.assertNotIn(forbidden, prompt)
+            root = ET.fromstring(f"<root>{prompt}</root>")
+            self.assertEqual(root.findtext("dictation"), "帮我填一下这个表单")
 
 
 if __name__ == "__main__":

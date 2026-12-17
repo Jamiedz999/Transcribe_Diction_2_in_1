@@ -17,6 +17,14 @@ import time
 from typing import Any
 import unicodedata
 
+try:
+    import dictation.audio_prep as _audio_prep
+except ImportError:
+    try:
+        import audio_prep as _audio_prep  # type: ignore[no-redef]
+    except ImportError:
+        _audio_prep = None  # type: ignore[assignment]
+
 STREAMING_SAMPLE_RATE = 16000
 DEFAULT_STREAM_CHUNK_SEC = 1.2
 DEFAULT_STREAM_MAX_CONTEXT_SEC = 30.0
@@ -136,6 +144,9 @@ def resample_to_16k(audio: Any, sample_rate: int) -> Any:
     sr_from = int(sample_rate)
     if sr_from <= 0:
         raise ValueError(f"sample_rate must be positive, got {sample_rate}")
+
+    if _audio_prep is not None:
+        return _audio_prep.resample_to_16k(audio, sr_from)
 
     try:
         import numpy as np
@@ -257,6 +268,7 @@ class StreamingDictationSession:
         coordinator: Any,
         model_id: str,
         context: str = "",
+        context_provider: Callable[[], str] | None = None,
         runtime: StreamingRuntime | None = None,
         runtime_provider: Callable[[], StreamingRuntime | None] | None = None,
         chunk_size_sec: float = DEFAULT_STREAM_CHUNK_SEC,
@@ -268,6 +280,7 @@ class StreamingDictationSession:
         self._coordinator = coordinator
         self._model_id = model_id
         self._context = context or ""
+        self._context_provider = context_provider
         self._runtime = runtime
         self._runtime_provider = runtime_provider
         self._chunk_size_sec = float(chunk_size_sec)
@@ -276,6 +289,12 @@ class StreamingDictationSession:
         self._on_partial = on_partial
         self._priority = priority
         self._logger = logger if logger is not None else logging.getLogger("qwen-dictation")
+
+        self._resample_lock = threading.Lock()
+        self._resampler: Any = None
+        self._resampler_sr: int | None = None
+        self._resampler_closed = False
+        self._resampler_pending_out = 0
 
         self._lock = threading.Lock()
         self._pending_chunks: list[Any] = []
@@ -327,9 +346,17 @@ class StreamingDictationSession:
         return resolved
 
     def _init_state_on_worker(self, runtime: StreamingRuntime) -> Any:
+        effective_context = self._context
+        if self._context_provider is not None:
+            try:
+                provided = self._context_provider()
+                if isinstance(provided, str):
+                    effective_context = provided
+            except Exception as exc:  # noqa: BLE001
+                self._logger.warning("获取动态流式热词上下文失败，沿用静态热词上下文（%s）", exc)
         kwargs: dict[str, Any] = {
             "model": self._model_id,
-            "context": self._context,
+            "context": effective_context,
             "chunk_size_sec": self._chunk_size_sec,
             "max_context_sec": self._max_context_sec,
             "sample_rate": STREAMING_SAMPLE_RATE,
@@ -340,43 +367,86 @@ class StreamingDictationSession:
             kwargs["dtype"] = runtime.dtype
         return runtime.init_streaming(**kwargs)
 
+    def _resample_locked(self, audio: Any, sample_rate: int, *, flush: bool) -> tuple[Any, int]:
+        """Resample an audio chunk using the per-session ContinuousResampler. Caller holds `_resample_lock`."""
+        has_audio = len(audio) > 0
+        if _audio_prep is None:
+            pcm16 = resample_to_16k(audio, sample_rate) if has_audio else _empty_pcm()
+            return pcm16, 0
+
+        pieces: list[Any] = []
+        if has_audio:
+            sr_in = int(sample_rate)
+            if self._resampler is not None and self._resampler_sr != sr_in:
+                flushed_prev = self._resampler.flush()
+                if len(flushed_prev) > 0:
+                    pieces.append(flushed_prev)
+                self._resampler = None
+                self._resampler_sr = None
+            if self._resampler is None:
+                self._resampler = _audio_prep.ContinuousResampler(sr_in, STREAMING_SAMPLE_RATE)
+                self._resampler_sr = sr_in
+            pushed = self._resampler.push(audio)
+            if len(pushed) > 0:
+                pieces.append(pushed)
+
+        if flush:
+            if self._resampler is not None:
+                tail = self._resampler.flush()
+                if len(tail) > 0:
+                    pieces.append(tail)
+                self._resampler = None
+                self._resampler_sr = None
+            return _concat_pcm(pieces), 0
+
+        pending_out = self._resampler.pending_output_samples if self._resampler is not None else 0
+        return _concat_pcm(pieces), pending_out
+
     def push_audio(self, audio: Any, sample_rate: int) -> Future[str | None] | None:
         """Append newly captured audio and dispatch at most one streaming decode chunk when ready."""
-        with self._lock:
-            if self._aborted or self._finalizing or self._fallback_reason is not None:
-                return None
-
-        if len(audio) > 0:
-            pcm16 = resample_to_16k(audio, sample_rate)
-        else:
-            pcm16 = _empty_pcm()
-
         chunk_to_feed: Any = None
-        with self._lock:
-            if self._aborted or self._finalizing or self._fallback_reason is not None:
+        with self._resample_lock:
+            if self._resampler_closed:
                 return None
-            if len(pcm16) > 0:
-                self._pending_chunks.append(pcm16)
-                self._pending_samples += len(pcm16)
+            with self._lock:
+                if self._aborted or self._finalizing or self._fallback_reason is not None:
+                    return None
 
-            if self._chunk_in_flight or self._pending_samples < self._chunk_samples:
-                return None
+            pcm16, pending_out = self._resample_locked(audio, sample_rate, flush=False)
 
-            if not bool(getattr(self._coordinator, "model_loaded", True)):
-                # Model is still warming up; keep buffering so we don't block or drop audio.
-                return None
+            with self._lock:
+                if self._aborted or self._finalizing or self._fallback_reason is not None:
+                    return None
+                self._resampler_pending_out = pending_out
+                if len(pcm16) > 0:
+                    self._pending_chunks.append(pcm16)
+                    self._pending_samples += len(pcm16)
 
-            if bool(getattr(self._coordinator, "busy", False)):
-                if not self._ever_submitted:
-                    self._mark_fallback_locked("worker_busy")
-                    self._logger.info("本地 ASR 工作线程正忙，本次自动回退为整段识别")
-                return None
+                effective_pending = self._pending_samples + (
+                    self._resampler_pending_out if not self._ever_submitted else 0
+                )
+                if (
+                    self._chunk_in_flight
+                    or self._pending_samples <= 0
+                    or effective_pending < self._chunk_samples
+                ):
+                    return None
 
-            chunk_to_feed = _concat_pcm(self._pending_chunks)
-            self._pending_chunks.clear()
-            self._pending_samples = 0
-            self._chunk_in_flight = True
-            self._ever_submitted = True
+                if not bool(getattr(self._coordinator, "model_loaded", True)):
+                    # Model is still warming up; keep buffering so we don't block or drop audio.
+                    return None
+
+                if bool(getattr(self._coordinator, "busy", False)):
+                    if not self._ever_submitted:
+                        self._mark_fallback_locked("worker_busy")
+                        self._logger.info("本地 ASR 工作线程正忙，本次自动回退为整段识别")
+                    return None
+
+                chunk_to_feed = _concat_pcm(self._pending_chunks)
+                self._pending_chunks.clear()
+                self._pending_samples = 0
+                self._chunk_in_flight = True
+                self._ever_submitted = True
 
         fut: Future[str | None] = self._coordinator.submit(
             lambda model_obj, _pcm=chunk_to_feed: self._feed_on_worker(model_obj, _pcm),
@@ -435,20 +505,30 @@ class StreamingDictationSession:
 
     def prepare_finalize(self, tail_audio: Any, tail_sr: int) -> Any:
         """Stop live updates and drain any buffered 16kHz audio plus final tail for finalize_on_worker."""
-        pcm16 = resample_to_16k(tail_audio, tail_sr) if len(tail_audio) > 0 else _empty_pcm()
-        with self._lock:
-            self._finalizing = True
-            if self._aborted or self._fallback_reason is not None:
+        with self._resample_lock:
+            self._resampler_closed = True
+            with self._lock:
+                skip = self._aborted or self._fallback_reason is not None
+            if skip:
+                self._resampler = None
+                self._resampler_sr = None
+                pcm16 = _empty_pcm()
+            else:
+                pcm16, _ = self._resample_locked(tail_audio, tail_sr, flush=True)
+            with self._lock:
+                self._finalizing = True
+                self._resampler_pending_out = 0
+                if self._aborted or self._fallback_reason is not None:
+                    self._pending_chunks.clear()
+                    self._pending_samples = 0
+                    return _empty_pcm()
+                if len(pcm16) > 0:
+                    self._pending_chunks.append(pcm16)
+                    self._pending_samples += len(pcm16)
+                remaining = _concat_pcm(self._pending_chunks)
                 self._pending_chunks.clear()
                 self._pending_samples = 0
-                return _empty_pcm()
-            if len(pcm16) > 0:
-                self._pending_chunks.append(pcm16)
-                self._pending_samples += len(pcm16)
-            remaining = _concat_pcm(self._pending_chunks)
-            self._pending_chunks.clear()
-            self._pending_samples = 0
-            return remaining
+                return remaining
 
     def finalize_on_worker(
         self,
@@ -539,10 +619,15 @@ class StreamingDictationSession:
 
     def abort(self) -> None:
         """Cancel the session (e.g. short clip, silence, or cancelled start) and drop buffers."""
-        with self._lock:
-            self._aborted = True
-            self._finalizing = True
-            self._pending_chunks.clear()
-            self._pending_samples = 0
-            if not self._chunk_in_flight:
-                self._state = None
+        with self._resample_lock:
+            self._resampler_closed = True
+            self._resampler = None
+            self._resampler_sr = None
+            with self._lock:
+                self._aborted = True
+                self._finalizing = True
+                self._resampler_pending_out = 0
+                self._pending_chunks.clear()
+                self._pending_samples = 0
+                if not self._chunk_in_flight:
+                    self._state = None

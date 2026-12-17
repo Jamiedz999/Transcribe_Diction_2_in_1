@@ -14,6 +14,14 @@ import time
 
 import numpy as np
 
+try:
+    import dictation.audio_prep as _audio_prep
+except ImportError:
+    try:
+        import audio_prep as _audio_prep  # type: ignore[no-redef]
+    except ImportError:
+        _audio_prep = None  # type: ignore[assignment]
+
 log = logging.getLogger("qwen-dictation")
 
 # 关闭语音处理需要约 0.7 秒，放到后台做；下次启动前先等上次关闭完成，避免冲突
@@ -557,6 +565,8 @@ class HybridRecorder:
 def _resample(x: np.ndarray, sr_from: int, sr_to: int) -> np.ndarray:
     if sr_from == sr_to or len(x) == 0:
         return x
+    if _audio_prep is not None:
+        return _audio_prep.resample_audio(x, sr_from, sr_to)
     n = int(round(len(x) * sr_to / sr_from))
     return np.interp(np.linspace(0, len(x) - 1, n), np.arange(len(x)), x).astype(np.float32)
 

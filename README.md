@@ -3,7 +3,7 @@
 面向 Apple Silicon (macOS) 的本地语音工具集，基于 **Qwen3-ASR (MLX)**，在一个仓库里提供两个可**按需单独安装**的组件：
 
 1. **音视频转写 CLI（`qwen-transcribe`）**：把本地音频/视频转成纯文本、JSON、SRT/VTT 字幕，默认启用本地 CPU **Silero VAD** 人声切分与跨段上下文接力，支持 Forced Aligner 词级时间轴、可选说话人分离、可选 MOSS 8-bit 后端以及可选大模型校订（Codex 或 OpenAI 兼容 API 并发校订）。
-2. **系统级语音输入 App（`QwenDictation.app`）**：常驻 macOS 菜单栏，按 `Fn` 一键录音、再按结束并自动粘贴到当前光标处；支持闲置 30 分钟自动释放模型、可选系统级回声消除+降噪、`Fn+Shift` 划词加热词、自动从修改中学习纠错。
+2. **系统级语音输入 App（`QwenDictation.app`）**：常驻 macOS 菜单栏，按 `Fn` 一键录音、再按结束并自动粘贴到当前光标处；支持流式实时出字、本地 Silero VAD 裁白与物理防幻觉拦截、抗混叠重采样与远场轻声温和响度拉升、录音时自动静音外放（与系统级回声消除+降噪互斥）、`Fn+Shift` 划词加热词、自动从修改中学习纠错，以及可选光标上下文与单窗口「看屏取词」增强。
 
 ---
 
@@ -50,8 +50,9 @@ cd Transcribe_Diction_2_in_1
 - **划词加热词**：选中任意词语后按 `Fn + Shift`，直接加入热词表。
 - **自动释放内存**：闲置 30 分钟自动卸载模型，下次按 `Fn` 或收到本地转写请求时自动重新加载。
 - **本机共享识别服务（`127.0.0.1`）**：App 运行期间会自动开放一个仅限本机访问的轻量 HTTP 接口（默认端口 `18321`，可用 `QWEN_ASR_SERVER_PORT` 调整，或设置 `QWEN_ASR_SERVER_DISABLE=1` 关闭），让 `qwen-transcribe` 直接复用内存里已经加载好的模型，避免同时占两份显存；所有任务单线程串行排队，且实时语音输入优先于文件转写切片，互不干扰。
-- **菜单栏开关**：可切换系统级「回声消除+降噪」与可选联网「大模型校对」、打开热词表与替换规则、复制上一次识别结果、查看日志。
-- **可选大模型校对**：开启后（配置同音视频转写，读取 `~/.config/qwen-dictation/llm.json` 或 `LLM_API_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`），较长语音会结合全局热词表与当前前台应用名快速修正同音字、中英混排术语和口语重复；极短词句自动跳过，断网、缺密钥或超时（默认 5 秒，可用 `dictation_timeout` 或 `LLM_DICTATION_TIMEOUT` 调整）立即回退本地清理结果。
+- **菜单栏开关**：可切换「录音时自动静音外放」（默认开启，录音期间零延迟静音扬声器并在结束/退出时恢复原状，与「回声消除+降噪」互斥）、「流式实时识别（边说边出字）」、可选联网「大模型校对」及模型方案切换、默认关闭的单窗口「看屏取词」（仅抓当前前台窗口并在识别完立即释放图像，自动跳过密码框与敏感应用）、打开热词表与替换规则、复制上一次识别结果或润色前原文、查看日志。
+- **本地防幻觉与音质预处理**：录音结束后先经本地 Silero VAD 切掉首尾静音并拦截纯环境噪声，配合 80–400 Hz 声带基频周期检验与热词连续复读熔断避免误识别；整段与流式路径统一使用抗混叠多相 FIR 重采样，远场轻声仅在高于静音底噪阈值时温和拉升且峰值严格限幅。
+- **可选大模型校对**：开启后（配置同音视频转写，读取 `~/.config/qwen-dictation/llm.json` 或 `LLM_API_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`），较长语音会结合全局热词表、当前前台应用名与有界光标上下文（自动跳过密码框与安全输入模式）及可选「看屏取词」屏幕摘录做忠实润色，修正同音字、中英混排术语和口语重复；极短词句自动跳过，断网、缺密钥或超时（默认 5 秒，可用 `dictation_timeout` 或 `LLM_DICTATION_TIMEOUT` 调整）立即回退本地清理结果。
 
 默认使用 `moona3k/mlx-qwen3-asr-1.7b-8bit`，可通过环境变量 `QWEN_DICTATION_MODEL` 覆盖。
 
@@ -81,16 +82,18 @@ qwen-transcribe ~/Downloads/meeting.mp4 --local
 # 如需忽略全局热词或跳过替换规则以保留原始模型文本
 qwen-transcribe ~/Downloads/recording.m4a --no-global-hotwords --no-replacements
 
-# 使用 OpenAI 兼容 API（如 Gemini / DeepSeek / OpenAI）并发校订纯文本，保留原稿并输出 .reviewed.txt / .reviewed.changes.json
+# 使用 OpenAI 兼容 API（如 Gemini / DeepSeek / OpenAI）并发校订纯文本，直接覆盖输出最终版 .txt
 qwen-transcribe ~/Downloads/meeting.mp4 --language Chinese --polish api \
   --api-base-url "https://generativelanguage.googleapis.com/v1beta/openai" \
   --api-key "$LLM_API_KEY" --api-model "gemini-2.5-flash-lite"
 
-# 带时间轴校订（单独生成 .reviewed.srt / .reviewed.txt / .reviewed.changes.json）
+# 带时间轴校订（直接输出校订后的 .srt / .txt）
 qwen-transcribe ~/Downloads/recording.m4a --timestamps --polish api
 
-# 使用 Codex 校订（不改原文，单独生成 .reviewed.txt / .reviewed.changes.json，带 --timestamps 时同步生成 .reviewed.srt）
-qwen-transcribe ~/Downloads/meeting.mp4 --language Chinese --polish codex
+# 默认自动调用本机 Codex 校订并直接输出最终版本（未安装或失败时自动打印提示并保留原始转写稿）；也可切到 Claude Code 或关闭校订
+qwen-transcribe ~/Downloads/meeting.mp4 --language Chinese
+qwen-transcribe ~/Downloads/meeting.mp4 --polish claude
+qwen-transcribe ~/Downloads/meeting.mp4 --no-polish
 
 # 切换 MOSS 后端（需另装 mlx-MOSS-Transcribe-Diarize / mtd-subtitle）
 qwen-transcribe ~/Downloads/meeting.mp4 --backend moss --context "术语1 术语2"
@@ -112,8 +115,14 @@ Transcribe_Diction_2_in_1/
 │   └── asr_server.py             # 仅限本机 127.0.0.1 的共享 ASR HTTP 服务、串行调度器与客户端
 ├── dictation/
 │   ├── app.py                    # 菜单栏语音输入主程序
+│   ├── audio_prep.py             # 纯 NumPy 抗混叠连续/整段重采样与远场轻声响度温和归一化
+│   ├── ax_context.py             # macOS 辅助功能光标上下文采集与密码框隐私硬拦截
+│   ├── output_mute.py            # CoreAudio 录音自动静音外放守卫与退出信号恢复
 │   ├── postprocess.py            # 语音输入设置持久化与可选大模型后处理流水线
 │   ├── recorder.py               # 原始录音与系统回声消除混合录音
+│   ├── screen_ocr.py             # 可选单窗口 Apple Vision「看屏取词」、隐私拦截与双轨提炼
+│   ├── streaming.py              # 流式实时语音识别会话与悬浮窗文案控制
+│   ├── vad_guard.py              # 本地 Silero VAD 裁白、轻声救回、基频防幻觉与热词复读熔断
 │   ├── requirements.txt          # 语音输入 Python 依赖
 │   └── macos/
 │       ├── launcher.c            # QwenDictation.app 原生启动器
