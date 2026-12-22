@@ -41,6 +41,12 @@ _SENTINEL_STOP = object()
 _SENTINEL_WARMUP = object()
 _SENTINEL_TOUCH = object()
 
+
+@dataclass(frozen=True)
+class _SwitchModelTask:
+    load_new: Callable[[], Any]
+    rollback_load: Callable[[], Any] | None = None
+
 _ALLOWED_HOST_NAMES = frozenset({"127.0.0.1", "localhost", "[::1]"})
 _CONTENT_TYPE_EXT = {
     "audio/wav": ".wav",
@@ -172,6 +178,7 @@ class ASRJobCoordinator:
         self._model: Any = None
         self._model_loaded = False
         self._busy = False
+        self._pending_switches = 0
         self._stopped = False
         self._thread: threading.Thread | None = None
 
@@ -184,6 +191,11 @@ class ASRJobCoordinator:
     def busy(self) -> bool:
         with self._state_lock:
             return self._busy
+
+    @property
+    def switching(self) -> bool:
+        with self._state_lock:
+            return self._pending_switches > 0
 
     def wait_until_loaded(self, timeout: float | None = None) -> bool:
         return self._loaded_event.wait(timeout=timeout)
@@ -214,9 +226,12 @@ class ASRJobCoordinator:
     def _drain_pending_futures(self) -> None:
         while True:
             try:
-                _priority, _seq, _payload, fut = self._queue.get_nowait()
+                _priority, _seq, payload, fut = self._queue.get_nowait()
             except queue.Empty:
                 return
+            if isinstance(payload, _SwitchModelTask):
+                with self._state_lock:
+                    self._pending_switches = max(0, self._pending_switches - 1)
             if fut is not None and not fut.done():
                 fut.set_exception(RuntimeError("ASR worker has stopped"))
 
@@ -242,6 +257,24 @@ class ASRJobCoordinator:
                 fut.set_exception(RuntimeError("ASR worker has stopped"))
                 return fut
         self._queue.put((priority, next(self._seq), fn, fut))
+        return fut
+
+    def switch_model(
+        self,
+        load_new: Callable[[], Any],
+        *,
+        rollback_load: Callable[[], Any] | None = None,
+        priority: int = PRIORITY_DICTATION,
+    ) -> Future[Any]:
+        """Unload the active model and load a replacement model serially on the ASR worker thread."""
+        fut: Future[Any] = Future()
+        with self._state_lock:
+            if self._stopped:
+                fut.set_exception(RuntimeError("ASR worker has stopped"))
+                return fut
+            self._pending_switches += 1
+        task = _SwitchModelTask(load_new=load_new, rollback_load=rollback_load)
+        self._queue.put((priority, next(self._seq), task, fut))
         return fut
 
     def _ensure_loaded(self) -> Any:
@@ -299,6 +332,42 @@ class ASRJobCoordinator:
                             self._on_load_error(exc)
                 continue
 
+            if isinstance(payload, _SwitchModelTask):
+                assert fut is not None
+                if not fut.set_running_or_notify_cancel():
+                    with self._state_lock:
+                        self._pending_switches = max(0, self._pending_switches - 1)
+                    continue
+                with self._state_lock:
+                    self._busy = True
+                try:
+                    self._do_unload()
+                    try:
+                        new_model = payload.load_new()
+                    except Exception as exc:  # noqa: BLE001
+                        if payload.rollback_load is not None:
+                            try:
+                                restored_model = payload.rollback_load()
+                            except Exception:  # noqa: BLE001
+                                log.exception("切换模型失败后回滚旧模型也失败")
+                            else:
+                                with self._state_lock:
+                                    self._model = restored_model
+                                    self._model_loaded = True
+                                    self._loaded_event.set()
+                        fut.set_exception(exc)
+                    else:
+                        with self._state_lock:
+                            self._model = new_model
+                            self._model_loaded = True
+                            self._loaded_event.set()
+                        fut.set_result(new_model)
+                finally:
+                    with self._state_lock:
+                        self._busy = False
+                        self._pending_switches = max(0, self._pending_switches - 1)
+                continue
+
             assert fut is not None
             if not fut.set_running_or_notify_cancel():
                 continue
@@ -343,7 +412,8 @@ class LocalASRServer:
         self.host = host
         self._requested_port = int(port)
         self._fallback_ephemeral = fallback_ephemeral
-        self.model = model
+        self._model_lock = threading.Lock()
+        self._model = model
         self.coordinator = coordinator
         self._transcribe_handler = transcribe_handler
         self._discovery_path = discovery_path
@@ -353,6 +423,22 @@ class LocalASRServer:
         self._httpd: _LoopbackHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.port: int = 0
+
+    @property
+    def model(self) -> str:
+        with self._model_lock:
+            return self._model
+
+    def set_model(self, model: str) -> None:
+        """Update the advertised model ID and refresh the discovery file atomically."""
+        cleaned = str(model or "").strip()
+        if not cleaned:
+            raise ValueError("model must be a non-empty string")
+        with self._model_lock:
+            self._model = cleaned
+            running = self._httpd is not None
+        if running:
+            self._write_discovery_file()
 
     @property
     def base_url(self) -> str:
@@ -506,15 +592,25 @@ class LocalASRServer:
                     return
 
                 try:
-                    if requested_model and requested_model != parent.model:
+                    if parent.coordinator.switching:
+                        self._send_json(
+                            HTTPStatus.CONFLICT,
+                            {
+                                "error": "model switch in progress; please retry or run locally",
+                                "server_model": parent.model,
+                            },
+                        )
+                        return
+                    server_model = parent.model
+                    if requested_model and requested_model != server_model:
                         self._send_json(
                             HTTPStatus.CONFLICT,
                             {
                                 "error": (
-                                    f"model mismatch: server hosts {parent.model!r}, "
+                                    f"model mismatch: server hosts {server_model!r}, "
                                     f"requested {requested_model!r}"
                                 ),
-                                "server_model": parent.model,
+                                "server_model": server_model,
                             },
                         )
                         return

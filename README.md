@@ -2,7 +2,7 @@
 
 面向 Apple Silicon (macOS) 的本地语音工具集，基于 **Qwen3-ASR (MLX)**，在一个仓库里提供两个可**按需单独安装**的组件：
 
-1. **音视频转写 CLI（`qwen-transcribe`）**：把本地音频/视频或网页链接默认转成单个干净的 Markdown 文件（`.md`，适合直接归档笔记或喂给大模型），按需输出 JSON、SRT/VTT 字幕；默认启用本地 CPU **Silero VAD** 人声切分与跨段上下文接力，支持 Forced Aligner 词级时间轴、可选说话人分离、可选 MOSS 8-bit 后端，以及按字数动态分批与差量校订（默认本机 Codex，也支持 Claude Code 或 OpenAI 兼容 API）。
+1. **音视频转写 CLI（`qwen-transcribe`）**：把本地音频/视频或网页链接默认转成单个干净的 Markdown 文件（`.md`，适合直接归档笔记或喂给大模型），按需输出 JSON、SRT/VTT 字幕；默认启用本地 CPU **Silero VAD** 人声切分与跨段上下文接力，支持 Forced Aligner 词级时间轴、可选说话人分离、可选 MOSS 8-bit 后端，以及按字数动态分批与差量校订（默认本机 Antigravity `agy` + `gemini-4-neon-medium`，在 macOS 桌面环境转写后支持原生弹窗 15 秒一键选择 Antigravity / Codex / 保留原稿，也支持 Claude Code 或 OpenAI 兼容 API）。
 2. **系统级语音输入 App（`QwenDictation.app`）**：常驻 macOS 菜单栏，按 `Fn` 一键录音、再按结束并自动粘贴到当前光标处；默认采用纯整段识别（超 35 秒自动按本地 Silero VAD 切分为 20~35 秒大段并带跨段上下文接力），支持本地 Silero VAD 裁白与物理防幻觉拦截、抗混叠重采样与远场轻声温和响度拉升、录音时自动静音外放（与系统级回声消除+降噪互斥）、`Fn+Shift` 划词加热词、自动从修改中学习纠错，以及默认启用的单窗口「看屏取词」与可选大胆清晰风格云端润色。
 
 ---
@@ -50,11 +50,10 @@ cd Transcribe_Diction_2_in_1
 - **划词加热词**：选中任意词语后按 `Fn + Shift`，直接加入热词表。
 - **自动释放内存**：闲置 30 分钟自动卸载模型，下次按 `Fn` 或收到本地转写请求时自动重新加载。
 - **本机共享识别服务（`127.0.0.1`）**：App 运行期间会自动开放一个仅限本机访问的轻量 HTTP 接口（默认端口 `18321`，可用 `QWEN_ASR_SERVER_PORT` 调整，或设置 `QWEN_ASR_SERVER_DISABLE=1` 关闭），让 `qwen-transcribe` 直接复用内存里已经加载好的模型，避免同时占两份显存；所有任务单线程串行排队，且实时语音输入优先于文件转写切片，互不干扰。
+- **菜单栏一键切换识别模型（1.7B 8-bit / 0.6B）**：顶部菜单栏「切换识别模型」子菜单支持在 `1.7B 8-bit`（`moona3k/mlx-qwen3-asr-1.7b-8bit`，默认准度优先）与 `0.6B`（`Qwen/Qwen3-ASR-0.6B`，轻量省内存）之间无重启热切换，自动释放旧显存、同步更新 `127.0.0.1` 共享服务标识并将选择持久化到 `settings.json`；录音进行中自动拦截提示，目标模型未缓存时首次自动临时联网拉取、失败则安全回滚至原模型。若设置了 `QWEN_DICTATION_MODEL` 环境变量，则按环境变量生效并在菜单标题明确提示。
 - **菜单栏开关**：可切换「录音时自动静音外放」（默认开启，录音期间零延迟静音扬声器并在结束/退出时恢复原状，与「回声消除+降噪」互斥）、「流式实时识别（边说边出字）」（默认关闭，改用纯整段识别以获得更高准确度）、可选联网「大模型校对」及模型方案切换、默认开启的单窗口「看屏取词」（仅抓当前前台窗口并在识别完立即释放图像，未授「屏幕录制」权限时平滑降级并给出引导，自动跳过密码框与敏感应用）、打开热词表与替换规则、复制上一次识别结果或润色前原文、查看日志。
 - **本地防幻觉、超长句保护与音质预处理**：录音结束后先经本地 Silero VAD 切掉首尾静音并拦截纯环境噪声，配合 80–400 Hz 声带基频周期检验与热词连续复读熔断避免误识别；35 秒以内一律单次整段识别，有效片段超过 35 秒自动复用 Silero VAD 按自然停顿切分为 20~35 秒大段并带跨段滚动上下文接力；重采样统一采用抗混叠多相 FIR，远场轻声仅在高于静音底噪阈值时温和拉升且峰值严格限幅。
 - **可选大模型校对**：开启后（配置同音视频转写，读取 `~/.config/qwen-dictation/llm.json` 或 `LLM_API_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`），结合全局热词表、当前前台应用名、有界光标上下文（自动跳过密码框与安全输入模式）及「看屏取词」屏幕摘录做大胆清晰风格的忠实润色，纠偏同音错字与中英专有名词、深度清理口语赘词与显性/隐性口误改口；有效字数少于 6 字（且无改口词）自动跳过，断网、缺密钥或超时（默认 5 秒，可用 `dictation_timeout` 或 `LLM_DICTATION_TIMEOUT` 调整）立即回退本地清理结果。
-
-默认使用 `moona3k/mlx-qwen3-asr-1.7b-8bit`，可通过环境变量 `QWEN_DICTATION_MODEL` 覆盖。
 
 ### 2. 音视频转写（`qwen-transcribe`）
 
@@ -67,7 +66,7 @@ qwen-transcribe "https://www.youtube.com/watch?v=..." --polish api
 # 如需同时保留纯音频、带时间轴字幕，或静默借用本机浏览器登录态应对限流/需登录视频
 qwen-transcribe "https://www.youtube.com/watch?v=..." --timestamps --keep-audio --cookies-from-browser chrome
 
-# 默认只生成单个干净的 .md（不跑时间轴对齐，默认使用本机 Codex 按 8000 字动态分批 + 差量校订省 token）
+# 默认只生成单个干净的 .md（在 macOS 桌面环境转写完成后弹出 15 秒超时选项框：Antigravity（默认）/ Codex / 保留原稿；非交互或显式传参时静默执行）
 qwen-transcribe ~/Downloads/meeting.mp4 --language Chinese --context "术语1 术语2"
 
 # 需要字幕或按时间点定位时，加上 --timestamps 生成 TXT / SRT / VTT / TSV / JSON
@@ -93,8 +92,9 @@ qwen-transcribe ~/Downloads/meeting.mp4 --polish-max-chars 6000 --polish-overlap
 # 带时间轴校订（直接输出校订后的 .srt / .txt）
 qwen-transcribe ~/Downloads/recording.m4a --timestamps --polish api
 
-# 默认自动调用本机 Codex 校订（保持只读沙箱与本机默认模型/思考强度，未安装或失败时打印提示并保留原始转写稿）；也可切到 Claude Code 或关闭校订
-qwen-transcribe ~/Downloads/meeting.mp4 --language Chinese
+# 默认校订后端为本机 Antigravity (agy，默认模型 gemini-4-neon-medium，可用 --agy-model 或 QWEN_TRANSCRIBE_AGY_MODEL 覆盖)；也可显式指定 codex / claude / api 或关闭校订
+qwen-transcribe ~/Downloads/meeting.mp4 --language Chinese --polish agy
+qwen-transcribe ~/Downloads/meeting.mp4 --language Chinese --polish codex
 qwen-transcribe ~/Downloads/meeting.mp4 --polish claude
 qwen-transcribe ~/Downloads/meeting.mp4 --no-polish
 
@@ -118,6 +118,7 @@ Transcribe_Diction_2_in_1/
 │   └── asr_server.py             # 仅限本机 127.0.0.1 的共享 ASR HTTP 服务、串行调度器与客户端
 ├── dictation/
 │   ├── app.py                    # 菜单栏语音输入主程序
+│   ├── asr_model.py              # 本地识别模型（1.7B / 0.6B）持久化、离线兜底与无重启热切换控制
 │   ├── audio_prep.py             # 纯 NumPy 抗混叠连续/整段重采样与远场轻声响度温和归一化
 │   ├── ax_context.py             # macOS 辅助功能光标上下文采集与密码框隐私硬拦截
 │   ├── edit_tracker.py           # 粘贴后多时间点轻扫追踪与防重复计数状态机

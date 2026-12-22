@@ -80,6 +80,10 @@ try:
 except ImportError:
     import postprocess as _postprocess
 try:
+    import dictation.asr_model as _asr_model
+except ImportError:
+    import asr_model as _asr_model
+try:
     import dictation.screen_ocr as _screen_ocr
 except ImportError:
     import screen_ocr as _screen_ocr
@@ -148,6 +152,14 @@ ensure_llm_config_file = _postprocess.ensure_llm_config_file
 postprocess_utterance = _postprocess.postprocess_utterance
 set_active_llm_profile = _postprocess.set_active_llm_profile
 
+ASRModelSwitcher = _asr_model.ASRModelSwitcher
+ModelSwitchOutcome = _asr_model.ModelSwitchOutcome
+SwitchStatus = _asr_model.SwitchStatus
+build_asr_model_menu_entries = _asr_model.build_asr_model_menu_entries
+format_asr_model_short_label = _asr_model.format_asr_model_short_label
+persist_asr_model = _asr_model.persist_asr_model
+resolve_asr_model = _asr_model.resolve_asr_model
+
 DEFAULT_OCR_COLLECT_WAIT_SEC = _screen_ocr.DEFAULT_COLLECT_WAIT_SEC
 SCREEN_OCR_AUTH_MENU_TITLE = _screen_ocr.SCREEN_OCR_AUTH_MENU_TITLE
 SCREEN_RECORDING_HUD_HINT = _screen_ocr.SCREEN_RECORDING_HUD_HINT
@@ -189,7 +201,6 @@ TranscribeRequest = _asr_server.TranscribeRequest
 default_discovery_path = _asr_server.default_discovery_path
 
 # ---------------------------------------------------------------- 配置
-MODEL = os.environ.get("QWEN_DICTATION_MODEL", DEFAULT_QWEN_MODEL)  # 1.7B 8-bit；原版用 Qwen/Qwen3-ASR-1.7B，小模型用 Qwen/Qwen3-ASR-0.6B
 CONFIG_DIR = default_config_dir()
 HOTWORDS_FILE = CONFIG_DIR / "hotwords.txt"
 REPLACEMENTS_FILE = CONFIG_DIR / "replacements.txt"
@@ -573,6 +584,8 @@ class Dictation:
         self.recent_memory = RecentConversationMemory()
         self.edit_tracker = PasteEditTracker()
         self._last_auto_hotword_prune = 0.0
+        self.settings = load_settings()
+        resolved_model = resolve_asr_model(self.settings, env=os.environ)
         self.coordinator = ASRJobCoordinator(
             load_model=self._load_model,
             unload_model=self._unload_model,
@@ -582,7 +595,23 @@ class Dictation:
         self.server: LocalASRServer | None = None
         self.recording = False
         self.pending = 0  # 正在排队/识别的任务数
-        self.settings = load_settings()
+        self.starting = False  # 录音引擎启动中（回声消除需要约 0.8 秒）
+        self.menu_controller = None
+        self.model_switcher = ASRModelSwitcher(
+            initial_model=resolved_model.model_id,
+            env_override=resolved_model.env_override,
+            coordinator=self.coordinator,
+            load_model_fn=self._load_model_weights,
+            settings_path=SETTINGS_FILE,
+            settings=self.settings,
+            is_recording_fn=lambda: bool(self.recording or self.starting),
+            # 持久化在主线程回调 _on_asr_model_switch_complete 中完成，避免与菜单开关并发读写 self.settings。
+            persist_fn=lambda _mid: None,
+            on_model_activated=self._on_asr_model_activated,
+            on_status=lambda text: AppHelper.callAfter(self._on_asr_model_status, text),
+            on_complete=lambda outcome: AppHelper.callAfter(self._on_asr_model_switch_complete, outcome),
+            logger=log,
+        )
         self.output_mute = OutputMuteGuard(logger=log)
         self.vad_guard = DictationVadGuard(
             normalizer=getattr(_audio_prep, "normalize_speech_loudness", None),
@@ -594,7 +623,6 @@ class Dictation:
         self._stream_runtime_lock = threading.Lock()
         self._stream_runtime: StreamingRuntime | None = None
         self._stream_runtime_loaded = False
-        self.starting = False  # 录音引擎启动中（回声消除需要约 0.8 秒）
         self.cancel_start = False
         self.rec_id = 0
         self._start_bundle_id = ""
@@ -614,6 +642,10 @@ class Dictation:
     def ready(self) -> bool:
         return self.coordinator.model_loaded
 
+    @property
+    def current_model(self) -> str:
+        return self.model_switcher.current_model
+
     # ---- 录音
     def toggle(self) -> None:
         if self.starting:
@@ -622,6 +654,9 @@ class Dictation:
         if self.recording:
             self.stop_recording()
         else:
+            if self.model_switcher.is_switching:
+                self.hud.flash("正在切换识别模型，请稍候…", 2.2, mode="info")
+                return
             self._check_safely(final=True)
             self.start_recording()
 
@@ -714,7 +749,7 @@ class Dictation:
                 runtime = self._stream_runtime
             session = StreamingDictationSession(
                 coordinator=self.coordinator,
-                model_id=MODEL,
+                model_id=self.current_model,
                 context=hotwords_ctx,
                 context_provider=context_provider,
                 runtime=runtime,
@@ -945,22 +980,31 @@ class Dictation:
             self._stream_runtime_loaded = True
         return rt
 
-    def _load_model(self):
+    def _load_model_weights(self, model_id: str):
         import mlx.core as mx
         from mlx_qwen3_asr import transcribe
         from mlx_qwen3_asr.load_models import _ModelHolder
 
         t0 = time.time()
-        AppHelper.callAfter(self.set_status, "模型加载中…")
+        model_obj, _ = _ModelHolder.get(model_id, dtype=mx.float16)
+        transcribe((np.zeros(16000, dtype=np.float32), 16000), model=model_obj)
+        self._resolve_streaming_runtime_on_worker()
+        log.info("模型 %s 加载完成，用时 %.1fs", model_id, time.time() - t0)
+        return model_obj
+
+    def _load_model(self):
+        target_model = self.current_model
+        AppHelper.callAfter(
+            self.set_status,
+            f"模型加载中（{format_asr_model_short_label(target_model)}）…",
+        )
         try:
-            model_obj, _ = _ModelHolder.get(MODEL, dtype=mx.float16)
-            transcribe((np.zeros(16000, dtype=np.float32), 16000), model=model_obj)
+            model_obj, _ = self.model_switcher.load_with_offline_fallback(target_model)
             self._resolve_streaming_runtime_on_worker()
         except Exception:  # noqa: BLE001
-            log.exception("模型加载失败")
+            log.exception("模型加载失败：%s", target_model)
             AppHelper.callAfter(self.set_status, "模型加载失败，见日志")
             raise
-        log.info("模型 %s 加载完成，用时 %.1fs", MODEL, time.time() - t0)
         AppHelper.callAfter(self.set_status, READY_STATUS)
         return model_obj
 
@@ -973,8 +1017,70 @@ class Dictation:
         clear = getattr(mx, "clear_cache", None) or getattr(mx.metal, "clear_cache", None)
         if callable(clear):
             clear()
-        log.info("闲置 %d 分钟，已释放模型", IDLE_UNLOAD_SEC // 60)
-        AppHelper.callAfter(self.set_status, "空闲，模型已释放（按 Fn 自动加载）")
+        if self.model_switcher.is_switching:
+            log.info("切换识别模型，已释放旧模型显存")
+        else:
+            log.info("闲置 %d 分钟，已释放模型", IDLE_UNLOAD_SEC // 60)
+            AppHelper.callAfter(self.set_status, "空闲，模型已释放（按 Fn 自动加载）")
+
+    def _on_asr_model_status(self, text: str) -> None:
+        self.set_status(text)
+        if self.model_switcher.is_switching and not self.recording and self.pending == 0:
+            self.hud.show("busy", text)
+
+    def _on_asr_model_activated(self, model_id: str) -> None:
+        server = self.server
+        if server is not None:
+            server.set_model(model_id)
+            log.info("本地共享 ASR 服务模型标识已同步更新：%s", model_id)
+
+    def request_switch_asr_model(self, target_model: str) -> None:
+        outcome, _ = self.model_switcher.request_switch(target_model)
+        if outcome.status == SwitchStatus.STARTED:
+            log.info("开始切换识别模型：%s -> %s", outcome.active_model, outcome.target_model)
+            self.hud.show("busy", outcome.message)
+            if self.menu_controller is not None:
+                self.menu_controller._refresh_asr_model_menu()
+            return
+        if outcome.status in (
+            SwitchStatus.BLOCKED_RECORDING,
+            SwitchStatus.BLOCKED_ENV,
+            SwitchStatus.BLOCKED_BUSY,
+        ):
+            log.info("拦截识别模型切换（%s）：%s", outcome.status.value, outcome.message)
+            self.hud.flash(outcome.message, 2.8, mode="info")
+            return
+        if outcome.status == SwitchStatus.NOOP:
+            self.hud.flash(outcome.message, 1.8, mode="info")
+
+    def _on_asr_model_switch_complete(self, outcome: ModelSwitchOutcome) -> None:
+        if outcome.status == SwitchStatus.SWITCHED:
+            try:
+                persist_asr_model(SETTINGS_FILE, self.settings, outcome.active_model)
+            except OSError:
+                log.exception("保存识别模型选择到 settings.json 失败")
+        if self.menu_controller is not None:
+            try:
+                self.menu_controller._refresh_asr_model_menu()
+            except Exception:  # noqa: BLE001
+                log.exception("刷新识别模型菜单失败")
+        if self.ready:
+            self.set_status(READY_STATUS)
+        else:
+            self.set_status("模型加载失败，见日志")
+        if outcome.status == SwitchStatus.SWITCHED:
+            log.info("识别模型切换成功：%s（联网下载=%s）", outcome.active_model, outcome.downloaded)
+            if not self.recording and self.pending == 0:
+                self.hud.flash(outcome.message, 2.4, mode="ok")
+        else:
+            log.error(
+                "识别模型切换失败：%s（回滚=%s，原因：%s）",
+                outcome.target_model,
+                outcome.rolled_back,
+                outcome.error or "未知",
+            )
+            if not self.recording and self.pending == 0:
+                self.hud.flash(outcome.message, 3.5, mode="info")
 
     @staticmethod
     def _is_job_secure(job: _ASRJob) -> bool:
@@ -1091,7 +1197,7 @@ class Dictation:
             try:
                 payload = _vad_transcribe.run_mlx_vad_with_shared_model(
                     req.audio_path,
-                    model=MODEL,
+                    model=self.current_model,
                     language=req.language,
                     hotwords_context=req.context,
                     return_timestamps=req.return_timestamps,
@@ -1191,7 +1297,7 @@ class Dictation:
         diarize_ok = self._has_module("pyannote.audio")
         try:
             server = LocalASRServer(
-                model=MODEL,
+                model=self.current_model,
                 coordinator=self.coordinator,
                 transcribe_handler=self._handle_server_transcribe,
                 port=SERVER_PORT,
@@ -1600,6 +1706,35 @@ def open_screen_recording_settings() -> None:
 
 
 class MenuController(NSObject):
+    def _refresh_asr_model_menu(self) -> None:
+        menu_item = getattr(self, "asr_model_menu_item", None)
+        submenu = getattr(self, "asr_model_submenu", None)
+        if menu_item is None or submenu is None or DICT is None:
+            return
+        submenu_title, entries = build_asr_model_menu_entries(
+            DICT.current_model,
+            env_override=DICT.model_switcher.env_override,
+            switching_to=DICT.model_switcher.switching_to,
+        )
+        menu_item.setTitle_(submenu_title)
+        submenu.removeAllItems()
+        for entry in entries:
+            if entry.enabled and entry.model_id is not None:
+                mi = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                    entry.title, "selectASRModel:", ""
+                )
+                mi.setTarget_(self)
+                mi.setRepresentedObject_(entry.model_id)
+                mi.setState_(1 if entry.checked else 0)
+                mi.setEnabled_(True)
+            else:
+                mi = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                    entry.title, None, ""
+                )
+                mi.setState_(1 if entry.checked else 0)
+                mi.setEnabled_(False)
+            submenu.addItem_(mi)
+
     def _refresh_profile_menu(self) -> None:
         menu_item = getattr(self, "profile_menu_item", None)
         submenu = getattr(self, "profile_submenu", None)
@@ -1639,6 +1774,10 @@ class MenuController(NSObject):
 
     def menuWillOpen_(self, menu) -> None:
         try:
+            self._refresh_asr_model_menu()
+        except Exception:  # noqa: BLE001
+            log.exception("刷新识别模型菜单失败")
+        try:
             self._refresh_profile_menu()
         except Exception:  # noqa: BLE001
             log.exception("刷新大模型方案菜单失败")
@@ -1646,6 +1785,11 @@ class MenuController(NSObject):
             self._refresh_screen_ocr_menu()
         except Exception:  # noqa: BLE001
             log.exception("刷新看屏取词菜单失败")
+
+    def selectASRModel_(self, sender) -> None:
+        model_id = str(sender.representedObject() or "").strip()
+        if DICT is not None and model_id:
+            DICT.request_switch_asr_model(model_id)
 
     def selectLLMProfile_(self, sender) -> None:
         profile_name = str(sender.representedObject() or "").strip()
@@ -1838,12 +1982,12 @@ def _wait_permissions_then_restart() -> None:
 def main() -> None:
     global DICT, _KEEP
     ensure_config_files()
-    log.info("启动，模型 %s", MODEL)
 
     app = NSApplication.sharedApplication()
     app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
 
     DICT = Dictation()
+    log.info("启动，模型 %s（环境变量覆写=%s）", DICT.current_model, DICT.model_switcher.env_override)
     app_delegate = AppDelegate.alloc().init()
     app.setDelegate_(app_delegate)
 
@@ -1856,6 +2000,7 @@ def main() -> None:
     else:
         status_item.button().setTitle_("🎙")
     controller = MenuController.alloc().init()
+    DICT.menu_controller = controller
     menu = NSMenu.alloc().init()
     menu.setDelegate_(controller)
     DICT.status_menu_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
@@ -1864,6 +2009,17 @@ def main() -> None:
     DICT.status_menu_item.setEnabled_(False)
     menu.addItem_(DICT.status_menu_item)
     menu.addItem_(NSMenuItem.separatorItem())
+    asr_model_menu_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+        "切换识别模型", None, ""
+    )
+    asr_model_submenu = NSMenu.alloc().init()
+    asr_model_submenu.setAutoenablesItems_(False)
+    asr_model_submenu.setDelegate_(controller)
+    asr_model_menu_item.setSubmenu_(asr_model_submenu)
+    controller.asr_model_menu_item = asr_model_menu_item
+    controller.asr_model_submenu = asr_model_submenu
+    controller._refresh_asr_model_menu()
+    menu.addItem_(asr_model_menu_item)
     auto_mute_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
         "录音时自动静音外放", "toggleAutoMuteOutput:", ""
     )
@@ -1932,7 +2088,7 @@ def main() -> None:
         mi.setTarget_(controller)
         menu.addItem_(mi)
     status_item.setMenu_(menu)
-    _KEEP = (status_item, controller, menu, profile_submenu, app_delegate)  # 防止被回收
+    _KEEP = (status_item, controller, menu, asr_model_submenu, profile_submenu, app_delegate)  # 防止被回收
 
     # 权限：输入监控（监听 Fn）、辅助功能（模拟粘贴、读输入框）
     if not Quartz.CGPreflightListenEventAccess():

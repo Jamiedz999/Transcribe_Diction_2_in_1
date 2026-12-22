@@ -150,6 +150,7 @@ install_dictation() {
 
   mkdir -p "$DICTATION_DIR/build"
   copy_file "$REPO_DIR/dictation/app.py" "$DICTATION_DIR/app.py"
+  copy_file "$REPO_DIR/dictation/asr_model.py" "$DICTATION_DIR/asr_model.py"
   copy_file "$REPO_DIR/dictation/audio_prep.py" "$DICTATION_DIR/audio_prep.py"
   copy_file "$REPO_DIR/dictation/ax_context.py" "$DICTATION_DIR/ax_context.py"
   copy_file "$REPO_DIR/dictation/edit_tracker.py" "$DICTATION_DIR/edit_tracker.py"

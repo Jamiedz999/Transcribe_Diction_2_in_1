@@ -2081,10 +2081,18 @@ class TestDefaultCodexAndDirectFinalOutput(unittest.TestCase):
             }
             stdout = io.StringIO()
             with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout", stdout):
-                rc = qwen_transcribe.main([str(audio), "--local", "--no-vad", "--output-dir", str(out_dir)])
+                rc = qwen_transcribe.main([
+                    str(audio),
+                    "--local",
+                    "--no-vad",
+                    "--polish",
+                    "codex",
+                    "--output-dir",
+                    str(out_dir),
+                ])
 
             self.assertEqual(rc, 0)
-            self.assertTrue(codex_prompt_log.is_file(), "Expected codex to run by default")
+            self.assertTrue(codex_prompt_log.is_file(), "Expected codex to run when selected")
             self.assertIn("已使用 codex 完成转录校订", stdout.getvalue())
             self.assertEqual(sorted(p.name for p in out_dir.iterdir()), ["talk.md"])
             final_md = (out_dir / "talk.md").read_text(encoding="utf-8")
@@ -2113,7 +2121,15 @@ class TestDefaultCodexAndDirectFinalOutput(unittest.TestCase):
             }
             stdout_a = io.StringIO()
             with mock.patch.dict(os.environ, env_missing, clear=True), mock.patch("sys.stdout", stdout_a):
-                rc_a = qwen_transcribe.main([str(audio), "--local", "--no-vad", "--output-dir", str(out_missing)])
+                rc_a = qwen_transcribe.main([
+                    str(audio),
+                    "--local",
+                    "--no-vad",
+                    "--polish",
+                    "codex",
+                    "--output-dir",
+                    str(out_missing),
+                ])
             self.assertEqual(rc_a, 0)
             self.assertIn("codex 未被调用", stdout_a.getvalue())
             self.assertEqual(
@@ -2131,7 +2147,15 @@ class TestDefaultCodexAndDirectFinalOutput(unittest.TestCase):
             }
             stdout_b = io.StringIO()
             with mock.patch.dict(os.environ, env_fail, clear=True), mock.patch("sys.stdout", stdout_b):
-                rc_b = qwen_transcribe.main([str(audio), "--local", "--no-vad", "--output-dir", str(out_fail)])
+                rc_b = qwen_transcribe.main([
+                    str(audio),
+                    "--local",
+                    "--no-vad",
+                    "--polish",
+                    "codex",
+                    "--output-dir",
+                    str(out_fail),
+                ])
             self.assertEqual(rc_b, 0)
             self.assertIn("codex 未被调用", stdout_b.getvalue())
             self.assertEqual(
@@ -2309,6 +2333,8 @@ class TestIssue32MarkdownDiffAndCharBatching(unittest.TestCase):
                         str(audio),
                         "--local",
                         "--no-vad",
+                        "--polish",
+                        "codex",
                         "--output-dir",
                         str(out_dir),
                     ])
@@ -2476,6 +2502,8 @@ class TestIssue32MarkdownDiffAndCharBatching(unittest.TestCase):
                     "--local",
                     "--no-vad",
                     "--no-replacements",
+                    "--polish",
+                    "codex",
                     "--output-dir",
                     str(out_dir),
                     "--polish-batch-size",
@@ -2546,6 +2574,8 @@ response_path.write_text(
                         "--backend",
                         "moss",
                         "--no-replacements",
+                        "--polish",
+                        "codex",
                         "--output-dir",
                         str(out_dir),
                     ])
@@ -2553,6 +2583,446 @@ response_path.write_text(
             self.assertIn("codex 未被调用", stdout.getvalue())
             srt = (out_dir / "panel.moss" / "subtitle.srt").read_text(encoding="utf-8")
             self.assertIn("S2: 这里演示agented reg。", srt)
+
+
+FAKE_AGY = r"""
+import json
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+prompt = args[args.index("-p") + 1]
+calls_log = os.environ.get("FAKE_AGY_CALLS")
+if calls_log:
+    with Path(calls_log).open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"argv": args, "prompt": prompt}, ensure_ascii=False) + "\n")
+
+fail_mode = os.environ.get("FAKE_AGY_FAIL_MODE", "")
+if fail_mode == "quota":
+    err_payload = {
+        "conversation_id": "",
+        "status": "ERROR",
+        "response": "",
+        "error": "Quota exceeded: insufficient credits for gemini-4-neon-medium",
+    }
+    sys.stderr.write("error: Quota exceeded\n")
+    print(json.dumps(err_payload, ensure_ascii=False))
+    raise SystemExit(1)
+if fail_mode == "auth":
+    sys.stderr.write("Error: not logged in. Run agy login.\n")
+    raise SystemExit(1)
+if fail_mode == "status_error_exit0":
+    print(json.dumps({"status": "ERROR", "error": "authentication required"}, ensure_ascii=False))
+    raise SystemExit(0)
+
+items = json.loads(prompt.splitlines()[-1])
+corrections = [
+    {"id": item["id"], "text": item["text"].replace("克劳德", "Claude")}
+    for item in items
+    if "克劳德" in item["text"]
+]
+if os.environ.get("FAKE_AGY_RESPONSE_ONLY"):
+    print(json.dumps({
+        "status": "SUCCESS",
+        "response": "```json\n" + json.dumps({"corrections": corrections}, ensure_ascii=False) + "\n```",
+    }, ensure_ascii=False))
+else:
+    print(json.dumps({
+        "conversation_id": "conv-123",
+        "status": "SUCCESS",
+        "response": json.dumps({"corrections": corrections}, ensure_ascii=False),
+        "structured_output": {"corrections": corrections},
+    }, ensure_ascii=False))
+"""
+
+
+class TestIssue38AgyPolishAndMacOSDialogs(unittest.TestCase):
+    def test_agy_command_construction_model_precedence_and_json_payload_parsing(self) -> None:
+        # 1. Model precedence: CLI arg > QWEN_TRANSCRIBE_AGY_MODEL env > default gemini-4-neon-medium.
+        self.assertEqual(qwen_transcribe.resolve_agy_model(None, env={}), "gemini-4-neon-medium")
+        self.assertEqual(
+            qwen_transcribe.resolve_agy_model(None, env={"QWEN_TRANSCRIBE_AGY_MODEL": "gemini-4-neon-low"}),
+            "gemini-4-neon-low",
+        )
+        self.assertEqual(
+            qwen_transcribe.resolve_agy_model(
+                "gemini-4-neon-high",
+                env={"QWEN_TRANSCRIBE_AGY_MODEL": "gemini-4-neon-low"},
+            ),
+            "gemini-4-neon-high",
+        )
+
+        # 2. Command flags include -p, --model, --output-format json, --json-schema, --disable-slash-commands, --sandbox.
+        cmd = qwen_transcribe.build_agy_command("hello prompt", model="gemini-4-neon-medium")
+        self.assertEqual(cmd[0], "agy")
+        self.assertEqual(cmd[cmd.index("-p") + 1], "hello prompt")
+        self.assertEqual(cmd[cmd.index("--model") + 1], "gemini-4-neon-medium")
+        self.assertEqual(cmd[cmd.index("--output-format") + 1], "json")
+        self.assertIn("--json-schema", cmd)
+        self.assertEqual(json.loads(cmd[cmd.index("--json-schema") + 1]), qwen_transcribe.SCHEMA)
+        self.assertIn("--disable-slash-commands", cmd)
+        self.assertIn("--sandbox", cmd)
+
+        # 3. JSON payload extraction handles structured_output, response string, fenced JSON, prefix lines, and errors.
+        self.assertEqual(
+            qwen_transcribe._extract_agy_json_payload(
+                json.dumps({"status": "SUCCESS", "structured_output": {"corrections": [{"id": 1, "text": "ok"}]}})
+            ),
+            {"corrections": [{"id": 1, "text": "ok"}]},
+        )
+        self.assertEqual(
+            qwen_transcribe._extract_agy_json_payload(
+                'log line\n{"status": "SUCCESS", "response": "```json\\n{\\"corrections\\": []}\\n```"}'
+            ),
+            {"corrections": []},
+        )
+        with self.assertRaises(qwen_transcribe.PermanentProofreadError) as err_ctx:
+            qwen_transcribe._extract_agy_json_payload(
+                json.dumps({"status": "ERROR", "error": "Quota exceeded"})
+            )
+        self.assertIn("额度", str(err_ctx.exception))
+
+        # Exit-0 error JSON without status (is_error / error-only) also fails fast as PermanentProofreadError.
+        with self.assertRaises(qwen_transcribe.PermanentProofreadError) as err_ctx2:
+            qwen_transcribe._extract_agy_json_payload(
+                json.dumps({"is_error": True, "result": "Not logged in"})
+            )
+        self.assertIn("未登录", str(err_ctx2.exception))
+
+        # Multi-line stderr with quota error at the tail is still detected cleanly.
+        detail = qwen_transcribe._extract_cli_error_detail(
+            "",
+            "Banner line 1\nBanner line 2\nConnecting...\nError: 429 Quota exceeded for account\n",
+        )
+        self.assertIn("Quota exceeded", detail)
+
+    def test_default_polish_uses_agy_with_default_and_overridden_model_and_skips_dialog_when_non_interactive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            _write_executable(bin_dir / "mlx-qwen3-asr", FAKE_MLX_QWEN)
+            _write_executable(bin_dir / "agy", FAKE_AGY)
+
+            audio = root / "talk.mp3"
+            audio.write_bytes(b"fake")
+            out_dir = root / "out"
+            agy_calls = root / "agy_calls.jsonl"
+            env = {
+                "HOME": str(home),
+                "PATH": _hermetic_path(bin_dir),
+                "FAKE_CALL_LOG": str(root / "asr.json"),
+                "FAKE_AGY_CALLS": str(agy_calls),
+                "CI": "1",
+            }
+            stdout = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.stdout", stdout):
+                with mock.patch.object(qwen_transcribe, "prompt_macos_polish_choice") as mock_dialog:
+                    rc = qwen_transcribe.main([
+                        str(audio),
+                        "--local",
+                        "--no-vad",
+                        "--no-replacements",
+                        "--output-dir",
+                        str(out_dir),
+                    ])
+
+            self.assertEqual(rc, 0)
+            mock_dialog.assert_not_called()
+            self.assertIn("已使用 agy 完成转录校订", stdout.getvalue())
+            calls = [json.loads(line) for line in agy_calls.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(calls), 1)
+            argv = calls[0]["argv"]
+            self.assertEqual(argv[argv.index("--model") + 1], "gemini-4-neon-medium")
+            self.assertIn("--disable-slash-commands", argv)
+            self.assertIn("--sandbox", argv)
+            self.assertEqual(
+                (out_dir / "talk.md").read_text(encoding="utf-8"),
+                "# talk\n\n今天用Claude和agented reg做演示。\n",
+            )
+
+            # Verify --agy-model override and response-only JSON fallback.
+            out_dir2 = root / "out2"
+            agy_calls2 = root / "agy_calls2.jsonl"
+            env2 = {
+                **env,
+                "FAKE_AGY_CALLS": str(agy_calls2),
+                "FAKE_AGY_RESPONSE_ONLY": "1",
+                "QWEN_TRANSCRIBE_AGY_MODEL": "gemini-4-neon-low",
+            }
+            with mock.patch.dict(os.environ, env2, clear=True):
+                rc2 = qwen_transcribe.main([
+                    str(audio),
+                    "--local",
+                    "--no-vad",
+                    "--no-replacements",
+                    "--polish",
+                    "agy",
+                    "--agy-model",
+                    "gemini-4-neon-high",
+                    "--output-dir",
+                    str(out_dir2),
+                ])
+            self.assertEqual(rc2, 0)
+            calls2 = [json.loads(line) for line in agy_calls2.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(calls2[0]["argv"][calls2[0]["argv"].index("--model") + 1], "gemini-4-neon-high")
+            self.assertEqual(
+                (out_dir2 / "talk.md").read_text(encoding="utf-8"),
+                "# talk\n\n今天用Claude和agented reg做演示。\n",
+            )
+
+    def test_macos_dialog_environment_detection_and_osascript_parsing_with_15s_timeout(self) -> None:
+        class _FakeTTY:
+            def __init__(self, tty: bool) -> None:
+                self._tty = tty
+
+            def isatty(self) -> bool:
+                return self._tty
+
+        with mock.patch("shutil.which", return_value="/usr/bin/osascript"):
+            with mock.patch("sys.stdin", _FakeTTY(True)), mock.patch("sys.stdout", _FakeTTY(True)):
+                self.assertTrue(qwen_transcribe._can_show_macos_dialog(env={"TERM": "xterm-256color"}, platform="darwin"))
+                self.assertFalse(qwen_transcribe._can_show_macos_dialog(env={"TERM": "xterm-256color"}, platform="linux"))
+                self.assertFalse(qwen_transcribe._can_show_macos_dialog(env={"SSH_CONNECTION": "1 2 3 4"}, platform="darwin"))
+                self.assertFalse(qwen_transcribe._can_show_macos_dialog(env={"SSH_TTY": "/dev/ttys001"}, platform="darwin"))
+                self.assertFalse(qwen_transcribe._can_show_macos_dialog(env={"CI": "true"}, platform="darwin"))
+                self.assertFalse(qwen_transcribe._can_show_macos_dialog(env={"QWEN_TRANSCRIBE_NO_DIALOG": "1"}, platform="darwin"))
+                self.assertFalse(qwen_transcribe._can_show_macos_dialog(env={"TERM": "dumb"}, platform="darwin"))
+            with mock.patch("sys.stdin", _FakeTTY(False)), mock.patch("sys.stdout", _FakeTTY(True)):
+                self.assertFalse(qwen_transcribe._can_show_macos_dialog(env={}, platform="darwin"))
+
+        # Initial dialog: 15s timeout (gave up:true) -> default "agy".
+        def _fake_osascript(stdout: str = "", stderr: str = "", returncode: int = 0):
+            return subprocess.CompletedProcess(args=["osascript"], returncode=returncode, stdout=stdout, stderr=stderr)
+
+        captured_scripts: list[str] = []
+
+        def _run_capture(cmd, **_kwargs):  # noqa: ANN001
+            captured_scripts.append(cmd[-1])
+            return _fake_osascript(stdout="button returned:, gave up:true\n")
+
+        with mock.patch("subprocess.run", side_effect=_run_capture):
+            choice_timeout = qwen_transcribe.prompt_macos_polish_choice(target_label="demo")
+        self.assertEqual(choice_timeout, "agy")
+        self.assertIn("giving up after 15", captured_scripts[0])
+        self.assertIn("Antigravity（默认）", captured_scripts[0])
+        self.assertIn("Codex", captured_scripts[0])
+        self.assertIn("保留原稿", captured_scripts[0])
+
+        # User picks Codex -> "codex"; picks 保留原稿 or cancel (-128) -> None.
+        with mock.patch("subprocess.run", return_value=_fake_osascript(stdout="button returned:Codex, gave up:false\n")):
+            self.assertEqual(qwen_transcribe.prompt_macos_polish_choice(target_label="demo"), "codex")
+        with mock.patch("subprocess.run", return_value=_fake_osascript(stdout="button returned:保留原稿, gave up:false\n")):
+            self.assertIsNone(qwen_transcribe.prompt_macos_polish_choice(target_label="demo"))
+        with mock.patch("subprocess.run", return_value=_fake_osascript(stderr="execution error: User canceled. (-128)", returncode=1)):
+            self.assertIsNone(qwen_transcribe.prompt_macos_polish_choice(target_label="demo"))
+
+        # Fallback dialog: 15s timeout -> False (keep raw); clicking switch button -> True.
+        fb_scripts: list[str] = []
+
+        def _run_fb(cmd, **_kwargs):  # noqa: ANN001
+            fb_scripts.append(cmd[-1])
+            return _fake_osascript(stdout="button returned:, gave up:true\n")
+
+        with mock.patch("subprocess.run", side_effect=_run_fb):
+            self.assertFalse(
+                qwen_transcribe.prompt_macos_polish_fallback(
+                    failed_mode="agy",
+                    alt_mode="codex",
+                    reason="额度不足",
+                )
+            )
+        self.assertIn("giving up after 15", fb_scripts[0])
+        self.assertIn('default button "保留原稿"', fb_scripts[0])
+        self.assertIn("切换到 Codex", fb_scripts[0])
+
+        with mock.patch(
+            "subprocess.run",
+            return_value=_fake_osascript(stdout="button returned:切换到 Codex, gave up:false\n"),
+        ):
+            self.assertTrue(
+                qwen_transcribe.prompt_macos_polish_fallback(
+                    failed_mode="agy",
+                    alt_mode="codex",
+                    reason="额度不足",
+                )
+            )
+
+    def test_interactive_dialog_quota_failure_skips_retries_and_switches_between_agy_and_codex(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            _write_executable(bin_dir / "mlx-qwen3-asr", FAKE_MLX_QWEN)
+            _write_executable(bin_dir / "agy", FAKE_AGY)
+            _write_executable(bin_dir / "codex", FAKE_DIFF_CODEX)
+
+            audio = root / "talk.mp3"
+            audio.write_bytes(b"fake")
+
+            # Scenario 1: Dialog picks Antigravity -> agy fails with quota -> 0 retries (1 call) ->
+            # fallback dialog switches to Codex -> succeeds and writes final .md.
+            out_switch = root / "out_switch"
+            agy_calls = root / "agy_quota_calls.jsonl"
+            codex_calls = root / "codex_fallback_calls.jsonl"
+            env_switch = {
+                "HOME": str(home),
+                "PATH": _hermetic_path(bin_dir),
+                "FAKE_CALL_LOG": str(root / "asr_switch.json"),
+                "FAKE_AGY_CALLS": str(agy_calls),
+                "FAKE_AGY_FAIL_MODE": "quota",
+                "FAKE_CODEX_CALLS": str(codex_calls),
+            }
+            stdout_1 = io.StringIO()
+            with mock.patch.dict(os.environ, env_switch, clear=True), mock.patch("sys.stdout", stdout_1):
+                with (
+                    mock.patch.object(qwen_transcribe, "_can_show_macos_dialog", return_value=True),
+                    mock.patch.object(qwen_transcribe, "prompt_macos_polish_choice", return_value="agy") as mock_pick,
+                    mock.patch.object(qwen_transcribe, "prompt_macos_polish_fallback", return_value=True) as mock_fb,
+                ):
+                    rc = qwen_transcribe.main([
+                        str(audio),
+                        "--local",
+                        "--no-vad",
+                        "--no-replacements",
+                        "--output-dir",
+                        str(out_switch),
+                    ])
+
+            self.assertEqual(rc, 0)
+            mock_pick.assert_called_once()
+            mock_fb.assert_called_once()
+            self.assertEqual(mock_fb.call_args.kwargs["failed_mode"], "agy")
+            self.assertEqual(mock_fb.call_args.kwargs["alt_mode"], "codex")
+            self.assertIn("额度", mock_fb.call_args.kwargs["reason"])
+            # Skipped useless retries: agy invoked exactly once.
+            self.assertEqual(len(agy_calls.read_text(encoding="utf-8").splitlines()), 1)
+            self.assertEqual(len(codex_calls.read_text(encoding="utf-8").splitlines()), 1)
+            self.assertIn("已使用 codex 完成转录校订", stdout_1.getvalue())
+            self.assertEqual(
+                (out_switch / "talk.md").read_text(encoding="utf-8"),
+                "# talk\n\n今天用Claude和agented reg做演示。\n",
+            )
+
+            # Scenario 2: Fallback dialog times out / user chooses 保留原稿 -> raw .md stays intact.
+            out_keep = root / "out_keep"
+            agy_calls_keep = root / "agy_keep_calls.jsonl"
+            codex_calls_keep = root / "codex_keep_calls.jsonl"
+            env_keep = {
+                **env_switch,
+                "FAKE_AGY_CALLS": str(agy_calls_keep),
+                "FAKE_CODEX_CALLS": str(codex_calls_keep),
+            }
+            with mock.patch.dict(os.environ, env_keep, clear=True):
+                with (
+                    mock.patch.object(qwen_transcribe, "_can_show_macos_dialog", return_value=True),
+                    mock.patch.object(qwen_transcribe, "prompt_macos_polish_choice", return_value="agy"),
+                    mock.patch.object(qwen_transcribe, "prompt_macos_polish_fallback", return_value=False),
+                ):
+                    rc2 = qwen_transcribe.main([
+                        str(audio),
+                        "--local",
+                        "--no-vad",
+                        "--no-replacements",
+                        "--output-dir",
+                        str(out_keep),
+                    ])
+            self.assertEqual(rc2, 0)
+            self.assertFalse(codex_calls_keep.exists())
+            self.assertEqual(
+                (out_keep / "talk.md").read_text(encoding="utf-8"),
+                "# talk\n\n今天用克劳德和agented reg做演示。\n",
+            )
+
+            # Scenario 3: Initial dialog selects 保留原稿 -> neither agy nor codex runs, raw .md preserved.
+            out_raw = root / "out_raw"
+            agy_calls_raw = root / "agy_raw_calls.jsonl"
+            env_raw = {**env_switch, "FAKE_AGY_FAIL_MODE": "", "FAKE_AGY_CALLS": str(agy_calls_raw)}
+            with mock.patch.dict(os.environ, env_raw, clear=True):
+                with (
+                    mock.patch.object(qwen_transcribe, "_can_show_macos_dialog", return_value=True),
+                    mock.patch.object(qwen_transcribe, "prompt_macos_polish_choice", return_value=None),
+                ):
+                    rc3 = qwen_transcribe.main([
+                        str(audio),
+                        "--local",
+                        "--no-vad",
+                        "--no-replacements",
+                        "--output-dir",
+                        str(out_raw),
+                    ])
+            self.assertEqual(rc3, 0)
+            self.assertFalse(agy_calls_raw.exists())
+            self.assertEqual(
+                (out_raw / "talk.md").read_text(encoding="utf-8"),
+                "# talk\n\n今天用克劳德和agented reg做演示。\n",
+            )
+
+            # Scenario 4: Explicit --polish agy skips both initial and fallback dialogs even on macOS desktop.
+            out_explicit = root / "out_explicit"
+            with mock.patch.dict(os.environ, env_switch, clear=True):
+                with (
+                    mock.patch.object(qwen_transcribe, "_can_show_macos_dialog", return_value=True),
+                    mock.patch.object(qwen_transcribe, "prompt_macos_polish_choice") as mock_pick_ex,
+                    mock.patch.object(qwen_transcribe, "prompt_macos_polish_fallback") as mock_fb_ex,
+                ):
+                    rc4 = qwen_transcribe.main([
+                        str(audio),
+                        "--local",
+                        "--no-vad",
+                        "--no-replacements",
+                        "--polish",
+                        "agy",
+                        "--output-dir",
+                        str(out_explicit),
+                    ])
+            self.assertEqual(rc4, 0)
+            mock_pick_ex.assert_not_called()
+            mock_fb_ex.assert_not_called()
+            self.assertEqual(
+                (out_explicit / "talk.md").read_text(encoding="utf-8"),
+                "# talk\n\n今天用克劳德和agented reg做演示。\n",
+            )
+
+            # Scenario 5: Reverse direction — Codex fails with auth -> fallback switches to Antigravity -> succeeds.
+            _write_executable(
+                bin_dir / "codex",
+                "import sys\nsys.stderr.write('Error: not logged in\\n')\nraise SystemExit(1)\n",
+            )
+            out_rev = root / "out_rev"
+            agy_calls_rev = root / "agy_rev_calls.jsonl"
+            env_rev = {
+                "HOME": str(home),
+                "PATH": _hermetic_path(bin_dir),
+                "FAKE_CALL_LOG": str(root / "asr_rev.json"),
+                "FAKE_AGY_CALLS": str(agy_calls_rev),
+            }
+            with mock.patch.dict(os.environ, env_rev, clear=True):
+                with (
+                    mock.patch.object(qwen_transcribe, "_can_show_macos_dialog", return_value=True),
+                    mock.patch.object(qwen_transcribe, "prompt_macos_polish_choice", return_value="codex"),
+                    mock.patch.object(qwen_transcribe, "prompt_macos_polish_fallback", return_value=True) as mock_fb_rev,
+                ):
+                    rc5 = qwen_transcribe.main([
+                        str(audio),
+                        "--local",
+                        "--no-vad",
+                        "--no-replacements",
+                        "--output-dir",
+                        str(out_rev),
+                    ])
+            self.assertEqual(rc5, 0)
+            mock_fb_rev.assert_called_once()
+            self.assertEqual(mock_fb_rev.call_args.kwargs["failed_mode"], "codex")
+            self.assertEqual(mock_fb_rev.call_args.kwargs["alt_mode"], "agy")
+            self.assertEqual(len(agy_calls_rev.read_text(encoding="utf-8").splitlines()), 1)
+            self.assertEqual(
+                (out_rev / "talk.md").read_text(encoding="utf-8"),
+                "# talk\n\n今天用Claude和agented reg做演示。\n",
+            )
 
 
 if __name__ == "__main__":

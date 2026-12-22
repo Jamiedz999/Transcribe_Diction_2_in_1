@@ -4,9 +4,9 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import os
 import re
@@ -62,6 +62,7 @@ merge_hotwords = _textproc.merge_hotwords
 DEFAULT_BATCH_MAX_CHARS = _llm_proofread.DEFAULT_BATCH_MAX_CHARS
 LLMConfig = _llm_proofread.LLMConfig
 OpenAICompatibleClient = _llm_proofread.OpenAICompatibleClient
+PermanentProofreadError = _llm_proofread.PermanentProofreadError
 PlainTextDocument = _llm_proofread.PlainTextDocument
 ProofreadError = _llm_proofread.ProofreadError
 ProofreadItem = _llm_proofread.ProofreadItem
@@ -71,6 +72,43 @@ load_llm_config = _llm_proofread.load_llm_config
 proofread_batches = _llm_proofread.proofread_batches
 proofread_with_api = _llm_proofread.proofread_with_api
 split_plain_text = _llm_proofread.split_plain_text
+
+DEFAULT_POLISH_MODE = "agy"
+DEFAULT_AGY_MODEL = "gemini-4-neon-medium"
+AGY_MODEL_ENV_VAR = "QWEN_TRANSCRIBE_AGY_MODEL"
+POLISH_DIALOG_TIMEOUT_SEC = 15
+_POLISH_TOOL_LABELS: dict[str, str] = {
+    "agy": "Antigravity",
+    "codex": "Codex",
+    "claude": "Claude",
+    "api": "API",
+}
+_SSH_ENV_VARS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
+_NON_INTERACTIVE_ENV_VARS = (
+    "CI",
+    "GITHUB_ACTIONS",
+    "BUILDKITE",
+    "JENKINS_URL",
+    "QWEN_TRANSCRIBE_NO_DIALOG",
+)
+_QUOTA_ERROR_RE = re.compile(
+    r"(?:quota|credit|credits|rate\s*limit|limit\s*exceeded|usage\s*limit|"
+    r"resource_exhausted|insufficient|exhausted|billing|too\s+many\s+requests|"
+    r"\b429\b|额度|配额|余额|超限)",
+    re.IGNORECASE,
+)
+_AUTH_ERROR_RE = re.compile(
+    r"(?:not\s+logged\s+in|please\s+log\s*in|login\s+required|unauthenticated|"
+    r"unauthorized|authentication|auth\s+failed|invalid\s+api\s+key|token\s+expired|"
+    r"expired\s+token|sign\s+in|\b401\b|\b403\b|未登录|请先登录|认证失败|鉴权失败)",
+    re.IGNORECASE,
+)
+_TRANSIENT_CLI_ERROR_RE = re.compile(
+    r"(?:timed\s*out|timeout|connection\s+reset|temporarily\s+unavailable|"
+    r"econnreset|econnrefused|service\s+unavailable|\b502\b|\b503\b|\b504\b)",
+    re.IGNORECASE,
+)
+_CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL)
 
 LocalASRServerError = _asr_server.LocalASRServerError if _asr_server is not None else RuntimeError
 ServerHealth = _asr_server.ServerHealth if _asr_server is not None else object
@@ -505,6 +543,210 @@ class _PolishOptions:
     max_chars: int | None
     overlap: int
     workers: int | None
+    agy_model: str = DEFAULT_AGY_MODEL
+    explicit: bool = False
+
+
+def resolve_agy_model(
+    cli_model: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve the Antigravity CLI model: --agy-model > QWEN_TRANSCRIBE_AGY_MODEL > default."""
+    if cli_model is not None and cli_model.strip():
+        return cli_model.strip()
+    env_map = os.environ if env is None else env
+    raw_env = env_map.get(AGY_MODEL_ENV_VAR)
+    if isinstance(raw_env, str) and raw_env.strip():
+        return raw_env.strip()
+    return DEFAULT_AGY_MODEL
+
+
+def build_agy_command(
+    prompt: str,
+    *,
+    model: str = DEFAULT_AGY_MODEL,
+    schema_json: str | None = None,
+    agy_bin: str = "agy",
+) -> list[str]:
+    """Build the non-interactive sandboxed Antigravity CLI proofreading command."""
+    resolved_schema = schema_json if schema_json is not None else json.dumps(SCHEMA, ensure_ascii=False)
+    return [
+        agy_bin,
+        "-p",
+        prompt,
+        "--model",
+        model,
+        "--output-format",
+        "json",
+        "--json-schema",
+        resolved_schema,
+        "--disable-slash-commands",
+        "--sandbox",
+    ]
+
+
+def _parse_json_lenient(text: str) -> object:
+    cleaned = text.strip()
+    fence = _CODE_FENCE_RE.match(cleaned)
+    if fence:
+        cleaned = fence.group(1).strip()
+    try:
+        return json.loads(cleaned)
+    except ValueError:
+        pass
+    # Handle outputs with leading plain-text log lines followed by a JSON object line.
+    for line in reversed(cleaned.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                return json.loads(stripped)
+            except ValueError:
+                continue
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        return json.loads(cleaned[start : end + 1])
+    raise ValueError("输出不是有效 JSON")
+
+
+def _extract_cli_error_detail(stdout: str, stderr: str) -> str:
+    for stream in (stdout, stderr):
+        if not stream or not stream.strip():
+            continue
+        try:
+            parsed = _parse_json_lenient(stream)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            err = parsed.get("error") or parsed.get("message")
+            if isinstance(err, str) and err.strip():
+                return " ".join(err.strip().splitlines())[:240]
+    for stream in (stderr, stdout):
+        if not stream:
+            continue
+        lines = [line.strip() for line in stream.splitlines() if line.strip()]
+        if not lines:
+            continue
+        # Scan all lines so quota/auth errors at the tail of a banner or traceback are never missed.
+        for line in reversed(lines):
+            if _QUOTA_ERROR_RE.search(line) or _AUTH_ERROR_RE.search(line):
+                return line[:240]
+        return " ".join(lines[-2:])[:240]
+    return ""
+
+
+def _classify_cli_error(
+    tool_name: str,
+    detail: str,
+    *,
+    returncode: int | None = None,
+) -> ProofreadError:
+    """Classify local CLI failures so quota/auth/permanent failures skip useless retries."""
+    label = _POLISH_TOOL_LABELS.get(tool_name, tool_name)
+    cleaned = detail.strip()
+    if _QUOTA_ERROR_RE.search(cleaned):
+        return PermanentProofreadError(f"{label} 额度不足或触发限额：{cleaned}")
+    if _AUTH_ERROR_RE.search(cleaned):
+        return PermanentProofreadError(f"{label} 未登录或认证失败：{cleaned}")
+    if cleaned and _TRANSIENT_CLI_ERROR_RE.search(cleaned):
+        return TransientProofreadError(f"{label} 暂时不可用：{cleaned}")
+    if returncode is not None:
+        if cleaned:
+            return PermanentProofreadError(f"{label} 运行失败（退出码 {returncode}）：{cleaned}")
+        return PermanentProofreadError(f"{label} 运行失败（退出码 {returncode}）")
+    if cleaned:
+        return PermanentProofreadError(f"{label} 运行失败：{cleaned}")
+    return PermanentProofreadError(f"{label} 运行失败")
+
+
+def _extract_cli_json_payload(stdout_text: str, *, tool_name: str) -> object:
+    raw = _parse_json_lenient(stdout_text)
+    if isinstance(raw, dict):
+        status = str(raw.get("status") or "").strip().upper()
+        is_error = raw.get("is_error") is True
+        has_error_only = bool(raw.get("error")) and "corrections" not in raw and "structured_output" not in raw
+        if (status and status != "SUCCESS") or is_error or has_error_only:
+            detail = str(raw.get("error") or raw.get("message") or raw.get("result") or status or "error").strip()
+            raise _classify_cli_error(tool_name, detail)
+        if "structured_output" in raw and isinstance(raw["structured_output"], dict):
+            return raw["structured_output"]
+        if "corrections" in raw:
+            return raw
+        for key in ("response", "result"):
+            val = raw.get(key)
+            if isinstance(val, str) and val.strip():
+                return _parse_json_lenient(val)
+    return raw
+
+
+def _extract_agy_json_payload(stdout_text: str) -> object:
+    return _extract_cli_json_payload(stdout_text, tool_name="agy")
+
+
+def review_with_agy(
+    cues: list[ProofreadItem] | list[tuple[int, str, str]],
+    work_dir: Path,
+    hotwords: list[str] | None = None,
+    *,
+    model: str | None = None,
+    batch_size: int | None = None,
+    max_chars: int | None = None,
+    overlap: int = 3,
+    max_workers: int = 1,
+    checkpoint_path: Path | None = None,
+    cleanup_checkpoint: bool = True,
+    validate_batch: Callable[[list[ProofreadItem], list[str]], None] | None = None,
+) -> list[str]:
+    if not shutil.which("agy"):
+        raise PermanentProofreadError("未找到 agy 命令")
+    items = _to_proofread_items(cues)
+    if not items:
+        return []
+    resolved_model = resolve_agy_model(model)
+    schema_json = json.dumps(SCHEMA, ensure_ascii=False)
+
+    def _run_batch(batch: list[ProofreadItem], context: list[ProofreadItem]) -> list[str]:
+        prompt = build_proofread_prompt(
+            batch,
+            context_items=context,
+            hotwords=hotwords,
+            include_system_instructions=True,
+        )
+        command = build_agy_command(prompt, model=resolved_model, schema_json=schema_json)
+        try:
+            proc = subprocess.run(
+                command,
+                text=True,
+                capture_output=True,
+                check=False,
+                cwd=str(work_dir),
+            )
+        except OSError as exc:
+            raise PermanentProofreadError(f"无法启动 agy 命令：{exc}") from exc
+        if proc.returncode != 0:
+            detail = _extract_cli_error_detail(proc.stdout or "", proc.stderr or "")
+            raise _classify_cli_error("agy", detail, returncode=proc.returncode)
+        try:
+            payload = _extract_agy_json_payload(proc.stdout or "")
+            return _llm_proofread.checked_corrections(payload, batch)
+        except ProofreadError:
+            raise
+        except ValueError as exc:
+            raise TransientProofreadError(f"Antigravity 校订输出解析失败：{exc}") from exc
+
+    return proofread_batches(
+        items,
+        _run_batch,
+        batch_size=batch_size,
+        max_chars=max_chars,
+        overlap=overlap,
+        max_workers=max_workers,
+        checkpoint_path=checkpoint_path,
+        checkpoint_key=f"agy|{resolved_model}|" + ",".join(hotwords or ()),
+        cleanup_checkpoint=cleanup_checkpoint,
+        validate_batch=validate_batch,
+    )
 
 
 def _validate_moss_speakers(batch: list[ProofreadItem], texts: list[str]) -> None:
@@ -528,7 +770,7 @@ def review_with_codex(
     validate_batch: Callable[[list[ProofreadItem], list[str]], None] | None = None,
 ) -> list[str]:
     if not shutil.which("codex"):
-        raise RuntimeError("没有找到 codex 命令")
+        raise PermanentProofreadError("没有找到 codex 命令")
     items = _to_proofread_items(cues)
     if not items:
         return []
@@ -551,10 +793,22 @@ def review_with_codex(
                 "--output-last-message", str(response), "-",
             ]
             try:
-                subprocess.run(command, input=prompt, text=True, check=True, stdout=subprocess.DEVNULL)
+                proc = subprocess.run(
+                    command,
+                    input=prompt,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+            except OSError as exc:
+                raise PermanentProofreadError(f"无法启动 codex 命令：{exc}") from exc
+            if proc.returncode != 0:
+                detail = _extract_cli_error_detail(proc.stdout or "", proc.stderr or "")
+                raise _classify_cli_error("codex", detail, returncode=proc.returncode)
+            try:
                 raw = json.loads(response.read_text(encoding="utf-8"))
                 return _llm_proofread.checked_corrections(raw, batch)
-            except (subprocess.CalledProcessError, OSError, ValueError) as exc:
+            except (OSError, ValueError) as exc:
                 raise TransientProofreadError(f"Codex 校订失败：{exc}") from exc
 
         return proofread_batches(
@@ -572,16 +826,7 @@ def review_with_codex(
 
 
 def _extract_claude_json_payload(stdout_text: str) -> object:
-    raw = json.loads(stdout_text)
-    if isinstance(raw, dict):
-        if "structured_output" in raw and isinstance(raw["structured_output"], dict):
-            return raw["structured_output"]
-        if "corrections" in raw:
-            return raw
-        result = raw.get("result")
-        if isinstance(result, str) and result.strip():
-            return json.loads(result)
-    return raw
+    return _extract_cli_json_payload(stdout_text, tool_name="claude")
 
 
 def review_with_claude(
@@ -598,7 +843,7 @@ def review_with_claude(
     validate_batch: Callable[[list[ProofreadItem], list[str]], None] | None = None,
 ) -> list[str]:
     if not shutil.which("claude"):
-        raise RuntimeError("没有找到 claude 命令")
+        raise PermanentProofreadError("没有找到 claude 命令")
     items = _to_proofread_items(cues)
     if not items:
         return []
@@ -622,12 +867,20 @@ def review_with_claude(
                 input=prompt,
                 text=True,
                 capture_output=True,
-                check=True,
+                check=False,
                 cwd=str(work_dir),
             )
-            payload = _extract_claude_json_payload(proc.stdout)
+        except OSError as exc:
+            raise PermanentProofreadError(f"无法启动 claude 命令：{exc}") from exc
+        if proc.returncode != 0:
+            detail = _extract_cli_error_detail(proc.stdout or "", proc.stderr or "")
+            raise _classify_cli_error("claude", detail, returncode=proc.returncode)
+        try:
+            payload = _extract_claude_json_payload(proc.stdout or "")
             return _llm_proofread.checked_corrections(payload, batch)
-        except (subprocess.CalledProcessError, OSError, ValueError) as exc:
+        except ProofreadError:
+            raise
+        except ValueError as exc:
             raise TransientProofreadError(f"Claude 校订失败：{exc}") from exc
 
     return proofread_batches(
@@ -642,6 +895,156 @@ def review_with_claude(
         cleanup_checkpoint=cleanup_checkpoint,
         validate_batch=validate_batch,
     )
+
+
+class _DialogUnavailableError(RuntimeError):
+    """Raised when macOS native dialog cannot be displayed (e.g. headless WindowServer)."""
+
+
+def _escape_applescript_string(text: str) -> str:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    escaped = normalized.replace("\\", "\\\\").replace('"', '\\"')
+    return escaped.replace("\n", "\\n")
+
+
+def _is_truthy_env(value: str | None) -> bool:
+    if value is None:
+        return False
+    return value.strip().lower() not in {"", "0", "false", "no", "off"}
+
+
+def _can_show_macos_dialog(
+    *,
+    env: Mapping[str, str] | None = None,
+    platform: str | None = None,
+) -> bool:
+    """Return True only in an interactive local macOS desktop environment."""
+    active_platform = sys.platform if platform is None else platform
+    if active_platform != "darwin":
+        return False
+    env_map = os.environ if env is None else env
+    if any((env_map.get(k) or "").strip() for k in _SSH_ENV_VARS):
+        return False
+    if any(_is_truthy_env(env_map.get(k)) for k in _NON_INTERACTIVE_ENV_VARS):
+        return False
+    if (env_map.get("TERM") or "").strip().lower() == "dumb":
+        return False
+    if not shutil.which("osascript"):
+        return False
+    stdin_tty = bool(getattr(sys.stdin, "isatty", lambda: False)())
+    stdout_tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
+    return stdin_tty and stdout_tty
+
+
+def _parse_osascript_dialog_output(stdout: str) -> tuple[str | None, bool]:
+    text = (stdout or "").strip()
+    gave_up = False
+    gave_up_match = re.search(r"gave up\s*:\s*(true|false)", text, re.IGNORECASE)
+    if gave_up_match:
+        gave_up = gave_up_match.group(1).lower() == "true"
+    button: str | None = None
+    btn_match = re.search(r"button returned\s*:\s*(.*?)(?:,\s*gave up\s*:|$)", text, re.IGNORECASE)
+    if btn_match:
+        candidate = btn_match.group(1).strip()
+        if candidate:
+            button = candidate
+    return button, gave_up
+
+
+def _run_osascript_dialog(script: str, *, timeout_sec: int) -> tuple[str | None, bool, bool]:
+    """Execute an AppleScript display dialog and return (button, gave_up, user_canceled)."""
+    try:
+        proc = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=max(1, int(timeout_sec)) + 5,
+        )
+    except subprocess.TimeoutExpired:
+        return None, True, False
+    except OSError as exc:
+        raise _DialogUnavailableError(str(exc)) from exc
+
+    if proc.returncode != 0:
+        err = (proc.stderr or "").strip()
+        if "-128" in err or "User canceled" in err:
+            return None, False, True
+        raise _DialogUnavailableError(err or f"osascript exited with {proc.returncode}")
+
+    button, gave_up = _parse_osascript_dialog_output(proc.stdout or "")
+    return button, gave_up, False
+
+
+def prompt_macos_polish_choice(
+    *,
+    target_label: str,
+    timeout_sec: int = POLISH_DIALOG_TIMEOUT_SEC,
+) -> str | None:
+    """Show the native macOS polish-backend picker (15s timeout defaults to Antigravity)."""
+    btn_keep = "保留原稿"
+    btn_codex = "Codex"
+    btn_agy = "Antigravity（默认）"
+    msg = (
+        f"转写已完成（{target_label}），原始文字稿已保存。\n"
+        f"请选择本次转录校订方式（{timeout_sec} 秒未操作将自动使用 Antigravity）："
+    )
+    script = (
+        f'display dialog "{_escape_applescript_string(msg)}" '
+        f'with title "Qwen 转写校订" '
+        f'buttons {{"{btn_keep}", "{btn_codex}", "{btn_agy}"}} '
+        f'default button "{btn_agy}" '
+        f'cancel button "{btn_keep}" '
+        f"giving up after {int(timeout_sec)}"
+    )
+    try:
+        button, gave_up, canceled = _run_osascript_dialog(script, timeout_sec=timeout_sec)
+    except _DialogUnavailableError:
+        return DEFAULT_POLISH_MODE
+    if canceled:
+        return None
+    if gave_up:
+        return DEFAULT_POLISH_MODE
+    if button == btn_agy:
+        return "agy"
+    if button == btn_codex:
+        return "codex"
+    return None
+
+
+def prompt_macos_polish_fallback(
+    *,
+    failed_mode: str,
+    alt_mode: str,
+    reason: str,
+    timeout_sec: int = POLISH_DIALOG_TIMEOUT_SEC,
+) -> bool:
+    """Ask user whether to switch to the alternative backend after a failure (15s timeout keeps raw)."""
+    failed_label = _POLISH_TOOL_LABELS.get(failed_mode, failed_mode)
+    alt_label = _POLISH_TOOL_LABELS.get(alt_mode, alt_mode)
+    btn_keep = "保留原稿"
+    btn_switch = f"切换到 {alt_label}"
+    short_reason = " ".join((reason or "未知错误").splitlines()).strip()[:200]
+    msg = (
+        f"{failed_label} 校订失败：{short_reason}\n\n"
+        f"是否改用 {alt_label} 继续校订？\n"
+        f"（{timeout_sec} 秒未操作将默认保留原稿）"
+    )
+    script = (
+        f'display dialog "{_escape_applescript_string(msg)}" '
+        f'with title "Qwen 转写校订失败" '
+        f'buttons {{"{btn_switch}", "{btn_keep}"}} '
+        f'default button "{btn_keep}" '
+        f'cancel button "{btn_keep}" '
+        f"giving up after {int(timeout_sec)}"
+    )
+    try:
+        button, gave_up, canceled = _run_osascript_dialog(script, timeout_sec=timeout_sec)
+    except _DialogUnavailableError:
+        return False
+    if canceled or gave_up:
+        return False
+    return button == btn_switch
 
 
 def _review_items(
@@ -669,6 +1072,20 @@ def _review_items(
                 cleanup_checkpoint=False,
                 validate_batch=validate_batch,
             )
+    if options.mode == "agy":
+        return review_with_agy(
+            items,
+            work_dir,
+            hotwords=options.hotwords,
+            model=options.agy_model,
+            batch_size=options.batch_size,
+            max_chars=options.max_chars,
+            overlap=options.overlap,
+            max_workers=options.workers if options.workers is not None else 1,
+            checkpoint_path=checkpoint_path,
+            cleanup_checkpoint=False,
+            validate_batch=validate_batch,
+        )
     if options.mode == "claude":
         return review_with_claude(
             items,
@@ -718,6 +1135,71 @@ def _review_items_or_fallback(
             raise
         print(f"{options.mode} 未被调用（{exc}），已保留原始转写结果。")
         return None
+
+
+def _polish_items_with_optional_dialog(
+    items: list[ProofreadItem],
+    options: _PolishOptions,
+    *,
+    target_label: str,
+    work_dir: Path,
+    checkpoint_path: Path,
+    validate_batch: Callable[[list[ProofreadItem], list[str]], None] | None = None,
+) -> tuple[list[str] | None, str | None]:
+    """Run proofreading with optional macOS desktop picker and failure-switch confirmation."""
+    if not items:
+        return None, None
+
+    if options.explicit:
+        texts = _review_items_or_fallback(
+            items,
+            options,
+            work_dir=work_dir,
+            checkpoint_path=checkpoint_path,
+            validate_batch=validate_batch,
+        )
+        return texts, (options.mode if texts is not None else None)
+
+    interactive = _can_show_macos_dialog() and bool(shutil.which("agy") or shutil.which("codex"))
+    chosen_mode: str | None
+    if interactive:
+        chosen_mode = prompt_macos_polish_choice(target_label=target_label)
+        if chosen_mode is None:
+            print("已选择保留原始转写稿，跳过校订。")
+            return None, None
+    else:
+        chosen_mode = options.mode
+
+    chosen_options = replace(options, mode=chosen_mode, explicit=False)
+    try:
+        texts = _review_items(
+            items,
+            chosen_options,
+            work_dir=work_dir,
+            checkpoint_path=checkpoint_path,
+            validate_batch=validate_batch,
+        )
+        return texts, chosen_mode
+    except (ProofreadError, subprocess.CalledProcessError, OSError, RuntimeError, ValueError) as exc:
+        reason = str(exc).strip() or exc.__class__.__name__
+        print(f"{chosen_mode} 未被调用（{reason}），已保留原始转写结果。")
+        if interactive and chosen_mode in ("agy", "codex"):
+            alt_mode = "codex" if chosen_mode == "agy" else "agy"
+            if shutil.which(alt_mode) and prompt_macos_polish_fallback(
+                failed_mode=chosen_mode,
+                alt_mode=alt_mode,
+                reason=reason,
+            ):
+                alt_options = replace(options, mode=alt_mode, explicit=False)
+                alt_texts = _review_items_or_fallback(
+                    items,
+                    alt_options,
+                    work_dir=work_dir,
+                    checkpoint_path=checkpoint_path,
+                    validate_batch=validate_batch,
+                )
+                return alt_texts, (alt_mode if alt_texts is not None else None)
+        return None, None
 
 
 def _unlink_if_exists(path: Path) -> None:
@@ -1073,8 +1555,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-new-tokens", type=int, default=8192, help="MOSS 输出 token 上限")
     parser.add_argument(
         "--polish",
-        choices=["codex", "claude", "api"],
-        help="转录校订方式（默认使用本机 codex，也可指定 claude 或 api）",
+        choices=["agy", "codex", "claude", "api"],
+        help="转录校订方式（默认使用本机 Antigravity agy，也可指定 codex、claude 或 api）",
+    )
+    parser.add_argument(
+        "--agy-model",
+        help=f"Antigravity (agy) 校订模型（默认 {DEFAULT_AGY_MODEL}，也可用环境变量 {AGY_MODEL_ENV_VAR} 覆盖）",
     )
     parser.add_argument("--no-polish", action="store_true", help="关闭转录校订，直接保留原始转写结果")
     parser.add_argument("--profile", help="指定 llm.json 中的校订模型配置方案名称（默认使用 active 方案，仅本次生效）")
@@ -1082,7 +1568,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--api-key", help="API 校订密钥（也可用 LLM_API_KEY / llm.json）")
     parser.add_argument("--api-model", help="API 校订模型名称（也可用 LLM_MODEL / llm.json）")
     parser.add_argument("--api-timeout", type=float, help="单次 API 请求超时秒数（默认 60）")
-    parser.add_argument("--polish-workers", type=int, help="校订并发数（api 默认 4，codex 默认 1）")
+    parser.add_argument("--polish-workers", type=int, help="校订并发数（api 默认 4，agy/codex/claude 默认 1）")
     parser.add_argument(
         "--polish-max-chars",
         type=int,
@@ -1106,6 +1592,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--polish-overlap 不能为负数")
     if args.polish_workers is not None and args.polish_workers <= 0:
         parser.error("--polish-workers 必须大于 0")
+    if args.agy_model is not None and not args.agy_model.strip():
+        parser.error("--agy-model 不能为空")
     if args.num_speakers and not args.diarize:
         parser.error("--num-speakers 需要 --diarize")
     if args.backend == "moss" and (args.no_timestamps or args.num_speakers):
@@ -1146,7 +1634,9 @@ def main(argv: list[str] | None = None) -> int:
     if not engine and active_server is None:
         parser.error(f"没有找到 {engine_name}；请先安装对应的本地模型运行程序")
     llm_config: LLMConfig | None = None
-    effective_polish: str | None = None if args.no_polish else (args.polish or "codex")
+    explicit_polish = args.polish is not None
+    effective_polish: str | None = None if args.no_polish else (args.polish or DEFAULT_POLISH_MODE)
+    resolved_agy_model = resolve_agy_model(args.agy_model)
     if effective_polish == "api":
         llm_config = load_llm_config(
             base_url=args.api_base_url,
@@ -1155,7 +1645,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout=args.api_timeout,
             profile=args.profile,
         )
-    elif effective_polish in ("codex", "claude") and not shutil.which(effective_polish):
+    elif explicit_polish and effective_polish in ("agy", "codex", "claude") and not shutil.which(effective_polish):
         print(f"{effective_polish} 未被调用（未找到 {effective_polish} 命令），已保留原始转写结果。")
         effective_polish = None
     global_hotwords = [] if args.no_global_hotwords else load_hotwords_file()
@@ -1171,6 +1661,8 @@ def main(argv: list[str] | None = None) -> int:
             max_chars=args.polish_max_chars,
             overlap=args.polish_overlap,
             workers=args.polish_workers,
+            agy_model=resolved_agy_model,
+            explicit=explicit_polish,
         )
         if effective_polish
         else None
@@ -1243,22 +1735,26 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     print(f"沿用已有 MOSS 转录：{raw_srt}")
                 if polish_options is not None:
-                    cues = read_srt(raw_srt)
                     moss_base = moss_out / "subtitle"
                     checkpoint = moss_base.with_name(moss_base.name + ".polish-cache.json")
-                    texts = _review_items_or_fallback(
-                        _to_proofread_items(cues),
-                        polish_options,
-                        work_dir=moss_out,
-                        checkpoint_path=checkpoint,
-                        validate_batch=_validate_moss_speakers,
-                    )
-                    if texts is not None:
-                        texts = [
-                            "\n".join(_replace_preserving_speaker(line, replacement_rules, preserve_speaker=True) for line in t.splitlines())
-                            for t in texts
-                        ]
-                        write_reviewed(cues, texts, moss_base, mode=polish_options.mode)
+                    if raw_srt.is_file() and raw_srt.read_text(encoding="utf-8-sig").strip():
+                        cues = read_srt(raw_srt)
+                        texts, used_mode = _polish_items_with_optional_dialog(
+                            _to_proofread_items(cues),
+                            polish_options,
+                            target_label=stem,
+                            work_dir=moss_out,
+                            checkpoint_path=checkpoint,
+                            validate_batch=_validate_moss_speakers,
+                        )
+                        if texts is not None and used_mode is not None:
+                            texts = [
+                                "\n".join(_replace_preserving_speaker(line, replacement_rules, preserve_speaker=True) for line in t.splitlines())
+                                for t in texts
+                            ]
+                            write_reviewed(cues, texts, moss_base, mode=used_mode)
+                            _unlink_if_exists(checkpoint)
+                    else:
                         _unlink_if_exists(checkpoint)
                 print(f"MOSS 原始结果：{moss_out}")
                 continue
@@ -1369,35 +1865,40 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     doc = split_plain_text(body)
                     if doc.items:
-                        texts = _review_items_or_fallback(
+                        texts, used_mode = _polish_items_with_optional_dialog(
                             doc.items,
                             polish_options,
+                            target_label=stem,
                             work_dir=out,
                             checkpoint_path=checkpoint,
                         )
-                        if texts is not None:
+                        if texts is not None and used_mode is not None:
                             texts = [apply_replacements(t, replacement_rules) for t in texts]
                             write_reviewed_markdown(
                                 doc,
                                 texts,
                                 base,
                                 title=heading,
-                                mode=polish_options.mode,
+                                mode=used_mode,
                             )
                             _unlink_if_exists(checkpoint)
                     else:
                         _unlink_if_exists(checkpoint)
                 else:
-                    cues = read_srt(raw_srt)
-                    texts = _review_items_or_fallback(
-                        _to_proofread_items(cues),
-                        polish_options,
-                        work_dir=out,
-                        checkpoint_path=checkpoint,
-                    )
-                    if texts is not None:
-                        texts = [apply_replacements(t, replacement_rules) for t in texts]
-                        write_reviewed(cues, texts, base, mode=polish_options.mode)
+                    if raw_srt.is_file() and raw_srt.read_text(encoding="utf-8-sig").strip():
+                        cues = read_srt(raw_srt)
+                        texts, used_mode = _polish_items_with_optional_dialog(
+                            _to_proofread_items(cues),
+                            polish_options,
+                            target_label=stem,
+                            work_dir=out,
+                            checkpoint_path=checkpoint,
+                        )
+                        if texts is not None and used_mode is not None:
+                            texts = [apply_replacements(t, replacement_rules) for t in texts]
+                            write_reviewed(cues, texts, base, mode=used_mode)
+                            _unlink_if_exists(checkpoint)
+                    else:
                         _unlink_if_exists(checkpoint)
             print(f"原始结果：{out}")
     return 0
