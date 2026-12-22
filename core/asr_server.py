@@ -178,6 +178,7 @@ class ASRJobCoordinator:
         self._model: Any = None
         self._model_loaded = False
         self._busy = False
+        self._pending_switches = 0
         self._stopped = False
         self._thread: threading.Thread | None = None
 
@@ -190,6 +191,11 @@ class ASRJobCoordinator:
     def busy(self) -> bool:
         with self._state_lock:
             return self._busy
+
+    @property
+    def switching(self) -> bool:
+        with self._state_lock:
+            return self._pending_switches > 0
 
     def wait_until_loaded(self, timeout: float | None = None) -> bool:
         return self._loaded_event.wait(timeout=timeout)
@@ -220,9 +226,12 @@ class ASRJobCoordinator:
     def _drain_pending_futures(self) -> None:
         while True:
             try:
-                _priority, _seq, _payload, fut = self._queue.get_nowait()
+                _priority, _seq, payload, fut = self._queue.get_nowait()
             except queue.Empty:
                 return
+            if isinstance(payload, _SwitchModelTask):
+                with self._state_lock:
+                    self._pending_switches = max(0, self._pending_switches - 1)
             if fut is not None and not fut.done():
                 fut.set_exception(RuntimeError("ASR worker has stopped"))
 
@@ -263,6 +272,7 @@ class ASRJobCoordinator:
             if self._stopped:
                 fut.set_exception(RuntimeError("ASR worker has stopped"))
                 return fut
+            self._pending_switches += 1
         task = _SwitchModelTask(load_new=load_new, rollback_load=rollback_load)
         self._queue.put((priority, next(self._seq), task, fut))
         return fut
@@ -325,6 +335,8 @@ class ASRJobCoordinator:
             if isinstance(payload, _SwitchModelTask):
                 assert fut is not None
                 if not fut.set_running_or_notify_cancel():
+                    with self._state_lock:
+                        self._pending_switches = max(0, self._pending_switches - 1)
                     continue
                 with self._state_lock:
                     self._busy = True
@@ -353,6 +365,7 @@ class ASRJobCoordinator:
                 finally:
                     with self._state_lock:
                         self._busy = False
+                        self._pending_switches = max(0, self._pending_switches - 1)
                 continue
 
             assert fut is not None
@@ -579,6 +592,15 @@ class LocalASRServer:
                     return
 
                 try:
+                    if parent.coordinator.switching:
+                        self._send_json(
+                            HTTPStatus.CONFLICT,
+                            {
+                                "error": "model switch in progress; please retry or run locally",
+                                "server_model": parent.model,
+                            },
+                        )
+                        return
                     server_model = parent.model
                     if requested_model and requested_model != server_model:
                         self._send_json(

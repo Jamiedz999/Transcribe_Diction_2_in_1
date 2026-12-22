@@ -2683,6 +2683,20 @@ class TestIssue38AgyPolishAndMacOSDialogs(unittest.TestCase):
             )
         self.assertIn("额度", str(err_ctx.exception))
 
+        # Exit-0 error JSON without status (is_error / error-only) also fails fast as PermanentProofreadError.
+        with self.assertRaises(qwen_transcribe.PermanentProofreadError) as err_ctx2:
+            qwen_transcribe._extract_agy_json_payload(
+                json.dumps({"is_error": True, "result": "Not logged in"})
+            )
+        self.assertIn("未登录", str(err_ctx2.exception))
+
+        # Multi-line stderr with quota error at the tail is still detected cleanly.
+        detail = qwen_transcribe._extract_cli_error_detail(
+            "",
+            "Banner line 1\nBanner line 2\nConnecting...\nError: 429 Quota exceeded for account\n",
+        )
+        self.assertIn("Quota exceeded", detail)
+
     def test_default_polish_uses_agy_with_default_and_overridden_model_and_skips_dialog_when_non_interactive(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import os
 import re
@@ -626,8 +626,13 @@ def _extract_cli_error_detail(stdout: str, stderr: str) -> str:
         if not stream:
             continue
         lines = [line.strip() for line in stream.splitlines() if line.strip()]
-        if lines:
-            return " ".join(lines[:2])[:240]
+        if not lines:
+            continue
+        # Scan all lines so quota/auth errors at the tail of a banner or traceback are never missed.
+        for line in reversed(lines):
+            if _QUOTA_ERROR_RE.search(line) or _AUTH_ERROR_RE.search(line):
+                return line[:240]
+        return " ".join(lines[-2:])[:240]
     return ""
 
 
@@ -655,13 +660,15 @@ def _classify_cli_error(
     return PermanentProofreadError(f"{label} 运行失败")
 
 
-def _extract_agy_json_payload(stdout_text: str) -> object:
+def _extract_cli_json_payload(stdout_text: str, *, tool_name: str) -> object:
     raw = _parse_json_lenient(stdout_text)
     if isinstance(raw, dict):
         status = str(raw.get("status") or "").strip().upper()
-        if status and status != "SUCCESS":
-            detail = str(raw.get("error") or raw.get("message") or status).strip()
-            raise _classify_cli_error("agy", detail)
+        is_error = raw.get("is_error") is True
+        has_error_only = bool(raw.get("error")) and "corrections" not in raw and "structured_output" not in raw
+        if (status and status != "SUCCESS") or is_error or has_error_only:
+            detail = str(raw.get("error") or raw.get("message") or raw.get("result") or status or "error").strip()
+            raise _classify_cli_error(tool_name, detail)
         if "structured_output" in raw and isinstance(raw["structured_output"], dict):
             return raw["structured_output"]
         if "corrections" in raw:
@@ -671,6 +678,10 @@ def _extract_agy_json_payload(stdout_text: str) -> object:
             if isinstance(val, str) and val.strip():
                 return _parse_json_lenient(val)
     return raw
+
+
+def _extract_agy_json_payload(stdout_text: str) -> object:
+    return _extract_cli_json_payload(stdout_text, tool_name="agy")
 
 
 def review_with_agy(
@@ -815,16 +826,7 @@ def review_with_codex(
 
 
 def _extract_claude_json_payload(stdout_text: str) -> object:
-    raw = _parse_json_lenient(stdout_text)
-    if isinstance(raw, dict):
-        if "structured_output" in raw and isinstance(raw["structured_output"], dict):
-            return raw["structured_output"]
-        if "corrections" in raw:
-            return raw
-        result = raw.get("result")
-        if isinstance(result, str) and result.strip():
-            return _parse_json_lenient(result)
-    return raw
+    return _extract_cli_json_payload(stdout_text, tool_name="claude")
 
 
 def review_with_claude(
@@ -985,7 +987,7 @@ def prompt_macos_polish_choice(
     btn_agy = "Antigravity（默认）"
     msg = (
         f"转写已完成（{target_label}），原始文字稿已保存。\n"
-        f"请选择本次润色校订方式（{timeout_sec} 秒未操作将自动使用 Antigravity）："
+        f"请选择本次转录校订方式（{timeout_sec} 秒未操作将自动使用 Antigravity）："
     )
     script = (
         f'display dialog "{_escape_applescript_string(msg)}" '
@@ -1168,17 +1170,7 @@ def _polish_items_with_optional_dialog(
     else:
         chosen_mode = options.mode
 
-    chosen_options = _PolishOptions(
-        mode=chosen_mode,
-        hotwords=options.hotwords,
-        llm_config=options.llm_config,
-        batch_size=options.batch_size,
-        max_chars=options.max_chars,
-        overlap=options.overlap,
-        workers=options.workers,
-        agy_model=options.agy_model,
-        explicit=False,
-    )
+    chosen_options = replace(options, mode=chosen_mode, explicit=False)
     try:
         texts = _review_items(
             items,
@@ -1198,17 +1190,7 @@ def _polish_items_with_optional_dialog(
                 alt_mode=alt_mode,
                 reason=reason,
             ):
-                alt_options = _PolishOptions(
-                    mode=alt_mode,
-                    hotwords=options.hotwords,
-                    llm_config=options.llm_config,
-                    batch_size=options.batch_size,
-                    max_chars=options.max_chars,
-                    overlap=options.overlap,
-                    workers=options.workers,
-                    agy_model=options.agy_model,
-                    explicit=False,
-                )
+                alt_options = replace(options, mode=alt_mode, explicit=False)
                 alt_texts = _review_items_or_fallback(
                     items,
                     alt_options,

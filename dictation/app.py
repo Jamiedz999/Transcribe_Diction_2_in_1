@@ -154,8 +154,10 @@ set_active_llm_profile = _postprocess.set_active_llm_profile
 
 ASRModelSwitcher = _asr_model.ASRModelSwitcher
 ModelSwitchOutcome = _asr_model.ModelSwitchOutcome
+SwitchStatus = _asr_model.SwitchStatus
 build_asr_model_menu_entries = _asr_model.build_asr_model_menu_entries
 format_asr_model_short_label = _asr_model.format_asr_model_short_label
+persist_asr_model = _asr_model.persist_asr_model
 resolve_asr_model = _asr_model.resolve_asr_model
 
 DEFAULT_OCR_COLLECT_WAIT_SEC = _screen_ocr.DEFAULT_COLLECT_WAIT_SEC
@@ -199,7 +201,6 @@ TranscribeRequest = _asr_server.TranscribeRequest
 default_discovery_path = _asr_server.default_discovery_path
 
 # ---------------------------------------------------------------- 配置
-MODEL = os.environ.get("QWEN_DICTATION_MODEL", DEFAULT_QWEN_MODEL)  # 1.7B 8-bit；原版用 Qwen/Qwen3-ASR-1.7B，小模型用 Qwen/Qwen3-ASR-0.6B
 CONFIG_DIR = default_config_dir()
 HOTWORDS_FILE = CONFIG_DIR / "hotwords.txt"
 REPLACEMENTS_FILE = CONFIG_DIR / "replacements.txt"
@@ -604,8 +605,10 @@ class Dictation:
             settings_path=SETTINGS_FILE,
             settings=self.settings,
             is_recording_fn=lambda: bool(self.recording or self.starting),
+            # 持久化在主线程回调 _on_asr_model_switch_complete 中完成，避免与菜单开关并发读写 self.settings。
+            persist_fn=lambda _mid: None,
             on_model_activated=self._on_asr_model_activated,
-            on_status=lambda text: AppHelper.callAfter(self.set_status, text),
+            on_status=lambda text: AppHelper.callAfter(self._on_asr_model_status, text),
             on_complete=lambda outcome: AppHelper.callAfter(self._on_asr_model_switch_complete, outcome),
             logger=log,
         )
@@ -651,6 +654,9 @@ class Dictation:
         if self.recording:
             self.stop_recording()
         else:
+            if self.model_switcher.is_switching:
+                self.hud.flash("正在切换识别模型，请稍候…", 2.2, mode="info")
+                return
             self._check_safely(final=True)
             self.start_recording()
 
@@ -1017,6 +1023,11 @@ class Dictation:
             log.info("闲置 %d 分钟，已释放模型", IDLE_UNLOAD_SEC // 60)
             AppHelper.callAfter(self.set_status, "空闲，模型已释放（按 Fn 自动加载）")
 
+    def _on_asr_model_status(self, text: str) -> None:
+        self.set_status(text)
+        if self.model_switcher.is_switching and not self.recording and self.pending == 0:
+            self.hud.show("busy", text)
+
     def _on_asr_model_activated(self, model_id: str) -> None:
         server = self.server
         if server is not None:
@@ -1025,20 +1036,29 @@ class Dictation:
 
     def request_switch_asr_model(self, target_model: str) -> None:
         outcome, _ = self.model_switcher.request_switch(target_model)
-        if outcome.status == "started":
+        if outcome.status == SwitchStatus.STARTED:
             log.info("开始切换识别模型：%s -> %s", outcome.active_model, outcome.target_model)
             self.hud.show("busy", outcome.message)
             if self.menu_controller is not None:
                 self.menu_controller._refresh_asr_model_menu()
             return
-        if outcome.status in ("blocked_recording", "blocked_env", "blocked_busy"):
-            log.info("拦截识别模型切换（%s）：%s", outcome.status, outcome.message)
+        if outcome.status in (
+            SwitchStatus.BLOCKED_RECORDING,
+            SwitchStatus.BLOCKED_ENV,
+            SwitchStatus.BLOCKED_BUSY,
+        ):
+            log.info("拦截识别模型切换（%s）：%s", outcome.status.value, outcome.message)
             self.hud.flash(outcome.message, 2.8, mode="info")
             return
-        if outcome.status == "noop":
+        if outcome.status == SwitchStatus.NOOP:
             self.hud.flash(outcome.message, 1.8, mode="info")
 
     def _on_asr_model_switch_complete(self, outcome: ModelSwitchOutcome) -> None:
+        if outcome.status == SwitchStatus.SWITCHED:
+            try:
+                persist_asr_model(SETTINGS_FILE, self.settings, outcome.active_model)
+            except OSError:
+                log.exception("保存识别模型选择到 settings.json 失败")
         if self.menu_controller is not None:
             try:
                 self.menu_controller._refresh_asr_model_menu()
@@ -1048,12 +1068,17 @@ class Dictation:
             self.set_status(READY_STATUS)
         else:
             self.set_status("模型加载失败，见日志")
-        if outcome.status == "switched":
+        if outcome.status == SwitchStatus.SWITCHED:
             log.info("识别模型切换成功：%s（联网下载=%s）", outcome.active_model, outcome.downloaded)
             if not self.recording and self.pending == 0:
                 self.hud.flash(outcome.message, 2.4, mode="ok")
         else:
-            log.error("识别模型切换失败：%s（原因：%s）", outcome.target_model, outcome.error or "未知")
+            log.error(
+                "识别模型切换失败：%s（回滚=%s，原因：%s）",
+                outcome.target_model,
+                outcome.rolled_back,
+                outcome.error or "未知",
+            )
             if not self.recording and self.pending == 0:
                 self.hud.flash(outcome.message, 3.5, mode="info")
 

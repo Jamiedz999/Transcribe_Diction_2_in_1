@@ -19,6 +19,7 @@ from dictation.asr_model import (
     MODEL_0_6B,
     MODEL_1_7B_8BIT,
     ModelSwitchOutcome,
+    SwitchStatus,
     build_asr_model_menu_entries,
     is_asr_model_cached,
     persist_asr_model,
@@ -88,11 +89,19 @@ class TestASRModelResolutionAndMenu(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             local_dir = Path(tmp) / "local-model"
             local_dir.mkdir()
-            self.assertFalse(is_asr_model_cached(str(local_dir), snapshot_download_fn=lambda **_kw: (_ for _ in ()).throw(FileNotFoundError())))
+            self.assertFalse(
+                is_asr_model_cached(
+                    str(local_dir),
+                    snapshot_download_fn=lambda **_kw: (_ for _ in ()).throw(FileNotFoundError()),
+                )
+            )
+            # Partial cache (config.json only, no safetensors weights) must NOT count as complete cache.
             (local_dir / "config.json").write_text("{}", encoding="utf-8")
+            self.assertFalse(is_asr_model_cached(str(local_dir), snapshot_download_fn=lambda **_kw: str(local_dir)))
+            (local_dir / "model.safetensors").write_bytes(b"weights")
             self.assertTrue(is_asr_model_cached(str(local_dir)))
 
-            self.assertTrue(is_asr_model_cached(MODEL_0_6B, snapshot_download_fn=lambda **_kw: "/cache/0.6b"))
+            self.assertTrue(is_asr_model_cached(MODEL_0_6B, snapshot_download_fn=lambda **_kw: str(local_dir)))
             self.assertFalse(
                 is_asr_model_cached(
                     MODEL_0_6B,
@@ -305,9 +314,10 @@ class TestASRModelHotSwapCoordinatorAndServer(unittest.TestCase):
                         events,
                         [f"load:{MODEL_1_7B_8BIT}", "unload", f"load:{MODEL_0_6B}", f"load:{MODEL_1_7B_8BIT}"],
                     )
-                    self.assertEqual(completed[0].status, "failed")
+                    self.assertEqual(completed[0].status, SwitchStatus.FAILED)
+                    self.assertTrue(completed[0].rolled_back)
                     self.assertEqual(completed[0].active_model, MODEL_1_7B_8BIT)
-                    self.assertIn("回滚", completed[0].message)
+                    self.assertIn("已回滚", completed[0].message)
                     self.assertEqual(switcher.current_model, MODEL_1_7B_8BIT)
                     self.assertFalse(switcher.is_switching)
 
@@ -322,6 +332,82 @@ class TestASRModelHotSwapCoordinatorAndServer(unittest.TestCase):
                 finally:
                     server.stop()
                     coordinator.stop()
+
+    def test_dual_failure_reports_rollback_failure_honestly_and_server_rejects_mid_switch_requests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings_path = root / "settings.json"
+            audio = root / "clip.wav"
+            audio.write_bytes(b"RIFF")
+            settings = load_settings(settings_path)
+
+            entered_switch = threading.Event()
+            release_switch = threading.Event()
+            completed: list[ModelSwitchOutcome] = []
+            done_evt = threading.Event()
+
+            def load_weights(model_id: str) -> str:
+                if model_id == MODEL_0_6B:
+                    entered_switch.set()
+                    release_switch.wait(timeout=3.0)
+                    raise ConnectionError("offline")
+                # Also fail rollback to verify honest reporting.
+                raise RuntimeError("corrupt local weights")
+
+            coordinator = ASRJobCoordinator(
+                load_model=lambda: "initial-weights",
+                unload_model=lambda: None,
+                idle_unload_sec=60.0,
+                preload_on_start=True,
+            )
+            server = LocalASRServer(
+                model=MODEL_1_7B_8BIT,
+                coordinator=coordinator,
+                transcribe_handler=lambda req, coord: {"text": "ok", "language": "zh"},
+                port=0,
+            )
+            switcher = ASRModelSwitcher(
+                initial_model=MODEL_1_7B_8BIT,
+                env_override=False,
+                coordinator=coordinator,
+                load_model_fn=load_weights,
+                settings_path=settings_path,
+                settings=settings,
+                is_recording_fn=lambda: False,
+                is_cached_fn=lambda _mid: False,
+                on_complete=lambda outcome: (completed.append(outcome), done_evt.set()),
+            )
+
+            coordinator.start()
+            server.start()
+            try:
+                self.assertTrue(coordinator.wait_until_loaded(timeout=2.0))
+                _, fut = switcher.request_switch(MODEL_0_6B)
+                assert fut is not None
+                self.assertTrue(entered_switch.wait(timeout=2.0))
+
+                # Mid-switch HTTP request must be rejected with 409 Conflict instead of running on mismatched weights.
+                from core.asr_server import LocalASRServerError, transcribe_via_server
+
+                with self.assertRaises(LocalASRServerError) as http_exc:
+                    transcribe_via_server(server.base_url, audio_path=audio, model=MODEL_1_7B_8BIT)
+                self.assertEqual(http_exc.exception.status_code, 409)
+                self.assertIn("switch in progress", str(http_exc.exception))
+
+                release_switch.set()
+                with self.assertRaises(ConnectionError):
+                    fut.result(timeout=3.0)
+                self.assertTrue(done_evt.wait(timeout=2.0))
+
+                self.assertEqual(completed[0].status, SwitchStatus.FAILED)
+                self.assertFalse(completed[0].rolled_back)
+                self.assertIn("回滚也失败", completed[0].message)
+                self.assertNotIn("已回滚", completed[0].message)
+                self.assertFalse(coordinator.model_loaded)
+                self.assertFalse(coordinator.switching)
+            finally:
+                server.stop()
+                coordinator.stop()
 
     def test_recording_env_override_and_noop_guards_block_switch_safely(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

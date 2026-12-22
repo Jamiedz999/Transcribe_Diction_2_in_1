@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from enum import Enum
 import logging
 import os
 from pathlib import Path
@@ -26,6 +27,18 @@ MODEL_0_6B: str = "Qwen/Qwen3-ASR-0.6B"
 ASR_MODEL_ENV_VAR = "QWEN_DICTATION_MODEL"
 ASR_MODEL_SETTING_KEY = "asr_model"
 HF_ALLOW_PATTERNS: tuple[str, ...] = ("*.json", "*.safetensors", "*.txt", "*.model")
+
+
+class SwitchStatus(str, Enum):
+    """Lifecycle states returned by ASR model switch requests and completions."""
+
+    STARTED = "started"
+    SWITCHED = "switched"
+    FAILED = "failed"
+    BLOCKED_RECORDING = "blocked_recording"
+    BLOCKED_ENV = "blocked_env"
+    BLOCKED_BUSY = "blocked_busy"
+    NOOP = "noop"
 
 
 @dataclass(frozen=True)
@@ -77,11 +90,12 @@ class ASRModelMenuEntry:
 class ModelSwitchOutcome:
     """Result of requesting or completing a live ASR model switch."""
 
-    status: str  # "started" | "switched" | "failed" | "blocked_recording" | "blocked_env" | "blocked_busy" | "noop"
+    status: SwitchStatus
     active_model: str
     target_model: str
     message: str
     downloaded: bool = False
+    rolled_back: bool = False
     error: str | None = None
 
 
@@ -162,57 +176,22 @@ def build_asr_model_menu_entries(
                 enabled=False,
             )
         )
-        for opt in PRESET_ASR_MODELS:
-            entries.append(
-                ASRModelMenuEntry(
-                    title=opt.menu_title,
-                    model_id=opt.model_id,
-                    checked=(opt.model_id == current_model),
-                    enabled=False,
-                )
-            )
-        if current_model and current_model not in _PRESET_BY_ID:
-            entries.append(
-                ASRModelMenuEntry(
-                    title=f"自定义：{current_model}",
-                    model_id=current_model,
-                    checked=True,
-                    enabled=False,
-                )
-            )
-        return submenu_title, entries
-
-    if switching_to:
+        items_enabled = False
+    elif switching_to:
         target_short = format_asr_model_short_label(switching_to)
         submenu_title = f"切换识别模型（加载 {target_short} 中…）"
-        for opt in PRESET_ASR_MODELS:
-            entries.append(
-                ASRModelMenuEntry(
-                    title=opt.menu_title,
-                    model_id=opt.model_id,
-                    checked=(opt.model_id == current_model),
-                    enabled=False,
-                )
-            )
-        if current_model and current_model not in _PRESET_BY_ID:
-            entries.append(
-                ASRModelMenuEntry(
-                    title=f"自定义：{current_model}",
-                    model_id=current_model,
-                    checked=True,
-                    enabled=False,
-                )
-            )
-        return submenu_title, entries
+        items_enabled = False
+    else:
+        submenu_title = f"切换识别模型（当前：{current_short}）"
+        items_enabled = True
 
-    submenu_title = f"切换识别模型（当前：{current_short}）"
     for opt in PRESET_ASR_MODELS:
         entries.append(
             ASRModelMenuEntry(
                 title=opt.menu_title,
                 model_id=opt.model_id,
                 checked=(opt.model_id == current_model),
-                enabled=True,
+                enabled=items_enabled,
             )
         )
     if current_model and current_model not in _PRESET_BY_ID:
@@ -221,10 +200,20 @@ def build_asr_model_menu_entries(
                 title=f"自定义：{current_model}",
                 model_id=current_model,
                 checked=True,
-                enabled=True,
+                enabled=items_enabled,
             )
         )
     return submenu_title, entries
+
+
+def _has_complete_model_files(model_dir: Path) -> bool:
+    """Return True if *model_dir* contains config.json and at least one safetensors weight file."""
+    try:
+        if not model_dir.is_dir() or not (model_dir / "config.json").is_file():
+            return False
+        return any(model_dir.glob("*.safetensors"))
+    except OSError:
+        return False
 
 
 def is_asr_model_cached(
@@ -232,16 +221,13 @@ def is_asr_model_cached(
     *,
     snapshot_download_fn: Callable[..., Any] | None = None,
 ) -> bool:
-    """Return True if *model_id* exists as a local folder or complete local HuggingFace cache."""
+    """Return True if *model_id* exists as a complete local folder or local HuggingFace cache."""
     cleaned = (model_id or "").strip()
     if not cleaned:
         return False
     local_path = Path(cleaned).expanduser()
-    try:
-        if local_path.is_dir() and (local_path / "config.json").is_file():
-            return True
-    except OSError:
-        pass
+    if _has_complete_model_files(local_path):
+        return True
 
     downloader = snapshot_download_fn
     if downloader is None:
@@ -256,9 +242,11 @@ def is_asr_model_cached(
             allow_patterns=list(HF_ALLOW_PATTERNS),
             local_files_only=True,
         )
-        return bool(resolved)
     except Exception:  # noqa: BLE001
         return False
+    if not resolved:
+        return False
+    return _has_complete_model_files(Path(str(resolved)))
 
 
 _HF_OFFLINE_LOCK = threading.RLock()
@@ -321,6 +309,7 @@ class ASRModelSwitcher:
         is_recording_fn: Callable[[], bool],
         is_cached_fn: Callable[[str], bool] = is_asr_model_cached,
         online_context_fn: Callable[[], Any] = temporary_hf_online,
+        persist_fn: Callable[[str], None] | None = None,
         on_model_activated: Callable[[str], None] | None = None,
         on_status: Callable[[str], None] | None = None,
         on_complete: Callable[[ModelSwitchOutcome], None] | None = None,
@@ -337,6 +326,7 @@ class ASRModelSwitcher:
         self._is_recording_fn = is_recording_fn
         self._is_cached_fn = is_cached_fn
         self._online_context_fn = online_context_fn
+        self._persist_fn = persist_fn
         self._on_model_activated = on_model_activated
         self._on_status = on_status
         self._on_complete = on_complete
@@ -362,7 +352,7 @@ class ASRModelSwitcher:
             return self._switching_to is not None
 
     def load_with_offline_fallback(self, model_id: str, *, cached_hint: bool | None = None) -> tuple[Any, bool]:
-        """Load *model_id*, temporarily allowing network download when not cached locally.
+        """Load *model_id*, temporarily allowing network download when not cached or offline load fails.
 
         Returns ``(model_obj, downloaded_online)``.
         """
@@ -371,11 +361,8 @@ class ASRModelSwitcher:
             try:
                 return self._load_model_fn(model_id), False
             except Exception as offline_exc:
-                # Re-check whether failure was actually a partial/missing local cache.
-                if self._is_cached_fn(model_id):
-                    raise
                 self._logger.warning(
-                    "离线加载 %s 失败（%s），将临时允许联网下载后重试",
+                    "离线加载 %s 失败（%s），将临时允许联网拉取后重试",
                     model_id,
                     offline_exc,
                 )
@@ -394,7 +381,7 @@ class ASRModelSwitcher:
         if not cleaned_target:
             return (
                 ModelSwitchOutcome(
-                    status="noop",
+                    status=SwitchStatus.NOOP,
                     active_model=self.current_model,
                     target_model="",
                     message="识别模型名称无效",
@@ -407,7 +394,7 @@ class ASRModelSwitcher:
             if self._env_override:
                 return (
                     ModelSwitchOutcome(
-                        status="blocked_env",
+                        status=SwitchStatus.BLOCKED_ENV,
                         active_model=current,
                         target_model=cleaned_target,
                         message=f"当前由环境变量 {ASR_MODEL_ENV_VAR} 指定模型，无法从菜单切换",
@@ -417,7 +404,7 @@ class ASRModelSwitcher:
             if self._switching_to is not None:
                 return (
                     ModelSwitchOutcome(
-                        status="blocked_busy",
+                        status=SwitchStatus.BLOCKED_BUSY,
                         active_model=current,
                         target_model=cleaned_target,
                         message=f"正在切换到 {format_asr_model_short_label(self._switching_to)}，请稍候",
@@ -427,7 +414,7 @@ class ASRModelSwitcher:
             if cleaned_target == current:
                 return (
                     ModelSwitchOutcome(
-                        status="noop",
+                        status=SwitchStatus.NOOP,
                         active_model=current,
                         target_model=cleaned_target,
                         message=f"当前已使用 {format_asr_model_short_label(current)}",
@@ -437,7 +424,7 @@ class ASRModelSwitcher:
             if self._is_recording_fn():
                 return (
                     ModelSwitchOutcome(
-                        status="blocked_recording",
+                        status=SwitchStatus.BLOCKED_RECORDING,
                         active_model=current,
                         target_model=cleaned_target,
                         message="正在录音中，请等录音结束后再切换识别模型",
@@ -447,19 +434,12 @@ class ASRModelSwitcher:
             self._switching_to = cleaned_target
 
         target_short = format_asr_model_short_label(cleaned_target)
-        cached = self._is_cached_fn(cleaned_target)
-        start_msg = (
-            f"切换识别模型中（{target_short}）…"
-            if cached
-            else f"下载/加载模型中（{target_short}）…"
-        )
-        if self._on_status is not None:
-            self._on_status(start_msg)
-
+        start_msg = f"下载/加载模型中（{target_short}）…"
         downloaded_flag = {"value": False}
+        rollback_ok = {"value": False}
 
         def _load_target() -> Any:
-            model_obj, downloaded = self.load_with_offline_fallback(cleaned_target, cached_hint=cached)
+            model_obj, downloaded = self.load_with_offline_fallback(cleaned_target)
             downloaded_flag["value"] = downloaded
             return model_obj
 
@@ -471,18 +451,46 @@ class ASRModelSwitcher:
             )
             if self._on_status is not None:
                 self._on_status(f"切换失败，正在回滚至 {format_asr_model_short_label(current)}…")
-            return self._load_model_fn(current)
+            restored = self._load_model_fn(current)
+            rollback_ok["value"] = True
+            return restored
 
-        fut = self._coordinator.switch_model(_load_target, rollback_load=_rollback_previous)
+        try:
+            if self._on_status is not None:
+                self._on_status(start_msg)
+            fut = self._coordinator.switch_model(_load_target, rollback_load=_rollback_previous)
+        except Exception:
+            with self._lock:
+                self._switching_to = None
+            raise
 
         def _on_done(done_fut) -> None:
+            if done_fut.cancelled():
+                with self._lock:
+                    self._current_model = current
+                    self._switching_to = None
+                outcome = ModelSwitchOutcome(
+                    status=SwitchStatus.FAILED,
+                    active_model=current,
+                    target_model=cleaned_target,
+                    message=f"切换 {target_short} 已取消",
+                    rolled_back=False,
+                    error="cancelled",
+                )
+                if self._on_complete is not None:
+                    self._on_complete(outcome)
+                return
+
             exc = done_fut.exception()
             if exc is None:
                 with self._lock:
                     self._current_model = cleaned_target
                     self._switching_to = None
                 try:
-                    persist_asr_model(self._settings_path, self._settings, cleaned_target)
+                    if self._persist_fn is not None:
+                        self._persist_fn(cleaned_target)
+                    else:
+                        persist_asr_model(self._settings_path, self._settings, cleaned_target)
                 except OSError:
                     self._logger.exception("保存识别模型选择到 settings.json 失败")
                 if self._on_model_activated is not None:
@@ -491,7 +499,7 @@ class ASRModelSwitcher:
                     except Exception:  # noqa: BLE001
                         self._logger.exception("同步更新本地共享 ASR 服务模型标识失败")
                 outcome = ModelSwitchOutcome(
-                    status="switched",
+                    status=SwitchStatus.SWITCHED,
                     active_model=cleaned_target,
                     target_model=cleaned_target,
                     message=f"已切换识别模型：{target_short}",
@@ -503,25 +511,35 @@ class ASRModelSwitcher:
                     self._switching_to = None
                 err_text = str(exc).strip() or exc.__class__.__name__
                 prev_short = format_asr_model_short_label(current)
+                if rollback_ok["value"]:
+                    fail_msg = f"切换 {target_short} 失败，已回滚至 {prev_short}"
+                else:
+                    fail_msg = f"切换 {target_short} 失败，原模型 {prev_short} 回滚也失败，请查看日志"
                 outcome = ModelSwitchOutcome(
-                    status="failed",
+                    status=SwitchStatus.FAILED,
                     active_model=current,
                     target_model=cleaned_target,
-                    message=f"切换 {target_short} 失败，已回滚至 {prev_short}",
+                    message=fail_msg,
                     downloaded=downloaded_flag["value"],
+                    rolled_back=rollback_ok["value"],
                     error=err_text,
                 )
             if self._on_complete is not None:
                 self._on_complete(outcome)
 
-        fut.add_done_callback(_on_done)
+        try:
+            fut.add_done_callback(_on_done)
+        except Exception:
+            with self._lock:
+                self._switching_to = None
+            raise
+
         return (
             ModelSwitchOutcome(
-                status="started",
+                status=SwitchStatus.STARTED,
                 active_model=current,
                 target_model=cleaned_target,
                 message=start_msg,
-                downloaded=not cached,
             ),
             fut,
         )
