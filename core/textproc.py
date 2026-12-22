@@ -1,12 +1,14 @@
 """文字后处理：去语气词、中文数字规范化、热词清洗与替换规则、从用户修改中提取纠错与自动学习。纯 Python，便于测试。"""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 import difflib
 import json
 import logging
+import os
 from pathlib import Path
 import re
+import threading
 import time
 import unicodedata
 
@@ -19,7 +21,65 @@ _CJK = "一-鿿"
 _ZH_PUNCT = "，。？！；：、"
 _SEP = rf"[{_ZH_PUNCT},.?!;:\s]"
 AUTO_SECTION = "# ===== 自动学习 / Fn+Shift 添加 ====="
+_SECTION_HEADER_RE = re.compile(r"^\s*#\s*={3,}")
 _EXTRA_STRIP_CHARS = frozenset("`~<>|\u200b\u200c\u200d\ufeff")
+_INTERNAL_DIRTY_PUNCT_RE = re.compile(r"[，。？！；：、?!;,]")
+DEFAULT_MAX_ASR_HOTWORDS = 80
+DEFAULT_AUTO_HOTWORD_IDLE_DAYS = 30
+DEFAULT_SOFT_HINT_MAX_ITEMS = 20
+DEFAULT_SOFT_HINT_MAX_AGE_DAYS = 30
+_TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
+_SECONDS_PER_DAY = 86_400.0
+_HAS_CJK_RE = re.compile(rf"[{_CJK}]")
+_ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
+_TECH_SYMBOL_RE = re.compile(r"[.\-_/+&#]")
+_TECH_CONNECTOR_BETWEEN_ALNUM_RE = re.compile(r"[A-Za-z0-9][.\-_][A-Za-z0-9]")
+_HOTWORDS_FILE_LOCK = threading.RLock()
+
+# 纯功能词/虚词与极短常见词：既不走 1 次热词直通、也不自动加入热词表或硬替换规则。
+_EN_STOPWORDS_BLOCK_HOTWORD = frozenset(
+    {
+        "the", "and", "for", "are", "but", "not", "you", "all", "can", "had", "her", "was",
+        "one", "our", "out", "day", "get", "has", "him", "his", "how", "man", "new", "now",
+        "old", "see", "two", "way", "who", "boy", "did", "its", "let", "put", "say", "she",
+        "too", "use", "bit", "set", "run", "add", "end", "try", "ask", "big", "own", "any",
+        "few", "why", "ago", "per", "via", "yes", "yet", "off", "far", "top", "low", "bad",
+        "this", "that", "with", "from", "have", "been", "were", "will", "would", "could",
+        "should", "cannot", "cant", "dont", "wont", "isnt", "arent", "wasnt", "werent",
+        "there", "their", "they", "them", "these", "those", "where", "which", "while",
+        "when", "what", "whom", "whose", "your", "yours", "mine", "ours", "self", "such",
+        "into", "onto", "over", "under", "about", "after", "before", "above", "below",
+        "between", "through", "during", "without", "within", "along", "around", "against",
+        "also", "just", "only", "very", "more", "most", "some", "many", "much", "other",
+        "another", "each", "every", "either", "neither", "both", "same", "then", "than",
+        "here", "well", "back", "down", "even", "still", "again", "already", "always",
+        "never", "often", "sometimes", "maybe", "really", "actually", "almost", "enough",
+    }
+)
+
+# 常见高频英文基础词：不走“1 次快速入热词”，也严禁自动转正为本地硬替换规则（避免误伤正常英文句子）；
+# 但非虚词的常规词（如 pull/push/test/error/string）若被反复纠错 >=2 次，仍允许正常转正热词。
+_HIGH_RISK_COMMON_EN_WORDS = _EN_STOPWORDS_BLOCK_HOTWORD | frozenset(
+    {
+        # High-frequency everyday verbs, nouns, adjectives
+        "make", "made", "take", "took", "give", "gave", "come", "came", "know", "knew",
+        "need", "want", "like", "look", "find", "keep", "call", "turn", "move", "play",
+        "read", "show", "tell", "told", "talk", "work", "time", "good", "great", "small",
+        "long", "high", "free", "full", "hard", "kind", "late", "left", "right", "wrong",
+        "first", "second", "third", "last", "next", "best", "better", "sure", "true", "false",
+        "open", "close", "save", "send", "sent", "start", "stop", "wait", "help", "check",
+        "test", "code", "file", "line", "text", "word", "page", "name", "list", "data",
+        "user", "item", "part", "plan", "post", "pull", "push", "note", "step", "task",
+        "team", "term", "type", "unit", "view", "size", "site", "sign", "sort", "rule",
+        "role", "room", "rest", "safe", "slow", "soft", "soon", "once", "week", "year",
+        "today", "tomorrow", "yesterday", "hello", "thanks", "thank", "please", "sorry",
+        "okay", "yeah", "think", "thought", "thing", "things", "people", "person", "place",
+        "point", "world", "house", "home", "life", "live", "love", "mind", "near", "nice",
+        "change", "create", "delete", "update", "remove", "select", "search", "cancel",
+        "confirm", "submit", "continue", "finish", "return", "result", "error", "warning",
+        "message", "system", "window", "button", "screen", "number", "string", "value",
+    }
+)
 
 # ---------------------------------------------------------------- 1. 去语气词
 
@@ -840,29 +900,253 @@ def _is_edge_junk(ch: str) -> bool:
     return ch.isspace() or ch in _EXTRA_STRIP_CHARS or unicodedata.category(ch).startswith("P")
 
 
+def _is_trailing_junk(text: str, idx: int) -> bool:
+    ch = text[idx]
+    # Keep technical trailing '#' like C#, F# when immediately preceded by an ASCII letter.
+    if ch == "#" and idx > 0 and text[idx - 1].isascii() and text[idx - 1].isalpha():
+        return False
+    return _is_edge_junk(ch)
+
+
 def sanitize_hotword(term: str) -> str:
-    """去掉热词首尾空白与标点；含换行或清理后为空时返回空字符串。"""
-    if not term:
+    """去掉热词首尾空白与全角/半角标点；含换行、内部句读脏标点或无有效字符时返回空字符串。"""
+    if not term or not isinstance(term, str):
         return ""
     start = 0
     end = len(term)
     while start < end and _is_edge_junk(term[start]):
         start += 1
-    while end > start and _is_edge_junk(term[end - 1]):
+    while end > start and _is_trailing_junk(term, end - 1):
         end -= 1
     cleaned = term[start:end]
     if not cleaned or "\n" in cleaned or "\r" in cleaned:
+        return ""
+    if _INTERNAL_DIRTY_PUNCT_RE.search(cleaned):
+        return ""
+    if not any(ch.isalpha() or ("\u4e00" <= ch <= "\u9fff") for ch in cleaned):
         return ""
     return cleaned
 
 
 def parse_hotwords(lines: list[str]) -> list[str]:
+    """解析热词表行列表：忽略注释/空行，自动清洗首尾标点脏词并忽略大小写去重。"""
     terms: list[str] = []
+    seen: set[str] = set()
     for ln in lines:
         s = ln.strip()
-        if s and not s.startswith("#"):
-            terms.append(s)
+        if not s or s.startswith("#"):
+            continue
+        cleaned = sanitize_hotword(s)
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        terms.append(cleaned)
     return terms
+
+
+def split_hotwords_sections(
+    text: str,
+    auto_section: str = AUTO_SECTION,
+) -> tuple[list[str], list[str], list[str], bool]:
+    """Split hotwords file text into (before_lines, auto_lines, after_lines, has_auto_section).
+
+    ``before_lines`` includes the ``auto_section`` header line when present, and both
+    ``before_lines`` and ``after_lines`` represent user-maintained sections that automated
+    pruning must never modify.
+    """
+    lines = text.splitlines()
+    auto_header_idx = -1
+    target_header = auto_section.strip()
+    for idx, line in enumerate(lines):
+        if line.strip() == target_header:
+            auto_header_idx = idx
+            break
+    if auto_header_idx < 0:
+        return lines, [], [], False
+
+    after_idx = len(lines)
+    for idx in range(auto_header_idx + 1, len(lines)):
+        if _SECTION_HEADER_RE.match(lines[idx]):
+            after_idx = idx
+            break
+    before_lines = lines[: auto_header_idx + 1]
+    auto_lines = lines[auto_header_idx + 1 : after_idx]
+    after_lines = lines[after_idx:]
+    return before_lines, auto_lines, after_lines, True
+
+
+def load_auto_hotwords_file(
+    path: Path | None = None,
+    *,
+    auto_section: str = AUTO_SECTION,
+) -> list[str]:
+    """Return cleaned, deduplicated hotwords strictly within the auto-learned section."""
+    target = Path(path) if path is not None else default_config_dir() / "hotwords.txt"
+    try:
+        text = target.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    _, auto_lines, _, has_auto = split_hotwords_sections(text, auto_section=auto_section)
+    if not has_auto:
+        return []
+    return parse_hotwords(auto_lines)
+
+
+def cap_asr_hotwords(
+    static_hotwords: Sequence[str],
+    dynamic_hotwords: Sequence[str] = (),
+    *,
+    max_total: int = DEFAULT_MAX_ASR_HOTWORDS,
+) -> list[str]:
+    """Combine static and dynamic hotwords under a hard total cap without starving dynamic terms."""
+    limit = max(0, int(max_total))
+    if limit == 0:
+        return []
+
+    clean_dynamic: list[str] = []
+    dyn_keys: set[str] = set()
+    for raw in dynamic_hotwords:
+        cleaned = sanitize_hotword(str(raw or ""))
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key in dyn_keys:
+            continue
+        dyn_keys.add(key)
+        clean_dynamic.append(cleaned)
+        if len(clean_dynamic) >= limit:
+            break
+
+    non_dyn_budget = max(0, limit - len(clean_dynamic))
+    non_dyn_used = 0
+    merged: list[str] = []
+    seen: set[str] = set()
+
+    for raw in static_hotwords:
+        cleaned = sanitize_hotword(str(raw or ""))
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key in seen:
+            continue
+        if key in dyn_keys:
+            seen.add(key)
+            merged.append(cleaned)
+        elif non_dyn_used < non_dyn_budget:
+            seen.add(key)
+            merged.append(cleaned)
+            non_dyn_used += 1
+
+    for term in clean_dynamic:
+        if len(merged) >= limit:
+            break
+        key = term.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(term)
+
+    return merged
+
+
+def _write_text_atomic(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp_path.write_text(content, encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def is_fast_track_hotword(term: str) -> bool:
+    """Return True if an English/proper/technical term qualifies for 1-correction hotword promotion."""
+    cleaned = sanitize_hotword(term)
+    if not cleaned:
+        return False
+    # Pure or mixed CJK terms stay at the standard 2-correction threshold.
+    if _HAS_CJK_RE.search(cleaned):
+        return False
+    if not cleaned.isascii():
+        return False
+
+    letters = _ASCII_LETTER_RE.findall(cleaned)
+    if not letters:
+        return False
+
+    low = cleaned.casefold()
+    if low in _HIGH_RISK_COMMON_EN_WORDS:
+        return False
+
+    # Multi-word ASCII phrase (e.g. "Claude Code")
+    if " " in cleaned:
+        tokens = [tok for tok in cleaned.split() if tok]
+        if len(cleaned) < 4 or not tokens:
+            return False
+        if all(tok.casefold() in _HIGH_RISK_COMMON_EN_WORDS for tok in tokens):
+            return False
+        return any(
+            (len(tok) >= 4 and tok.casefold() not in _HIGH_RISK_COMMON_EN_WORDS)
+            or any(ch.isupper() or ch.isdigit() for ch in tok)
+            or bool(_TECH_SYMBOL_RE.search(tok))
+            for tok in tokens
+        )
+
+    # Technical symbol terms (e.g. agents.md, built-in, fine-tune, screen_ocr, C++, C#, Qwen3-ASR)
+    if _TECH_SYMBOL_RE.search(cleaned):
+        if len(cleaned) >= 2 and any(ch in "+#" for ch in cleaned):
+            return True
+        if len(cleaned) >= 4 and len(letters) >= 2:
+            return True
+        return False
+
+    if len(letters) < 2:
+        return False
+
+    # CamelCase / PascalCase with internal uppercase or alphanumeric model name (FastAPI, vLLM, Qwen3)
+    if len(cleaned) >= 3 and (
+        any(ch.isupper() for ch in cleaned[1:])
+        or any(ch.isdigit() for ch in cleaned)
+    ):
+        return True
+
+    # ALL-CAPS acronym of length >= 3 (MLX, RAG, MCP, ASR, VAD)
+    if cleaned.isupper() and 3 <= len(cleaned) <= 10:
+        return True
+
+    # Regular English / proper noun / brand word (dify, agentic, Claude, Typeless)
+    if len(cleaned) >= 4:
+        return True
+
+    return False
+
+
+def is_safe_hard_replacement(wrong: str, right: str) -> bool:
+    """Block single-char, short ASCII, numeric, or high-risk common English words from hard replacements."""
+    clean_wrong = sanitize_hotword(wrong)
+    clean_right = sanitize_hotword(right)
+    if not clean_wrong or not clean_right or clean_wrong == clean_right:
+        return False
+    # Never auto-create single-character hard replacements (CJK or ASCII).
+    if len(clean_wrong) <= 1:
+        return False
+    if clean_wrong.isdigit():
+        return False
+
+    if clean_wrong.isascii() and not _HAS_CJK_RE.search(clean_wrong):
+        tokens = clean_wrong.split()
+        if len(tokens) == 1:
+            if len(clean_wrong) <= 3:
+                return False
+            if clean_wrong.casefold() in _HIGH_RISK_COMMON_EN_WORDS:
+                return False
+        elif all(len(t) <= 2 or t.casefold() in _HIGH_RISK_COMMON_EN_WORDS for t in tokens):
+            # Allow multi-word phrases like "built in" -> "built-in" or "agent md" -> "agents.md",
+            # but block pure ultra-short function word pairs like "in to" / "to be".
+            if len(clean_wrong) <= 5:
+                return False
+
+    return True
 
 
 def default_config_dir() -> Path:
@@ -944,21 +1228,33 @@ def has_hotword(term: str, existing: list[str]) -> bool:
 
 
 def add_hotword_to_file(path: Path, term: str, auto_section: str = AUTO_SECTION) -> bool:
-    """清理后把热词追加到热词表末尾；无效或已存在（忽略大小写）则返回 False。"""
+    """清理后把热词追加到热词表的自动学习段落末尾；无效或已存在（忽略大小写）则返回 False。"""
     cleaned = sanitize_hotword(term)
     if not cleaned:
         return False
     path = Path(path)
-    text = path.read_text(encoding="utf-8") if path.exists() else ""
-    if has_hotword(cleaned, parse_hotwords(text.splitlines())):
-        return False
-    if auto_section not in text:
-        prefix = text.rstrip("\n")
-        text = f"{prefix}\n\n{auto_section}\n" if prefix else f"{auto_section}\n"
-    elif text and not text.endswith("\n"):
-        text += "\n"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text + cleaned + "\n", encoding="utf-8")
+    with _HOTWORDS_FILE_LOCK:
+        text = path.read_text(encoding="utf-8") if path.exists() else ""
+        if has_hotword(cleaned, parse_hotwords(text.splitlines())):
+            return False
+        before_lines, auto_lines, after_lines, has_auto = split_hotwords_sections(
+            text, auto_section=auto_section
+        )
+        if not has_auto:
+            prefix = text.rstrip("\n")
+            updated = f"{prefix}\n\n{auto_section}\n{cleaned}\n" if prefix else f"{auto_section}\n{cleaned}\n"
+        else:
+            new_auto = list(auto_lines)
+            if after_lines:
+                # Insert before trailing blank lines separating the next user section.
+                insert_at = len(new_auto)
+                while insert_at > 0 and not new_auto[insert_at - 1].strip():
+                    insert_at -= 1
+                new_auto.insert(insert_at, cleaned)
+            else:
+                new_auto.append(cleaned)
+            updated = "\n".join(before_lines + new_auto + after_lines) + "\n"
+        _write_text_atomic(path, updated)
     return True
 
 
@@ -1087,7 +1383,15 @@ def extract_corrections(pasted: str, edited: str) -> list[tuple[str, str]]:
         wrong = pasted[a[i1][1] : a[i2 - 1][2]].strip()
         right = edited[b[j1][1] : b[j2 - 1][2]].strip()
         if _content(wrong) == _content(right):
-            continue  # 只是标点/空格变化
+            # Preserve intentional technical compound formatting like "built in" -> "built-in" or "node js" -> "Node.js",
+            # while still ignoring ordinary punctuation or whitespace edits.
+            is_tech_compound = (
+                wrong != right
+                and bool(_TECH_CONNECTOR_BETWEEN_ALNUM_RE.search(right))
+                and not _INTERNAL_DIRTY_PUNCT_RE.search(right)
+            )
+            if not is_tech_compound:
+                continue  # 只是标点/空格变化
         out.append((wrong, right))
     return out
 
@@ -1095,8 +1399,33 @@ def extract_corrections(pasted: str, edited: str) -> list[tuple[str, str]]:
 # ---------------------------------------------------------------- 4. 自动学习
 
 
+def _format_timestamp(epoch_sec: float) -> str:
+    return time.strftime(_TIMESTAMP_FORMAT, time.localtime(epoch_sec))
+
+
+def _parse_timestamp(value: object) -> float | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return time.mktime(time.strptime(value.strip(), _TIMESTAMP_FORMAT))
+    except (ValueError, OverflowError):
+        return None
+
+
+def _hotword_appears_in_text(term: str, text: str) -> bool:
+    if not term or not text:
+        return False
+    if _ASCII_LETTER_RE.search(term):
+        prefix = r"(?<![A-Za-z0-9])" if (term[0].isascii() and term[0].isalnum()) else ""
+        suffix = r"(?![A-Za-z0-9])" if (term[-1].isascii() and term[-1].isalnum()) else ""
+        parts = [re.escape(tok) for tok in term.split()]
+        body = r"\s+".join(parts)
+        return re.search(f"{prefix}{body}{suffix}", text, flags=re.IGNORECASE) is not None
+    return term in text
+
+
 class Learner:
-    """记录纠错候选：目标词累计达到 promote_at 次即加入热词，同一 (错, 对) 达到 promote_at 次加入替换规则。"""
+    """记录纠错候选并执行分层转正、未转正软参考输出，以及自动热词命中追踪与 30 天瘦身。"""
 
     def __init__(
         self,
@@ -1104,11 +1433,19 @@ class Learner:
         on_promote_hotword: Callable[[str], bool],
         on_promote_replacement: Callable[[str, str], bool],
         promote_at: int = 2,
+        *,
+        hotwords_file: Path | None = None,
+        auto_section: str = AUTO_SECTION,
+        now_fn: Callable[[], float] | None = None,
     ) -> None:
         self.learned_file = Path(learned_file)
         self.on_promote_hotword = on_promote_hotword
         self.on_promote_replacement = on_promote_replacement
         self.promote_at = promote_at
+        self.hotwords_file = Path(hotwords_file) if hotwords_file is not None else None
+        self.auto_section = auto_section
+        self._now_fn = now_fn or time.time
+        self._lock = threading.Lock()
         self.data = self._load()
 
     def _load(self) -> dict:
@@ -1124,7 +1461,18 @@ class Learner:
         targets = raw.get("targets")
         if not isinstance(targets, dict):
             targets = self._rebuild_targets(candidates)
-        return {"candidates": candidates, "targets": targets}
+        auto_hotwords = raw.get("auto_hotwords")
+        if not isinstance(auto_hotwords, dict):
+            auto_hotwords = {}
+        archived_hotwords = raw.get("archived_hotwords")
+        if not isinstance(archived_hotwords, dict):
+            archived_hotwords = {}
+        return {
+            "candidates": candidates,
+            "targets": targets,
+            "auto_hotwords": auto_hotwords,
+            "archived_hotwords": archived_hotwords,
+        }
 
     @staticmethod
     def _rebuild_targets(candidates: dict) -> dict:
@@ -1153,11 +1501,58 @@ class Learner:
         return targets
 
     def _save(self) -> None:
-        self.learned_file.parent.mkdir(parents=True, exist_ok=True)
-        self.learned_file.write_text(
+        _write_text_atomic(
+            self.learned_file,
             json.dumps(self.data, ensure_ascii=False, indent=2),
-            encoding="utf-8",
         )
+
+    def _touch_auto_hotword_locked(
+        self,
+        term: str,
+        now_str: str,
+        *,
+        increment_hit: bool = False,
+        source: str | None = None,
+    ) -> None:
+        key = term.casefold()
+        auto_map = self.data.setdefault("auto_hotwords", {})
+        entry = auto_map.get(key)
+        if not isinstance(entry, dict):
+            entry = {
+                "term": term,
+                "added_at": now_str,
+                "last_hit_at": now_str,
+                "hits": 0,
+                "source": source or "auto",
+            }
+            auto_map[key] = entry
+        else:
+            entry["term"] = term
+            entry.setdefault("added_at", now_str)
+            entry["last_hit_at"] = now_str
+            if source is not None:
+                entry["source"] = source
+            else:
+                entry.setdefault("source", "auto")
+        if increment_hit:
+            entry["hits"] = int(entry.get("hits", 0)) + 1
+        archived = self.data.get("archived_hotwords")
+        if isinstance(archived, dict):
+            archived.pop(key, None)
+
+    def record_auto_hotword_added(self, term: str, *, source: str = "auto") -> None:
+        """Record or refresh metadata when a hotword is added to the auto-learned section.
+
+        Pass ``source="manual_hotkey"`` for explicit ``Fn+Shift`` user additions so 30-day
+        auto-pruning never deletes words the user manually saved.
+        """
+        cleaned = sanitize_hotword(term)
+        if not cleaned:
+            return
+        with self._lock:
+            now_str = _format_timestamp(self._now_fn())
+            self._touch_auto_hotword_locked(cleaned, now_str, increment_hit=False, source=source)
+            self._save()
 
     def observe(self, wrong: str, right: str) -> bool:
         clean_wrong = sanitize_hotword(wrong)
@@ -1165,43 +1560,67 @@ class Learner:
         if not clean_wrong or not clean_right or clean_wrong == clean_right:
             return False
 
-        now = time.strftime("%Y-%m-%d %H:%M:%S")
-        pair_key = f"{clean_wrong}\t{clean_right}"
-        pair = self.data["candidates"].setdefault(
-            pair_key,
-            {"wrong": clean_wrong, "right": clean_right, "count": 0},
-        )
-        pair["count"] += 1
-        pair["last_seen"] = now
+        with self._lock:
+            now = _format_timestamp(self._now_fn())
+            pair_key = f"{clean_wrong}\t{clean_right}"
+            pair = self.data["candidates"].setdefault(
+                pair_key,
+                {"wrong": clean_wrong, "right": clean_right, "count": 0},
+            )
+            pair["count"] += 1
+            pair["last_seen"] = now
 
-        target_key = clean_right.casefold()
-        target = self.data["targets"].setdefault(
-            target_key,
-            {"term": clean_right, "count": 0, "wrongs": []},
-        )
-        target["term"] = clean_right
-        target["count"] += 1
-        if clean_wrong not in target["wrongs"]:
-            target["wrongs"].append(clean_wrong)
-        target["last_seen"] = now
+            target_key = clean_right.casefold()
+            target = self.data["targets"].setdefault(
+                target_key,
+                {"term": clean_right, "count": 0, "wrongs": []},
+            )
+            target["term"] = clean_right
+            target["count"] += 1
+            if clean_wrong not in target["wrongs"]:
+                target["wrongs"].append(clean_wrong)
+            target["last_seen"] = now
 
-        promoted_hotword = False
-        if target["count"] >= self.promote_at and not target.get("promoted"):
-            target["promoted"] = True
-            promoted_hotword = bool(self.on_promote_hotword(clean_right))
+            hotword_threshold = 1 if is_fast_track_hotword(clean_right) else self.promote_at
+            is_blocked_stopword_hotword = (
+                clean_right.isascii()
+                and not _HAS_CJK_RE.search(clean_right)
+                and clean_right.casefold() in _EN_STOPWORDS_BLOCK_HOTWORD
+            )
+            promoted_hotword = False
+            if target_key in self.data.get("auto_hotwords", {}):
+                self._touch_auto_hotword_locked(clean_right, now, increment_hit=False)
+            if (
+                not is_blocked_stopword_hotword
+                and target["count"] >= hotword_threshold
+                and not target.get("promoted")
+            ):
+                target["promoted"] = True
+                promoted_hotword = bool(self.on_promote_hotword(clean_right))
+                if promoted_hotword:
+                    self._touch_auto_hotword_locked(clean_right, now, increment_hit=False, source="auto")
 
-        promoted_replacement = False
-        if pair["count"] >= self.promote_at and not pair.get("promoted"):
-            pair["promoted"] = True
-            promoted_replacement = bool(self.on_promote_replacement(clean_wrong, clean_right))
+            promoted_replacement = False
+            replacement_blocked = False
+            if pair["count"] >= self.promote_at and not pair.get("promoted"):
+                if is_safe_hard_replacement(clean_wrong, clean_right):
+                    pair["promoted"] = True
+                    pair.pop("replacement_blocked", None)
+                    promoted_replacement = bool(self.on_promote_replacement(clean_wrong, clean_right))
+                else:
+                    pair["replacement_blocked"] = True
+                    replacement_blocked = True
 
-        self._save()
+            self._save()
+
         promoted = promoted_hotword or promoted_replacement
         status_parts = []
         if promoted_hotword:
-            status_parts.append("热词已转正")
+            status_parts.append("热词已转正（英文/专有词 1 次直通）" if hotword_threshold == 1 else "热词已转正")
         if promoted_replacement:
             status_parts.append("替换规则已转正")
+        if replacement_blocked:
+            status_parts.append("高风险短词已拦截硬替换（保留云端软参考）")
         suffix = f"→ {'、'.join(status_parts)}" if status_parts else ""
         log.info(
             "纠错候选 %s => %s（组合第 %d 次，目标词第 %d 次）%s",
@@ -1212,3 +1631,209 @@ class Learner:
             suffix,
         )
         return promoted
+
+    def get_soft_correction_hints(
+        self,
+        *,
+        max_items: int = DEFAULT_SOFT_HINT_MAX_ITEMS,
+        max_age_days: int = DEFAULT_SOFT_HINT_MAX_AGE_DAYS,
+    ) -> list[tuple[str, str]]:
+        """Return recent unpromoted (wrong, right) candidates as read-only cloud LLM soft hints."""
+        limit = max(0, int(max_items))
+        if limit == 0:
+            return []
+        now_ts = float(self._now_fn())
+        cutoff_ts = now_ts - max(0.0, float(max_age_days)) * _SECONDS_PER_DAY
+
+        with self._lock:
+            candidates = list(self.data.get("candidates", {}).values())
+
+        ranked: list[tuple[float, int, str, str]] = []
+        for entry in candidates:
+            if not isinstance(entry, dict) or entry.get("promoted"):
+                continue
+            wrong = sanitize_hotword(str(entry.get("wrong", "")))
+            right = sanitize_hotword(str(entry.get("right", "")))
+            if not wrong or not right or wrong == right:
+                continue
+            ts = _parse_timestamp(entry.get("last_seen"))
+            if ts is not None and max_age_days > 0 and ts < cutoff_ts:
+                continue
+            count = int(entry.get("count", 0))
+            if count <= 0:
+                continue
+            ranked.append((ts if ts is not None else 0.0, count, wrong, right))
+
+        ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        hints: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for _, _, wrong, right in ranked:
+            key = (wrong.casefold(), right.casefold())
+            if key in seen:
+                continue
+            seen.add(key)
+            hints.append((wrong, right))
+            if len(hints) >= limit:
+                break
+        return hints
+
+    def record_hotword_hits(
+        self,
+        text: str,
+        *,
+        hotwords_file: Path | None = None,
+    ) -> list[str]:
+        """Update last-hit timestamps ONLY for hotwords in the auto-learned section that appear in ``text``."""
+        target_file = Path(hotwords_file) if hotwords_file is not None else self.hotwords_file
+        if target_file is None or not target_file.exists():
+            return []
+        auto_terms = load_auto_hotwords_file(target_file, auto_section=self.auto_section)
+        if not auto_terms:
+            return []
+
+        now_str = _format_timestamp(self._now_fn())
+        matched: list[str] = []
+        dirty = False
+
+        with self._lock:
+            auto_map = self.data.setdefault("auto_hotwords", {})
+            for term in auto_terms:
+                key = term.casefold()
+                if key not in auto_map:
+                    # Grace window for pre-existing auto hotwords created before hit tracking existed.
+                    auto_map[key] = {
+                        "term": term,
+                        "added_at": now_str,
+                        "last_hit_at": now_str,
+                        "hits": 0,
+                    }
+                    dirty = True
+                if text and _hotword_appears_in_text(term, text):
+                    self._touch_auto_hotword_locked(term, now_str, increment_hit=True)
+                    matched.append(term)
+                    dirty = True
+            if dirty:
+                self._save()
+
+        return matched
+
+    def prune_stale_auto_hotwords(
+        self,
+        *,
+        hotwords_file: Path | None = None,
+        max_idle_days: int = DEFAULT_AUTO_HOTWORD_IDLE_DAYS,
+    ) -> list[str]:
+        """Prune stale (>max_idle_days unhit) and dirty/duplicate auto-learned hotwords.
+
+        Manual sections outside ``auto_section`` and explicit ``Fn+Shift`` user additions
+        (``source="manual_hotkey"``) are preserved untouched.
+        """
+        target_file = Path(hotwords_file) if hotwords_file is not None else self.hotwords_file
+        if target_file is None or not target_file.exists():
+            return []
+
+        now_ts = float(self._now_fn())
+        now_str = _format_timestamp(now_ts)
+        idle_limit_sec = max(0.0, float(max_idle_days)) * _SECONDS_PER_DAY
+        pruned_terms: list[str] = []
+
+        with _HOTWORDS_FILE_LOCK, self._lock:
+            try:
+                raw_text = target_file.read_text(encoding="utf-8")
+            except OSError:
+                return []
+
+            before_lines, auto_lines, after_lines, has_auto = split_hotwords_sections(
+                raw_text, auto_section=self.auto_section
+            )
+            if not has_auto:
+                return []
+
+            manual_terms = parse_hotwords(before_lines + after_lines)
+            manual_keys = {t.casefold() for t in manual_terms}
+
+            kept_auto_lines: list[str] = []
+            seen_auto_keys: set[str] = set()
+            data_dirty = False
+
+            auto_map = self.data.setdefault("auto_hotwords", {})
+            archived_map = self.data.setdefault("archived_hotwords", {})
+            targets_map = self.data.setdefault("targets", {})
+
+            for line in auto_lines:
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    kept_auto_lines.append(line)
+                    continue
+
+                cleaned = sanitize_hotword(stripped)
+                if not cleaned:
+                    # Drop dirty non-comment line inside auto section.
+                    continue
+
+                key = cleaned.casefold()
+                if key in manual_keys or key in seen_auto_keys:
+                    # Duplicate of a manual hotword or earlier auto hotword; never touch manual section.
+                    continue
+
+                meta = auto_map.get(key)
+                if not isinstance(meta, dict):
+                    # First time seeing a pre-existing auto-section word: grant a full grace window.
+                    auto_map[key] = {
+                        "term": cleaned,
+                        "added_at": now_str,
+                        "last_hit_at": now_str,
+                        "hits": 0,
+                        "source": "auto",
+                    }
+                    data_dirty = True
+                    seen_auto_keys.add(key)
+                    kept_auto_lines.append(cleaned)
+                    continue
+
+                # Explicit Fn+Shift user additions are never auto-pruned.
+                if meta.get("source") == "manual_hotkey":
+                    seen_auto_keys.add(key)
+                    kept_auto_lines.append(cleaned)
+                    continue
+
+                last_hit_ts = _parse_timestamp(meta.get("last_hit_at")) or _parse_timestamp(meta.get("added_at"))
+                if last_hit_ts is None:
+                    meta["last_hit_at"] = now_str
+                    data_dirty = True
+                    seen_auto_keys.add(key)
+                    kept_auto_lines.append(cleaned)
+                    continue
+
+                if now_ts - last_hit_ts > idle_limit_sec:
+                    pruned_terms.append(cleaned)
+                    archived_entry = dict(meta)
+                    archived_entry["term"] = cleaned
+                    archived_entry["archived_at"] = now_str
+                    archived_map[key] = archived_entry
+                    auto_map.pop(key, None)
+                    target_entry = targets_map.get(key)
+                    if isinstance(target_entry, dict):
+                        target_entry["promoted"] = False
+                        target_entry["count"] = 0
+                    data_dirty = True
+                    continue
+
+                seen_auto_keys.add(key)
+                kept_auto_lines.append(cleaned)
+
+            trailing_nl = "\n" if raw_text.endswith("\n") else ""
+            updated_text = "\n".join(before_lines + kept_auto_lines + after_lines) + trailing_nl
+            if updated_text != raw_text:
+                _write_text_atomic(target_file, updated_text)
+            if data_dirty:
+                self._save()
+
+        if pruned_terms:
+            log.info(
+                "自动热词瘦身：清理 %d 个超过 %d 天未命中的自动学习热词：%s",
+                len(pruned_terms),
+                max_idle_days,
+                "、".join(pruned_terms),
+            )
+        return pruned_terms

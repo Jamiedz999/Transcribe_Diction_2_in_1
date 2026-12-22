@@ -1,16 +1,14 @@
-# 热词表：每行一个词，用来帮助识别人名、产品名、专业术语。
+# 热词表：每行一个词，用来帮助识别人名、冷门产品名、专业术语。
 # 以 # 开头的行会被忽略。保存后下一次识别立即生效。
-# 建议总量控制在 200 个以内：词越多，每次识别越慢，也越容易被模型"硬塞"进结果。
+# 原则：只放模型容易听错的专有词，不要堆砌 AI/iPhone/MacBook 等大众常见词；
+# 送入本地 ASR 的热词总量受安全上限保护（默认 80 个），减少热词复读风险。
+# 下方「自动学习」段落中超过 30 天未命中的条目会自动瘦身，你手写的热词段落绝不会被改动。
 
 # ===== 我的常用词（自己补充）=====
 
-# ===== AI / 科技（中英混说常用）=====
-AI
+# ===== AI / 科技（易错专有词示例）=====
 AGI
 LLM
-GPT
-ChatGPT
-OpenAI
 Claude
 Claude Code
 Anthropic
@@ -20,31 +18,14 @@ Qwen
 Llama
 Copilot
 Cursor
-Agent
-AI Agent
 MCP
 RAG
 prompt
 token
 fine-tune
 embedding
-API
-SDK
-GitHub
 pull request
-commit
-repo
-bug
-deploy
 roadmap
-KPI
-OKR
-PRD
-demo
-deadline
 Slack
 Notion
 Figma
-iPhone
-MacBook
-Apple Silicon

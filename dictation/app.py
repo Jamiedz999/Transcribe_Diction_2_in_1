@@ -96,6 +96,14 @@ try:
 except ImportError:
     import vad_guard as _vad_guard
 try:
+    import dictation.recent_memory as _recent_memory
+except ImportError:
+    import recent_memory as _recent_memory
+try:
+    import dictation.edit_tracker as _edit_tracker
+except ImportError:
+    import edit_tracker as _edit_tracker
+try:
     import core.asr_server as _asr_server
 except ImportError:
     import asr_server as _asr_server
@@ -108,10 +116,13 @@ except ImportError:
         _vad_transcribe = None
 
 AUTO_SECTION = _textproc.AUTO_SECTION
+DEFAULT_AUTO_HOTWORD_IDLE_DAYS = _textproc.DEFAULT_AUTO_HOTWORD_IDLE_DAYS
+DEFAULT_MAX_ASR_HOTWORDS = _textproc.DEFAULT_MAX_ASR_HOTWORDS
 DEFAULT_QWEN_MODEL = _textproc.DEFAULT_QWEN_MODEL
 Learner = _textproc.Learner
 add_hotword_to_file = _textproc.add_hotword_to_file
 add_replacement_to_file = _textproc.add_replacement_to_file
+cap_asr_hotwords = _textproc.cap_asr_hotwords
 default_config_dir = _textproc.default_config_dir
 extract_corrections = _textproc.extract_corrections
 load_hotwords_file = _textproc.load_hotwords_file
@@ -161,6 +172,14 @@ DictationVadGuard = _vad_guard.DictationVadGuard
 INTERCEPT_SKIP_REASONS = _vad_guard.INTERCEPT_SKIP_REASONS
 NO_SPEECH_HUD_HINT = _vad_guard.NO_SPEECH_HUD_HINT
 
+MemoryContext = _recent_memory.MemoryContext
+RecentConversationMemory = _recent_memory.RecentConversationMemory
+is_sensitive_memory_context = _recent_memory.is_sensitive_memory_context
+
+DEFAULT_LEARN_CHECK_DELAYS = _edit_tracker.DEFAULT_LEARN_CHECK_DELAYS
+PasteCheckStatus = _edit_tracker.PasteCheckStatus
+PasteEditTracker = _edit_tracker.PasteEditTracker
+
 ASRJobCoordinator = _asr_server.ASRJobCoordinator
 DEFAULT_SERVER_PORT = _asr_server.DEFAULT_SERVER_PORT
 LocalASRServer = _asr_server.LocalASRServer
@@ -185,8 +204,10 @@ MIN_RECORD_SEC = 0.3
 MAX_RECORD_SEC = 600  # 忘记停止时 10 分钟自动结束
 CLIPBOARD_RESTORE_DELAY = 1.0
 IDLE_UNLOAD_SEC = 30 * 60  # 闲置多久释放模型
-LEARN_CHECK_DELAY = 120  # 粘贴后多久读回输入框（或下一次按 Fn 时，取先到者）
-PROMOTE_AT = 2  # 同一目标词或纠错组合出现几次后转正
+LEARN_CHECK_DELAYS = DEFAULT_LEARN_CHECK_DELAYS  # 粘贴后多时间点轻扫（3s / 10s / 30s / 120s）与下次按 Fn
+LEARN_CHECK_DELAY = int(LEARN_CHECK_DELAYS[-1])
+AUTO_HOTWORD_PRUNE_INTERVAL_SEC = 24 * 3600  # 自动学习热词每日定期瘦身检查
+PROMOTE_AT = 2  # 普通中文词与硬替换规则转正门槛（英文/专有词热词 1 次直通）
 MAX_MANUAL_HOTWORD_LEN = 30
 READY_STATUS = "就绪（Fn 录音，选中词后 Fn+Shift 加热词）"
 SERVER_ENABLED = os.environ.get("QWEN_ASR_SERVER_DISABLE", "").strip().lower() not in {"1", "true", "yes"}
@@ -531,6 +552,8 @@ class _ASRJob:
     sr: int
     app_name: str
     llm_enabled: bool
+    bundle_id: str = ""
+    is_secure: bool = False
     streaming_session: StreamingDictationSession | None = None
     streaming_tail_16k: object = None
     cursor_context: CursorContext | None = None
@@ -545,7 +568,11 @@ class Dictation:
             on_promote_hotword=add_hotword,
             on_promote_replacement=add_replacement,
             promote_at=PROMOTE_AT,
+            hotwords_file=HOTWORDS_FILE,
         )
+        self.recent_memory = RecentConversationMemory()
+        self.edit_tracker = PasteEditTracker()
+        self._last_auto_hotword_prune = 0.0
         self.coordinator = ASRJobCoordinator(
             load_model=self._load_model,
             unload_model=self._unload_model,
@@ -570,8 +597,7 @@ class Dictation:
         self.starting = False  # 录音引擎启动中（回声消除需要约 0.8 秒）
         self.cancel_start = False
         self.rec_id = 0
-        self.edit_record: dict | None = None
-        self.edit_seq = 0
+        self._start_bundle_id = ""
         self._cursor_context: CursorContext | None = None
         self._screen_ocr_job: ScreenOcrJob | None = None
         self._screen_ocr_perm_hint_shown = False  # 仅在 AppKit 主线程读写
@@ -582,6 +608,7 @@ class Dictation:
         self.fn_combo = False
         self.tap = None
         self.status_menu_item = None
+        self._prune_auto_hotwords_safely(force=True)
 
     @property
     def ready(self) -> bool:
@@ -595,7 +622,7 @@ class Dictation:
         if self.recording:
             self.stop_recording()
         else:
-            self._check_safely()
+            self._check_safely(final=True)
             self.start_recording()
 
     def start_recording(self) -> None:
@@ -644,6 +671,7 @@ class Dictation:
         rid = self.rec_id
         self.hud.show("rec", "录音中")
         log.info("开始录音（%s）sr=%s", rec.name, rec.sr)
+        self._start_bundle_id = frontmost_bundle_id()
         self._cursor_context = None
         self._screen_ocr_job = None
         llm_enabled = bool(self.settings.get("llm_polish"))
@@ -660,7 +688,7 @@ class Dictation:
         streaming_enabled = bool(self.settings.get("streaming_dictation", False))
         if should_start_streaming(streaming_enabled, rec):
             static_hotwords = load_hotwords_file(HOTWORDS_FILE)
-            hotwords_ctx = " ".join(static_hotwords)
+            hotwords_ctx = " ".join(cap_asr_hotwords(static_hotwords, max_total=DEFAULT_MAX_ASR_HOTWORDS))
             ocr_job = self._screen_ocr_job
             context_provider = None
             if ocr_job is not None:
@@ -672,7 +700,13 @@ class Dictation:
                     res = _job.peek()
                     if res is None or not res.dynamic_hotwords:
                         return _base_ctx
-                    return " ".join(merge_static_and_dynamic_hotwords(_base, res.dynamic_hotwords))
+                    return " ".join(
+                        merge_static_and_dynamic_hotwords(
+                            _base,
+                            res.dynamic_hotwords,
+                            max_total=DEFAULT_MAX_ASR_HOTWORDS,
+                        )
+                    )
 
                 context_provider = _stream_context_provider
             with self._stream_runtime_lock:
@@ -776,6 +810,7 @@ class Dictation:
         self.recording = False
         rec, self.recorder = self.recorder, None
         session, self.stream_session = self.stream_session, None
+        start_bundle_id, self._start_bundle_id = self._start_bundle_id, ""
         captured_ctx, self._cursor_context = self._cursor_context, None
         screen_ocr_job, self._screen_ocr_job = self._screen_ocr_job, None
         tail_audio = np.zeros(0, dtype=np.float32)
@@ -805,14 +840,18 @@ class Dictation:
             return
         tail_16k = session.prepare_finalize(tail_audio, tail_sr) if session is not None else None
         self.pending += 1
+        bundle_id = frontmost_bundle_id()
         app_name = frontmost_app_name()
+        # 若录音期间切换了前台应用，放弃开始录音时采集的旧窗口上下文，避免 bundle_id 与 window_title 错配。
+        if start_bundle_id and bundle_id and bundle_id != start_bundle_id:
+            captured_ctx = None
         llm_enabled = bool(self.settings.get("llm_polish"))
         cursor_ctx: CursorContext | None = None
         if llm_enabled or screen_ocr_job is not None:
             ax_enable_for_frontmost_app()
             secure_on_stop = is_secure_focused_element()
         else:
-            secure_on_stop = False
+            secure_on_stop = is_secure_event_input_enabled()
         if secure_on_stop:
             if screen_ocr_job is not None:
                 log.info("结束录音时焦点为密码框/安全输入框，放弃本次看屏上下文")
@@ -829,15 +868,22 @@ class Dictation:
                 screen_ocr_job = None
         elif captured_ctx is not None and captured_ctx.is_secure_field:
             screen_ocr_job = None
-        if screen_ocr_job is not None and is_sensitive_screen_target(bundle_id=frontmost_bundle_id()):
+        if screen_ocr_job is not None and is_sensitive_screen_target(bundle_id=bundle_id):
             log.info("结束录音时前台为敏感应用，放弃本次看屏上下文")
             screen_ocr_job = None
+        is_secure_job = bool(
+            secure_on_stop
+            or (cursor_ctx is not None and cursor_ctx.is_secure_field)
+            or (captured_ctx is not None and captured_ctx.is_secure_field)
+        )
         self.hud.show("busy", "识别中…" if self.ready else "加载模型并识别…")
         job = _ASRJob(
             audio=audio,
             sr=sr,
             app_name=app_name,
             llm_enabled=llm_enabled,
+            bundle_id=bundle_id,
+            is_secure=is_secure_job,
             streaming_session=session,
             streaming_tail_16k=tail_16k,
             cursor_context=cursor_ctx,
@@ -853,6 +899,7 @@ class Dictation:
             pre_polish = ""
             empty_hint = "没有识别到内容"
             screen_ocr_no_perm = False
+            resolved_window_title = ""
             try:
                 outcome = done_fut.result()
                 if outcome is not None:
@@ -860,16 +907,29 @@ class Dictation:
                     pre_polish = outcome.cleaned_text or outcome.raw_text
                     if not text and getattr(outcome, "skipped_reason", None) in INTERCEPT_SKIP_REASONS:
                         empty_hint = NO_SPEECH_HUD_HINT
-                if (
-                    _job.screen_ocr_job is not None
-                    and not (_job.cursor_context is not None and _job.cursor_context.is_secure_field)
-                ):
+                peeked = None
+                job_secure = self._is_job_secure(_job)
+                if _job.screen_ocr_job is not None and not job_secure:
                     peeked = _job.screen_ocr_job.peek()
                     screen_ocr_no_perm = bool(peeked is not None and peeked.skipped_reason == "no_permission")
+                resolved_window_title = self._resolve_job_window_title(_job, peeked)
             except Exception:  # noqa: BLE001
                 log.exception("识别失败")
                 empty_hint = "识别失败"
-            AppHelper.callAfter(self.on_result, text, pre_polish, empty_hint, screen_ocr_no_perm)
+            memory_ctx = MemoryContext(
+                bundle_id=_job.bundle_id,
+                app_name=_job.app_name,
+                window_title=resolved_window_title,
+                is_secure=self._is_job_secure(_job),
+            )
+            AppHelper.callAfter(
+                self.on_result,
+                text,
+                pre_polish,
+                empty_hint,
+                screen_ocr_no_perm,
+                memory_ctx,
+            )
 
         fut.add_done_callback(_on_done)
 
@@ -916,22 +976,45 @@ class Dictation:
         log.info("闲置 %d 分钟，已释放模型", IDLE_UNLOAD_SEC // 60)
         AppHelper.callAfter(self.set_status, "空闲，模型已释放（按 Fn 自动加载）")
 
+    @staticmethod
+    def _is_job_secure(job: _ASRJob) -> bool:
+        return bool(
+            job.is_secure
+            or (job.cursor_context is not None and job.cursor_context.is_secure_field)
+        )
+
+    @classmethod
+    def _resolve_job_window_title(cls, job: _ASRJob, screen_res: object | None = None) -> str:
+        if cls._is_job_secure(job):
+            return ""
+        if job.cursor_context is not None and job.cursor_context.window_title:
+            return job.cursor_context.window_title
+        if screen_res is not None:
+            screen_title = getattr(screen_res, "window_title", "")
+            if isinstance(screen_title, str) and screen_title:
+                return screen_title
+        return ""
+
     def _run_dictation_job(self, model_obj, job: _ASRJob) -> _postprocess.PostprocessResult:
         from mlx_qwen3_asr import transcribe
 
         static_hotwords = load_hotwords_file(HOTWORDS_FILE)
+        is_secure_job = self._is_job_secure(job)
         screen_res = None
-        if job.screen_ocr_job is not None:
-            is_secure_job = bool(job.cursor_context is not None and job.cursor_context.is_secure_field)
-            if not is_secure_job:
-                try:
-                    screen_res = job.screen_ocr_job.collect(timeout_sec=DEFAULT_OCR_COLLECT_WAIT_SEC)
-                except Exception:  # noqa: BLE001
-                    log.exception("获取看屏取词结果失败，已忽略")
-                    screen_res = None
+        if job.screen_ocr_job is not None and not is_secure_job:
+            try:
+                screen_res = job.screen_ocr_job.collect(timeout_sec=DEFAULT_OCR_COLLECT_WAIT_SEC)
+            except Exception:  # noqa: BLE001
+                log.exception("获取看屏取词结果失败，已忽略")
+                screen_res = None
         dynamic_hotwords = screen_res.dynamic_hotwords if screen_res is not None else ()
-        hotwords_list = merge_static_and_dynamic_hotwords(static_hotwords, dynamic_hotwords)
-        context_str = " ".join(hotwords_list)
+        asr_hotwords_list = merge_static_and_dynamic_hotwords(
+            static_hotwords,
+            dynamic_hotwords,
+            max_total=DEFAULT_MAX_ASR_HOTWORDS,
+        )
+        llm_hotwords_list = merge_static_and_dynamic_hotwords(static_hotwords, dynamic_hotwords)
+        context_str = " ".join(asr_hotwords_list)
         screen_text = screen_res.screen_text if (screen_res is not None and screen_res.screen_text) else None
 
         prepared_16k = _audio_prep.prepare_batch_audio(job.audio, job.sr, normalize_loudness=False)
@@ -947,7 +1030,7 @@ class Dictation:
             prepared_16k.audio,
             prepared_16k.sample_rate,
             batch_transcribe=_batch_transcribe,
-            hotwords=hotwords_list,
+            hotwords=asr_hotwords_list,
             context_str=context_str,
             streaming_session=job.streaming_session,
             streaming_tail_16k=job.streaming_tail_16k,
@@ -962,13 +1045,40 @@ class Dictation:
                 skipped_reason=guarded.intercept_reason or "no_speech",
             )
 
+        eff_window_title = self._resolve_job_window_title(job, screen_res)
+        secure_input_now = is_secure_event_input_enabled()
+
+        recent_history: list[str] = []
+        recent_memory = getattr(self, "recent_memory", None)
+        if job.llm_enabled and not is_secure_job and not secure_input_now and recent_memory is not None:
+            recent_history = recent_memory.get_recent(
+                bundle_id=job.bundle_id,
+                app_name=job.app_name,
+                window_title=eff_window_title,
+                is_secure_field=is_secure_job,
+                is_secure_input=secure_input_now,
+            )
+
+        correction_hints: list[tuple[str, str]] = []
+        learner = getattr(self, "learner", None)
+        if job.llm_enabled and not is_secure_job and not secure_input_now and learner is not None:
+            try:
+                correction_hints = learner.get_soft_correction_hints()
+            except Exception:  # noqa: BLE001
+                log.exception("读取未转正纠错软参考失败，已忽略")
+
         outcome = postprocess_utterance(
             guarded.raw_text,
-            hotwords=hotwords_list,
+            hotwords=llm_hotwords_list,
             replacements=load_replacements(),
+            correction_hints=correction_hints,
+            recent_history=recent_history,
             llm_enabled=job.llm_enabled,
             app_name=job.app_name,
+            bundle_id=job.bundle_id,
+            window_title=eff_window_title or None,
             cursor_context=job.cursor_context,
+            is_secure_input=secure_input_now,
             screen_text=screen_text,
             logger=log,
         )
@@ -1119,6 +1229,25 @@ class Dictation:
             close_dictation_llm_client()
         except Exception:  # noqa: BLE001
             log.exception("关闭大模型校对连接出错")
+        recent_memory = getattr(self, "recent_memory", None)
+        if recent_memory is not None:
+            recent_memory.clear()
+        edit_tracker = getattr(self, "edit_tracker", None)
+        if edit_tracker is not None:
+            edit_tracker.clear()
+
+    def _prune_auto_hotwords_safely(self, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and (now - self._last_auto_hotword_prune) < AUTO_HOTWORD_PRUNE_INTERVAL_SEC:
+            return
+        self._last_auto_hotword_prune = now
+        try:
+            self.learner.prune_stale_auto_hotwords(
+                hotwords_file=HOTWORDS_FILE,
+                max_idle_days=DEFAULT_AUTO_HOTWORD_IDLE_DAYS,
+            )
+        except Exception:  # noqa: BLE001
+            log.exception("自动学习热词定期瘦身失败（不影响使用）")
 
     def mark_screen_ocr_perm_hint_shown(self) -> None:
         """在主线程标记本轮运行已提示过「屏幕录制」权限引导。"""
@@ -1130,6 +1259,7 @@ class Dictation:
         raw_before_polish: str = "",
         empty_hint: str = "没有识别到内容",
         screen_ocr_no_permission: bool = False,
+        memory_ctx: MemoryContext | None = None,
     ) -> None:
         self.pending -= 1
         if not self.recording and self.pending == 0:
@@ -1150,6 +1280,46 @@ class Dictation:
             copy_fn=copy_text,
             logger=log,
         )
+        # 短期对话记忆（纯内存）与自动学习热词命中统计：严格遵守密码框/安全输入/敏感应用隐私边界
+        ctx = memory_ctx if memory_ctx is not None else MemoryContext(
+            bundle_id=frontmost_bundle_id(),
+            app_name=frontmost_app_name(),
+            window_title="",
+            is_secure=False,
+        )
+        secure_now = bool(ctx.is_secure) or is_secure_event_input_enabled() or is_secure_focused_element()
+        is_sensitive_now = is_sensitive_memory_context(
+            bundle_id=ctx.bundle_id,
+            app_name=ctx.app_name,
+            window_title=ctx.window_title,
+            is_secure_field=secure_now,
+            is_secure_input=secure_now,
+        )
+        if not is_sensitive_now:
+            try:
+                recent_memory = getattr(self, "recent_memory", None)
+                if recent_memory is not None:
+                    recent_memory.record(
+                        text,
+                        bundle_id=ctx.bundle_id,
+                        app_name=ctx.app_name,
+                        window_title=ctx.window_title,
+                        is_secure_field=secure_now,
+                        is_secure_input=secure_now,
+                    )
+            except Exception:  # noqa: BLE001
+                log.exception("写入短期对话记忆失败（不影响使用）")
+            try:
+                hit_sample = (
+                    f"{raw_before_polish}\n{text}"
+                    if raw_before_polish and raw_before_polish != text
+                    else text
+                )
+                self.learner.record_hotword_hits(hit_sample, hotwords_file=HOTWORDS_FILE)
+                self._prune_auto_hotwords_safely(force=False)
+            except Exception:  # noqa: BLE001
+                log.exception("更新自动热词命中记录失败（不影响使用）")
+
         if delivery.method != "pasted":
             if not self.recording and delivery.flash_text:
                 self.hud.flash(delivery.flash_text, delivery.flash_seconds, mode=delivery.flash_mode)
@@ -1173,7 +1343,7 @@ class Dictation:
             log.exception("记录粘贴位置失败（不影响使用）")
 
     def track_paste(self, text: str) -> None:
-        self.edit_record = None
+        self.edit_tracker.clear()
         bundle = frontmost_bundle_id()
         if bundle in NO_LEARN_APPS:
             return
@@ -1194,49 +1364,46 @@ class Dictation:
         if after is None or len(after) > 200_000:
             log.info("%s 的输入框不支持读取内容，本次不参与自动学习", bundle)
             return
-        idx = after.rfind(text)
-        if idx < 0:
+        seq = self.edit_tracker.start(el, text, after, bundle_id=bundle)
+        if seq is None:
             log.info("%s 读回的内容里找不到刚粘贴的文字，本次不参与自动学习", bundle)
             return
-        self.edit_seq += 1
-        seq = self.edit_seq
-        self.edit_record = {
-            "id": seq,
-            "el": el,
-            "prefix": after[:idx],
-            "suffix": after[idx + len(text) :],
-            "pasted": text,
-        }
-        AppHelper.callLater(LEARN_CHECK_DELAY, lambda: self._check_safely(seq))
+        last_idx = len(LEARN_CHECK_DELAYS) - 1
+        for idx, delay in enumerate(LEARN_CHECK_DELAYS):
+            is_final = idx == last_idx
+            AppHelper.callLater(
+                delay,
+                lambda _seq=seq, _final=is_final: self._check_safely(_seq, final=_final),
+            )
 
-    def _check_safely(self, only_id: int | None = None) -> None:
+    def _check_safely(self, only_id: int | None = None, *, final: bool = False) -> None:
         try:
-            self.check_pending_edit(only_id)
+            self.check_pending_edit(only_id, final=final)
         except Exception:  # noqa: BLE001
             log.exception("检查修改失败（不影响使用）")
 
-    def check_pending_edit(self, only_id: int | None = None) -> None:
-        rec = self.edit_record
-        if rec is None or (only_id is not None and rec["id"] != only_id):
-            return
-        self.edit_record = None
-        if is_secure_focused_element(rec["el"]):
+    def check_pending_edit(self, only_id: int | None = None, *, final: bool = False) -> None:
+        res = self.edit_tracker.check(
+            only_id,
+            is_secure=lambda el: is_secure_focused_element(el),
+            read_text=lambda el: ax_text(el),
+            extract_fn=extract_corrections,
+            final=final,
+        )
+        if res.status == PasteCheckStatus.SECURE_SKIPPED:
             log.info("输入框当前处于安全输入状态，跳过自动学习回读")
             return
-        now = ax_text(rec["el"])
-        if now is None:
-            return
-        p, s = rec["prefix"], rec["suffix"]
-        if not (now.startswith(p) and now.endswith(s) and len(now) >= len(p) + len(s)):
+        if res.status == PasteCheckStatus.OUTSIDE_CHANGED:
             log.info("输入框里粘贴区域以外的内容也变了，跳过本次学习")
             return
-        edited = now[len(p) : len(now) - len(s)]
-        if edited == rec["pasted"]:
+        if res.status == PasteCheckStatus.CLEARED:
+            log.info("输入框内容已清空（可能已发送），结束本次自动学习追踪")
             return
-        corrections = extract_corrections(rec["pasted"], edited)
-        log.info("检测到修改：%r → %r；纠错候选：%s", rec["pasted"], edited, corrections or "无")
+        if res.status != PasteCheckStatus.CAPTURED:
+            return
+        log.info("检测到修改：%r → %r；纠错候选：%s", res.pasted, res.edited, list(res.corrections))
         learned: list[str] = []
-        for wrong, right in corrections:
+        for wrong, right in res.corrections:
             if self.learner.observe(wrong, right):
                 term = sanitize_hotword(right)
                 if term and term not in learned:
@@ -1269,6 +1436,10 @@ class Dictation:
             self.hud.flash(f"请先选中一个词（{MAX_MANUAL_HOTWORD_LEN} 字以内）", 2.2)
             return
         if add_hotword(term):
+            try:
+                self.learner.record_auto_hotword_added(term, source="manual_hotkey")
+            except Exception:  # noqa: BLE001
+                log.exception("记录手动加入自动区热词时间失败")
             self.hud.flash(f"已加入热词：{term}", 2.0, mode="ok")
         else:
             self.hud.flash(f"热词已存在：{term}", 2.0)

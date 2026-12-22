@@ -10,13 +10,20 @@ from unittest import mock
 
 from core.textproc import (
     AUTO_SECTION,
+    DEFAULT_AUTO_HOTWORD_IDLE_DAYS,
+    DEFAULT_MAX_ASR_HOTWORDS,
     DEFAULT_QWEN_MODEL,
     Learner,
     add_hotword_to_file,
     add_replacement_to_file,
+    cap_asr_hotwords,
     clean_fillers,
     default_config_dir,
+    extract_corrections,
     format_hotwords,
+    is_fast_track_hotword,
+    is_safe_hard_replacement,
+    load_auto_hotwords_file,
     load_hotwords_file,
     load_replacements_file,
     merge_hotwords,
@@ -82,6 +89,8 @@ class TestHotwordSanitization(unittest.TestCase):
             ("(PyTorch);", "PyTorch"),
             ("Node.js.", "Node.js"),
             ("C++.", "C++"),
+            ("C#.", "C#"),
+            ("cursor？", "cursor"),
             ("O'Reilly!", "O'Reilly"),
             ("Claude。\n", "Claude"),
             ("#标题", "标题"),
@@ -90,8 +99,8 @@ class TestHotwordSanitization(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertEqual(sanitize_hotword(raw), expected)
 
-    def test_sanitize_hotword_rejects_empty_punct_only_and_multiline(self) -> None:
-        for raw in ("", "   ", "，。！？", "...?!", "foo\nbar", "a\rb"):
+    def test_sanitize_hotword_rejects_empty_punct_only_dirty_internal_and_multiline(self) -> None:
+        for raw in ("", "   ", "，。！？", "...?!", "12345", "cursor？你在吗", "foo, bar", "foo\nbar", "a\rb"):
             with self.subTest(raw=raw):
                 self.assertEqual(sanitize_hotword(raw), "")
 
@@ -114,10 +123,11 @@ class TestHotwordSanitization(unittest.TestCase):
     def test_add_hotword_deduplicates_against_unsanitized_existing_entry(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "hotwords.txt"
-            path.write_text("Qwen，\n", encoding="utf-8")
+            path.write_text("Qwen，\ncursor？\nCURSOR\n", encoding="utf-8")
 
             self.assertFalse(add_hotword_to_file(path, "qwen"))
-            self.assertEqual(parse_hotwords(path.read_text(encoding="utf-8").splitlines()), ["Qwen，"])
+            self.assertFalse(add_hotword_to_file(path, "Cursor!"))
+            self.assertEqual(parse_hotwords(path.read_text(encoding="utf-8").splitlines()), ["Qwen", "cursor"])
 
 
 class TestLearnerPromotion(unittest.TestCase):
@@ -141,25 +151,104 @@ class TestLearnerPromotion(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             learner, _, hotwords, replacements = self._make_learner(Path(tmp))
 
-            self.assertFalse(learner.observe("克劳德", "Claude"))
+            # Chinese terms stay at 2 corrections across different misrecognitions for hotword promotion.
+            self.assertFalse(learner.observe("签问", "千问"))
             self.assertFalse(hotwords.exists())
             self.assertFalse(replacements.exists())
 
-            # Different wrong form for the same target word -> promotes hotword, not replacement.
-            self.assertTrue(learner.observe("Cloud", "Claude"))
-            self.assertEqual(parse_hotwords(hotwords.read_text(encoding="utf-8").splitlines()), ["Claude"])
+            # Different wrong form for the same Chinese target -> promotes hotword, not replacement.
+            self.assertTrue(learner.observe("前文", "千问"))
+            self.assertEqual(parse_hotwords(hotwords.read_text(encoding="utf-8").splitlines()), ["千问"])
             self.assertFalse(replacements.exists())
 
             # Repeating the first exact pair promotes the replacement rule without duplicating hotword.
+            self.assertTrue(learner.observe("签问", "千问"))
+            self.assertEqual(parse_hotwords(hotwords.read_text(encoding="utf-8").splitlines()), ["千问"])
+            self.assertEqual(
+                parse_replacements(replacements.read_text(encoding="utf-8").splitlines()),
+                [("签问", "千问")],
+            )
+
+            # Further repeats are idempotent.
+            self.assertFalse(learner.observe("签问", "千问"))
+
+    def test_english_proper_noun_fast_tracks_hotword_on_first_fix_while_replacement_stays_two(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            learner, _, hotwords, replacements = self._make_learner(Path(tmp))
+
+            # Qualifying English/technical proper nouns promote to hotwords on 1st correction.
+            for wrong, right in (
+                ("agent md", "agents.md"),
+                ("迪飞", "dify"),
+                ("built in", "built-in"),
+                ("agent tick", "agentic"),
+                ("克劳德", "Claude"),
+            ):
+                with self.subTest(wrong=wrong, right=right):
+                    self.assertTrue(is_fast_track_hotword(right))
+                    self.assertTrue(learner.observe(wrong, right))
+
+            self.assertEqual(
+                parse_hotwords(hotwords.read_text(encoding="utf-8").splitlines()),
+                ["agents.md", "dify", "built-in", "agentic", "Claude"],
+            )
+            # Hard replacement rules MUST NOT be promoted after just 1 observation.
+            self.assertFalse(replacements.exists())
+
+            # Second observation of the same safe pair promotes the hard replacement rule.
             self.assertTrue(learner.observe("克劳德", "Claude"))
-            self.assertEqual(parse_hotwords(hotwords.read_text(encoding="utf-8").splitlines()), ["Claude"])
             self.assertEqual(
                 parse_replacements(replacements.read_text(encoding="utf-8").splitlines()),
                 [("克劳德", "Claude")],
             )
 
-            # Further repeats are idempotent.
-            self.assertFalse(learner.observe("克劳德", "Claude"))
+    def test_high_risk_short_words_blocked_from_hard_replacement_but_kept_as_soft_hints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            learner, _, hotwords, replacements = self._make_learner(Path(tmp))
+
+            # Verify guard directly
+            for risky_wrong, right in (
+                ("can", "cannot"),
+                ("bit", "built-in"),
+                ("码", "麻"),
+                ("a", "AI"),
+                ("the", "they"),
+                ("from", "form"),
+            ):
+                with self.subTest(wrong=risky_wrong, right=right):
+                    self.assertFalse(is_safe_hard_replacement(risky_wrong, right))
+
+            # Even after 2+ observations, "can => cannot" and "bit => built-in" NEVER become hard replacements.
+            self.assertFalse(learner.observe("can", "cannot"))
+            self.assertFalse(learner.observe("can", "cannot"))
+            self.assertTrue(learner.observe("bit", "built-in"))  # built-in fast-tracks hotword at 1x
+            self.assertFalse(learner.observe("bit", "built-in"))  # hard replacement for "bit" is blocked!
+
+            self.assertFalse(replacements.exists())
+            self.assertEqual(parse_hotwords(hotwords.read_text(encoding="utf-8").splitlines()), ["built-in"])
+
+            # Both unpromoted/blocked pairs remain available as cloud LLM soft reference hints!
+            hints = learner.get_soft_correction_hints()
+            self.assertIn(("can", "cannot"), hints)
+            self.assertIn(("bit", "built-in"), hints)
+
+            # Common non-stopword dev words (e.g. "string") do NOT fast-track at 1x,
+            # but CAN still become hotwords after 2 corrections (never hard-replaced if wrong is risky).
+            self.assertFalse(learner.observe("str", "string"))
+            self.assertTrue(learner.observe("str", "string"))
+            self.assertIn("string", parse_hotwords(hotwords.read_text(encoding="utf-8").splitlines()))
+            self.assertFalse(replacements.exists())
+
+    def test_extract_corrections_preserves_technical_compound_edits_like_built_in(self) -> None:
+        import importlib.util as _iu
+        if _iu.find_spec("pypinyin") is None:
+            self.skipTest("pypinyin required")
+        self.assertEqual(
+            extract_corrections("这个 built in 功能很好用", "这个 built-in 功能很好用"),
+            [("built in", "built-in")],
+        )
+        # Ordinary punctuation edits are still ignored.
+        self.assertEqual(extract_corrections("你好，世界", "你好！世界"), [])
 
     def test_exact_pair_twice_promotes_both_hotword_and_replacement(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -177,9 +266,9 @@ class TestLearnerPromotion(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             learner, _, hotwords, _ = self._make_learner(Path(tmp))
 
-            self.assertFalse(learner.observe("clod，", "claude。"))
-            self.assertTrue(learner.observe("cloud!", "Claude！"))
-            self.assertEqual(parse_hotwords(hotwords.read_text(encoding="utf-8").splitlines()), ["Claude"])
+            self.assertTrue(learner.observe("clod，", "claude。"))
+            self.assertFalse(learner.observe("cloud!", "Claude！"))
+            self.assertEqual(parse_hotwords(hotwords.read_text(encoding="utf-8").splitlines()), ["claude"])
 
     def test_skips_invalid_and_already_existing_hotwords(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -206,9 +295,9 @@ class TestLearnerPromotion(unittest.TestCase):
                 json.dumps(
                     {
                         "candidates": {
-                            "克劳德\tClaude": {
-                                "wrong": "克劳德",
-                                "right": "Claude",
+                            "签问\t千问": {
+                                "wrong": "签问",
+                                "right": "千问",
                                 "count": 1,
                                 "last_seen": "2026-12-01 10:00:00",
                             }
@@ -220,12 +309,145 @@ class TestLearnerPromotion(unittest.TestCase):
             )
 
             learner, _, hotwords, _ = self._make_learner(root)
-            self.assertTrue(learner.observe("Cloud", "Claude"))
-            self.assertEqual(parse_hotwords(hotwords.read_text(encoding="utf-8").splitlines()), ["Claude"])
+            self.assertTrue(learner.observe("前文", "千问"))
+            self.assertEqual(parse_hotwords(hotwords.read_text(encoding="utf-8").splitlines()), ["千问"])
 
             # Reload from disk and verify already-promoted target doesn't re-promote.
             reloaded, _, _, _ = self._make_learner(root)
-            self.assertFalse(reloaded.observe("Clawd", "Claude"))
+            self.assertFalse(reloaded.observe("浅吻", "千问"))
+
+
+class TestSoftHintsAutoHotwordPruningAndAsrCap(unittest.TestCase):
+    def test_soft_correction_hints_respect_recency_limit_and_exclude_promoted_pairs(self) -> None:
+        now = [1_700_000_000.0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hotwords = root / "hotwords.txt"
+            replacements = root / "replacements.txt"
+            learner = Learner(
+                root / "learned.json",
+                on_promote_hotword=lambda t: add_hotword_to_file(hotwords, t),
+                on_promote_replacement=lambda w, r: add_replacement_to_file(replacements, w, r),
+                hotwords_file=hotwords,
+                now_fn=lambda: now[0],
+            )
+
+            # Old expired entry (>30 days ago)
+            learner.observe("老错词", "老正词")
+            now[0] += 35 * 86400
+
+            # Promoted replacement pair (should NOT appear in soft hints)
+            learner.observe("签问", "千问")
+            learner.observe("签问", "千问")
+
+            # Recent unpromoted entries
+            now[0] += 10
+            learner.observe("全码", "全麻")
+            now[0] += 10
+            learner.observe("迪飞", "dify")  # hotword promoted at 1x, pair still unpromoted -> included!
+            now[0] += 10
+            learner.observe("can", "cannot")  # blocked from hard replacement -> included!
+
+            hints = learner.get_soft_correction_hints(max_items=2, max_age_days=30)
+            self.assertEqual(hints, [("can", "cannot"), ("迪飞", "dify")])
+
+            all_hints = learner.get_soft_correction_hints(max_items=10, max_age_days=30)
+            self.assertEqual(all_hints, [("can", "cannot"), ("迪飞", "dify"), ("全码", "全麻")])
+            self.assertNotIn(("老错词", "老正词"), all_hints)
+            self.assertNotIn(("签问", "千问"), all_hints)
+
+    def test_auto_hotword_hit_tracking_and_30_day_pruning_never_touches_manual_section(self) -> None:
+        now = [1_750_000_000.0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hotwords = root / "hotwords.txt"
+            replacements = root / "replacements.txt"
+            manual_header = (
+                "# 手动注释：绝对不能被改动\n"
+                "# ===== 我的常用词（自己补充）=====\n"
+                "MyManualTerm\n"
+                "手动老词\n"
+                "\n"
+                f"{AUTO_SECTION}\n"
+            )
+            hotwords.write_text(
+                manual_header + "cursor？\nStaleAutoTerm\nActiveAutoTerm\nMyManualTerm\n",
+                encoding="utf-8",
+            )
+
+            learner = Learner(
+                root / "learned.json",
+                on_promote_hotword=lambda t: add_hotword_to_file(hotwords, t),
+                on_promote_replacement=lambda w, r: add_replacement_to_file(replacements, w, r),
+                hotwords_file=hotwords,
+                now_fn=lambda: now[0],
+            )
+
+            # Day 0: first prune cleans dirty punctuation & manual duplicates in auto section,
+            # grants pre-existing auto terms a 30-day grace window, and keeps manual section intact.
+            pruned_day0 = learner.prune_stale_auto_hotwords(max_idle_days=DEFAULT_AUTO_HOTWORD_IDLE_DAYS)
+            self.assertEqual(pruned_day0, [])
+            self.assertEqual(load_auto_hotwords_file(hotwords), ["cursor", "StaleAutoTerm", "ActiveAutoTerm"])
+
+            # Also add an explicit Fn+Shift manual hotkey term into auto section -> MUST NOT be auto-pruned!
+            self.assertTrue(add_hotword_to_file(hotwords, "UserPinnedTerm"))
+            learner.record_auto_hotword_added("UserPinnedTerm", source="manual_hotkey")
+
+            # Add an auto-learned Chinese term -> verify after 30-day prune it requires 2 fresh fixes to re-promote!
+            learner.observe("全码", "全麻")
+            learner.observe("全码", "全麻")
+            self.assertIn("全麻", load_auto_hotwords_file(hotwords))
+
+            # Day 15: ActiveAutoTerm is hit in real dictation; cursor is re-learned.
+            now[0] += 15 * 86400
+            hits = learner.record_hotword_hits("今天用了 ActiveAutoTerm 跑实验，还提到 MyManualTerm")
+            self.assertEqual(hits, ["ActiveAutoTerm"])
+            # Manual terms are NEVER tracked in auto_hotwords.
+            self.assertNotIn("mymanualterm", learner.data["auto_hotwords"])
+
+            learner.observe("可瑟", "cursor")
+
+            # Day 31: StaleAutoTerm and 全麻 have been unhit for 31 days (>30) -> pruned!
+            # ActiveAutoTerm, cursor, and Fn+Shift UserPinnedTerm -> retained!
+            now[0] += 16 * 86400
+            pruned_day31 = learner.prune_stale_auto_hotwords(max_idle_days=30)
+            self.assertEqual(pruned_day31, ["StaleAutoTerm", "全麻"])
+
+            content = hotwords.read_text(encoding="utf-8")
+            # Manual section & comments MUST be preserved byte-for-byte!
+            self.assertTrue(content.startswith(manual_header))
+            self.assertEqual(load_auto_hotwords_file(hotwords), ["cursor", "ActiveAutoTerm", "UserPinnedTerm"])
+            self.assertIn("MyManualTerm", parse_hotwords(content.splitlines()))
+            self.assertIn("手动老词", parse_hotwords(content.splitlines()))
+            self.assertIn("staleautoterm", learner.data["archived_hotwords"])
+
+            # Pruned English fast-track term re-promotes in 1 fix; pruned Chinese term requires 2 fresh fixes!
+            self.assertTrue(learner.observe("思呆欧", "StaleAutoTerm"))
+            self.assertIn("StaleAutoTerm", load_auto_hotwords_file(hotwords))
+            self.assertFalse(learner.observe("权码", "全麻"))
+            self.assertTrue(learner.observe("权码", "全麻"))
+            self.assertIn("全麻", load_auto_hotwords_file(hotwords))
+
+    def test_default_hotwords_template_slimmed_and_asr_hotword_cap_enforced(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        template_terms = load_hotwords_file(repo_root / "config" / "hotwords.example.txt")
+        template_lower = {t.casefold() for t in template_terms}
+        for mainstream in ("ai", "iphone", "macbook", "chatgpt", "openai"):
+            self.assertNotIn(mainstream, template_lower)
+        self.assertGreaterEqual(len(template_terms), 10)
+        self.assertLessEqual(len(template_terms), DEFAULT_MAX_ASR_HOTWORDS)
+
+        # ASR cap enforces max_total while guaranteeing dynamic on-screen hotwords are never starved.
+        static = [f"StaticTerm{i}" for i in range(120)]
+        dynamic = ["ScreenTermA", "StaticTerm5", "ScreenTermB"]
+        capped = cap_asr_hotwords(static, dynamic, max_total=DEFAULT_MAX_ASR_HOTWORDS)
+        self.assertEqual(len(capped), DEFAULT_MAX_ASR_HOTWORDS)
+        self.assertIn("ScreenTermA", capped)
+        self.assertIn("ScreenTermB", capped)
+        self.assertIn("StaticTerm5", capped)
+        self.assertEqual(len({t.casefold() for t in capped}), len(capped))
 
 
 class TestSharedConfigAndHotwordMerge(unittest.TestCase):

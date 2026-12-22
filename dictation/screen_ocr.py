@@ -632,8 +632,16 @@ def extract_dynamic_hotwords(
 def merge_static_and_dynamic_hotwords(
     static_hotwords: Sequence[str],
     dynamic_hotwords: Sequence[str],
+    *,
+    max_total: int | None = None,
 ) -> list[str]:
-    """Merge static hotwords with dynamic OCR hotwords, preserving order and deduping case-insensitively."""
+    """Merge static hotwords with dynamic OCR hotwords, preserving order and deduping case-insensitively.
+
+    When ``max_total`` is given, delegates to ``textproc.cap_asr_hotwords`` so total local ASR
+    hotwords remain bounded without starving high-signal dynamic screen terms.
+    """
+    if max_total is not None:
+        return _textproc.cap_asr_hotwords(static_hotwords, dynamic_hotwords, max_total=max_total)
     merged: list[str] = []
     seen: set[str] = set()
     for seq in (static_hotwords, dynamic_hotwords):

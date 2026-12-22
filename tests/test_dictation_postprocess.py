@@ -1355,7 +1355,10 @@ class TestDictationChineseNumberNormalization(unittest.TestCase):
                 on_promote_replacement=lambda w, r: add_replacement_to_file(replacements_file, w, r),
                 promote_at=2,
             )
-            self.assertFalse(learner.observe("克劳德", "Claude"))
+            # 1st observation fast-tracks English proper noun "Claude" into hotwords,
+            # while hard replacement rule still requires the 2nd observation.
+            self.assertTrue(learner.observe("克劳德", "Claude"))
+            self.assertFalse(replacements_file.exists())
             self.assertTrue(learner.observe("克劳德", "Claude"))
             learned_rules = parse_replacements(replacements_file.read_text(encoding="utf-8").splitlines())
             after_learn = postprocess_utterance(
@@ -1562,6 +1565,58 @@ class TestDictationCursorContextForwarding(unittest.TestCase):
                 self.assertNotIn(forbidden, prompt)
             root = ET.fromstring(f"<root>{prompt}</root>")
             self.assertEqual(root.findtext("dictation"), "帮我填一下这个表单")
+
+    def test_postprocess_utterance_forwards_soft_correction_hints_as_read_only_xml_and_strips_on_secure(self) -> None:
+        import xml.etree.ElementTree as ET
+        from dictation.ax_context import CursorContext
+
+        seen_prompts: list[str] = []
+
+        def make_client(cfg: LLMConfig) -> OpenAICompatibleClient:
+            def fake_post(_u, _h, body, _t):
+                seen_prompts.append(str(body["messages"][1]["content"]))
+                return {"choices": [{"message": {"content": '{"text": "帮我打开 agents.md 看看"}'}}]}
+
+            return OpenAICompatibleClient(cfg, http_post=fake_post)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "llm.json"
+            cfg_file.write_text(
+                json.dumps({"base_url": "https://api.example.com/v1", "api_key": "k", "model": "m"}),
+                encoding="utf-8",
+            )
+            hints = [("agent md", "agents.md"), ("can", "cannot"), ("a<b", "c>d")]
+            res = postprocess_utterance(
+                "帮我打开 agent md 看看",
+                correction_hints=hints,
+                llm_enabled=True,
+                app_name="Cursor",
+                bundle_id="com.todesktop.230313mzl4w4u92",
+                config_path=cfg_file,
+                env={},
+                client_factory=make_client,
+            )
+            self.assertTrue(res.used_llm)
+            # Soft reference did NOT blindly hard-replace locally; cleaned_text still has original "agent md".
+            self.assertEqual(res.cleaned_text, "帮我打开 agent md 看看")
+            self.assertEqual(res.final_text, "帮我打开 agents.md 看看")
+
+            root = ET.fromstring(f"<root>{seen_prompts[-1]}</root>")
+            hint_texts = [el.text for el in root.findall("./context/correction_hints/hint")]
+            self.assertEqual(hint_texts, ["agent md => agents.md", "can => cannot", "a<b => c>d"])
+
+            # Password field strips correction_hints as well.
+            postprocess_utterance(
+                "帮我打开 agent md 看看",
+                correction_hints=hints,
+                llm_enabled=True,
+                cursor_context=CursorContext(is_secure_field=True),
+                config_path=cfg_file,
+                env={},
+                client_factory=make_client,
+            )
+            self.assertNotIn("<correction_hints>", seen_prompts[-1])
+            self.assertNotIn("agents.md", seen_prompts[-1])
 
 
 if __name__ == "__main__":
