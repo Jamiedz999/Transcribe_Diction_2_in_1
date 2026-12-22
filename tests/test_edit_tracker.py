@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 from core.textproc import Learner, add_hotword_to_file, add_replacement_to_file, extract_corrections
-from dictation.edit_tracker import DEFAULT_LEARN_CHECK_DELAYS, PasteEditTracker
+from dictation.edit_tracker import DEFAULT_LEARN_CHECK_DELAYS, PasteCheckStatus, PasteEditTracker
 
 _HAS_PYPINYIN = importlib.util.find_spec("pypinyin") is not None
 
@@ -28,7 +28,8 @@ class TestPasteEditTracker(unittest.TestCase):
         seq = tracker.start(fake_el, "帮我看看克劳德的配置", state["text"], bundle_id="com.tencent.xinWeChat")
         self.assertIsNotNone(seq)
 
-        # 3s checkpoint: user has not edited yet -> stays active for 10s checkpoint.
+        # 3s checkpoint: user has fixed typo to "Claude" -> buffered (not yet prematurely committed).
+        state["text"] = "帮我看看Claude的配置"
         r_3s = tracker.check(
             seq,
             read_text=lambda _el: state["text"],
@@ -36,12 +37,12 @@ class TestPasteEditTracker(unittest.TestCase):
             extract_fn=extract_corrections,
             final=False,
         )
-        self.assertEqual(r_3s.status, "unchanged")
+        self.assertEqual(r_3s.status, PasteCheckStatus.PENDING_EDIT)
         self.assertFalse(r_3s.ended)
-        self.assertEqual(tracker.active_seq, seq)
 
-        # At 6s user fixes typo before hitting Enter to send! 10s checkpoint catches it.
-        state["text"] = "帮我看看Claude的配置"
+        # User immediately hits Enter to send chat message at 5s -> input box clears!
+        # 10s checkpoint sees empty box and flushes the buffered 3s correction!
+        state["text"] = ""
         r_10s = tracker.check(
             seq,
             read_text=lambda _el: state["text"],
@@ -49,7 +50,7 @@ class TestPasteEditTracker(unittest.TestCase):
             extract_fn=extract_corrections,
             final=False,
         )
-        self.assertEqual(r_10s.status, "captured")
+        self.assertEqual(r_10s.status, PasteCheckStatus.CAPTURED)
         self.assertTrue(r_10s.ended)
         self.assertEqual(r_10s.corrections, (("克劳德", "Claude"),))
         self.assertIsNone(tracker.active_seq)
@@ -63,7 +64,7 @@ class TestPasteEditTracker(unittest.TestCase):
                 extract_fn=extract_corrections,
                 final=is_final,
             )
-            self.assertEqual(r_later.status, "inactive")
+            self.assertEqual(r_later.status, PasteCheckStatus.INACTIVE)
             self.assertEqual(r_later.corrections, ())
 
         # Feed into Learner to verify exact single count.
@@ -81,6 +82,49 @@ class TestPasteEditTracker(unittest.TestCase):
             self.assertEqual(learner.data["candidates"]["克劳德\tClaude"]["count"], 1)
 
     @unittest.skipUnless(_HAS_PYPINYIN, "pypinyin not installed in this interpreter")
+    def test_mid_typing_at_3s_does_not_poison_hotwords_and_commits_final_stable_word(self) -> None:
+        tracker = PasteEditTracker()
+        fake_el = object()
+        state = {"text": "帮我打开 agent md 文件"}
+        seq = tracker.start(fake_el, "帮我打开 agent md 文件", state["text"])
+
+        # At 3s user is mid-keystroke ("agents.m") -> buffered only, NOT committed!
+        state["text"] = "帮我打开 agents.m 文件"
+        r_3s = tracker.check(
+            seq,
+            read_text=lambda _el: state["text"],
+            is_secure=lambda _el: False,
+            extract_fn=extract_corrections,
+            final=False,
+        )
+        self.assertEqual(r_3s.status, PasteCheckStatus.PENDING_EDIT)
+        self.assertFalse(r_3s.ended)
+
+        # At 10s user finished typing "agents.md" -> replaces buffered partial with final word.
+        state["text"] = "帮我打开 agents.md 文件"
+        r_10s = tracker.check(
+            seq,
+            read_text=lambda _el: state["text"],
+            is_secure=lambda _el: False,
+            extract_fn=extract_corrections,
+            final=False,
+        )
+        self.assertEqual(r_10s.status, PasteCheckStatus.PENDING_EDIT)
+        self.assertFalse(r_10s.ended)
+
+        # At 30s text is unchanged -> confirmed stable, commits ONLY "agents.md" (never "agents.m")!
+        r_30s = tracker.check(
+            seq,
+            read_text=lambda _el: state["text"],
+            is_secure=lambda _el: False,
+            extract_fn=extract_corrections,
+            final=False,
+        )
+        self.assertEqual(r_30s.status, PasteCheckStatus.CAPTURED)
+        self.assertTrue(r_30s.ended)
+        self.assertEqual(r_30s.corrections, (("agent md", "agents.md"),))
+
+    @unittest.skipUnless(_HAS_PYPINYIN, "pypinyin not installed in this interpreter")
     def test_mid_edit_stays_active_until_user_finishes_typing_correction(self) -> None:
         tracker = PasteEditTracker()
         fake_el = object()
@@ -96,10 +140,10 @@ class TestPasteEditTracker(unittest.TestCase):
             extract_fn=extract_corrections,
             final=False,
         )
-        self.assertEqual(r_3s.status, "pending_edit")
+        self.assertEqual(r_3s.status, PasteCheckStatus.PENDING_EDIT)
         self.assertFalse(r_3s.ended)
 
-        # At 10s user finished typing "Claude" -> captured cleanly!
+        # At 10s user finished typing "Claude" -> buffered.
         state["text"] = "帮我看看Claude的配置"
         r_10s = tracker.check(
             seq,
@@ -108,9 +152,20 @@ class TestPasteEditTracker(unittest.TestCase):
             extract_fn=extract_corrections,
             final=False,
         )
-        self.assertEqual(r_10s.status, "captured")
-        self.assertEqual(r_10s.corrections, (("克劳德", "Claude"),))
-        self.assertTrue(r_10s.ended)
+        self.assertEqual(r_10s.status, PasteCheckStatus.PENDING_EDIT)
+        self.assertFalse(r_10s.ended)
+
+        # On next Fn (final=True) -> committed immediately!
+        r_fn = tracker.check(
+            None,
+            read_text=lambda _el: state["text"],
+            is_secure=lambda _el: False,
+            extract_fn=extract_corrections,
+            final=True,
+        )
+        self.assertEqual(r_fn.status, PasteCheckStatus.CAPTURED)
+        self.assertEqual(r_fn.corrections, (("克劳德", "Claude"),))
+        self.assertTrue(r_fn.ended)
 
     def test_cleared_chat_box_secure_field_and_outside_change_terminate_safely(self) -> None:
         tracker = PasteEditTracker()
@@ -309,23 +364,34 @@ d.pending = 1
 d.on_result(
     "医生说准备做麻醉，顺便看 AutoTrackedTerm",
     "医生说准备做麻醉，顺便看 AutoTrackedTerm",
-    memory_meta=("com.tencent.xinWeChat", "WeChat", "医生群", False),
+    memory_ctx=app_mod.MemoryContext(
+        bundle_id="com.tencent.xinWeChat",
+        app_name="WeChat",
+        window_title="医生群",
+        is_secure=False,
+    ),
 )
 assert d.recent_memory.get_recent(bundle_id="com.tencent.xinWeChat", window_title="医生群") == [
     "医生说准备做麻醉，顺便看 AutoTrackedTerm"
 ]
 assert d.learner.data["auto_hotwords"]["autotrackedterm"]["hits"] == 1
 
-# Secure utterance MUST NOT be recorded in memory.
+# Secure utterance MUST NOT be recorded in memory AND MUST NOT increment hotword hits!
 d.pending = 1
 d.on_result(
-    "secret-password",
-    "secret-password",
-    memory_meta=("com.tencent.xinWeChat", "WeChat", "医生群", True),
+    "secret-password AutoTrackedTerm",
+    "secret-password AutoTrackedTerm",
+    memory_ctx=app_mod.MemoryContext(
+        bundle_id="com.tencent.xinWeChat",
+        app_name="WeChat",
+        window_title="医生群",
+        is_secure=True,
+    ),
 )
 assert len(d.recent_memory.get_recent(bundle_id="com.tencent.xinWeChat", window_title="医生群")) == 1
+assert d.learner.data["auto_hotwords"]["autotrackedterm"]["hits"] == 1
 
-# 2. Track paste schedules all 4 checkpoints (3s, 10s, 30s, 120s); edit at 3s captured once without double-count!
+# 2. Track paste schedules all 4 checkpoints (3s, 10s, 30s, 120s); edit at 3s confirmed at 10s without double-count!
 scheduled.clear()
 field_state["text"] = "帮我看看克劳德的配置"
 d.track_paste("帮我看看克劳德的配置")
@@ -337,7 +403,8 @@ for _, cb in scheduled:
 assert d.learner.data["candidates"]["克劳德\\tClaude"]["count"] == 1
 assert "Claude" in app_mod.load_hotwords_file(cfg / "hotwords.txt")
 
-# 3. _run_dictation_job caps local ASR hotwords to 80 AND forwards recent_history + correction_hints!
+# 3. _run_dictation_job caps local ASR hotwords to 80 while cloud LLM keeps full hotwords,
+#    AND forwards recent_history + correction_hints!
 captured_vad = {{}}
 captured_post = {{}}
 class _FakeGuard:
@@ -362,6 +429,8 @@ job = app_mod._ASRJob(
 )
 d._run_dictation_job(object(), job)
 assert len(captured_vad["hotwords"]) == app_mod.DEFAULT_MAX_ASR_HOTWORDS, len(captured_vad["hotwords"])
+assert len(captured_post["hotwords"]) > app_mod.DEFAULT_MAX_ASR_HOTWORDS, len(captured_post["hotwords"])
+assert "Claude" in captured_post["hotwords"], captured_post["hotwords"]
 assert captured_post["recent_history"] == ["医生说准备做麻醉，顺便看 AutoTrackedTerm"], captured_post
 assert ("克劳德", "Claude") in captured_post["correction_hints"], captured_post
 print("APP_WIRING_35_36_OK")

@@ -8,23 +8,37 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any
 
 DEFAULT_LEARN_CHECK_DELAYS: tuple[float, ...] = (3.0, 10.0, 30.0, 120.0)
+
+
+class PasteCheckStatus(str, Enum):
+    """Structured outcome state for a single post-paste readback checkpoint."""
+
+    INACTIVE = "inactive"
+    SECURE_SKIPPED = "secure_skipped"
+    UNAVAILABLE = "unavailable"
+    CLEARED = "cleared"
+    OUTSIDE_CHANGED = "outside_changed"
+    UNCHANGED = "unchanged"
+    PENDING_EDIT = "pending_edit"
+    CAPTURED = "captured"
 
 
 @dataclass(frozen=True)
 class PasteCheckResult:
     """Outcome of a single post-paste readback checkpoint."""
 
-    status: str  # inactive | secure_skipped | unavailable | cleared | outside_changed | unchanged | pending_edit | captured
+    status: PasteCheckStatus
     corrections: tuple[tuple[str, str], ...] = ()
     ended: bool = False
     pasted: str = ""
     edited: str = ""
 
 
-@dataclass(frozen=True)
+@dataclass
 class _TrackedPaste:
     seq: int
     element: Any
@@ -32,10 +46,19 @@ class _TrackedPaste:
     suffix: str
     pasted: str
     bundle_id: str = ""
+    pending_edited: str | None = None
+    pending_corrections: tuple[tuple[str, str], ...] = ()
 
 
 class PasteEditTracker:
-    """Tracks one pasted dictation span across early & final readback checkpoints without double-counting."""
+    """Tracks one pasted dictation span across early & final readback checkpoints without double-counting.
+
+    To avoid capturing half-typed words at early checkpoints (e.g., 3s while the user is
+    mid-keystroke), non-final checkpoints buffer candidate corrections until either:
+    - the next checkpoint confirms the edited text stabilized (unchanged since previous check),
+    - the input box clears (e.g., user hit Enter in a chat app right after finishing the edit), or
+    - a final checkpoint (120s or next Fn press) commits the latest candidate.
+    """
 
     def __init__(self) -> None:
         self._seq = 0
@@ -74,6 +97,17 @@ class PasteEditTracker:
         )
         return self._seq
 
+    def _flush_pending(self, rec: _TrackedPaste) -> PasteCheckResult | None:
+        if not rec.pending_corrections:
+            return None
+        return PasteCheckResult(
+            status=PasteCheckStatus.CAPTURED,
+            corrections=rec.pending_corrections,
+            ended=True,
+            pasted=rec.pasted,
+            edited=rec.pending_edited or "",
+        )
+
     def check(
         self,
         only_seq: int | None = None,
@@ -86,38 +120,49 @@ class PasteEditTracker:
         """Inspect the tracked input field at a checkpoint and end tracking once resolved or cleared."""
         rec = self._active
         if rec is None or (only_seq is not None and rec.seq != only_seq):
-            return PasteCheckResult(status="inactive", ended=False)
+            return PasteCheckResult(status=PasteCheckStatus.INACTIVE, ended=False)
 
         if is_secure(rec.element):
             self._active = None
-            return PasteCheckResult(status="secure_skipped", ended=True, pasted=rec.pasted)
+            return PasteCheckResult(status=PasteCheckStatus.SECURE_SKIPPED, ended=True, pasted=rec.pasted)
 
         now = read_text(rec.element)
         if now is None:
             self._active = None
-            return PasteCheckResult(status="unavailable", ended=True, pasted=rec.pasted)
+            flushed = self._flush_pending(rec)
+            if flushed is not None:
+                return flushed
+            return PasteCheckResult(status=PasteCheckStatus.UNAVAILABLE, ended=True, pasted=rec.pasted)
 
         if not now:
             self._active = None
-            return PasteCheckResult(status="cleared", ended=True, pasted=rec.pasted, edited="")
+            flushed = self._flush_pending(rec)
+            if flushed is not None:
+                return flushed
+            return PasteCheckResult(status=PasteCheckStatus.CLEARED, ended=True, pasted=rec.pasted, edited="")
 
         p, s = rec.prefix, rec.suffix
         if not (now.startswith(p) and now.endswith(s) and len(now) >= len(p) + len(s)):
             self._active = None
-            return PasteCheckResult(status="outside_changed", ended=True, pasted=rec.pasted)
+            flushed = self._flush_pending(rec)
+            if flushed is not None:
+                return flushed
+            return PasteCheckResult(status=PasteCheckStatus.OUTSIDE_CHANGED, ended=True, pasted=rec.pasted)
 
         edited = now[len(p) : len(now) - len(s)]
         if edited == rec.pasted:
+            rec.pending_edited = None
+            rec.pending_corrections = ()
             if final:
                 self._active = None
                 return PasteCheckResult(
-                    status="unchanged",
+                    status=PasteCheckStatus.UNCHANGED,
                     ended=True,
                     pasted=rec.pasted,
                     edited=edited,
                 )
             return PasteCheckResult(
-                status="unchanged",
+                status=PasteCheckStatus.UNCHANGED,
                 ended=False,
                 pasted=rec.pasted,
                 edited=edited,
@@ -125,30 +170,58 @@ class PasteEditTracker:
 
         if not edited.strip():
             self._active = None
-            return PasteCheckResult(status="cleared", ended=True, pasted=rec.pasted, edited=edited)
+            flushed = self._flush_pending(rec)
+            if flushed is not None:
+                return flushed
+            return PasteCheckResult(status=PasteCheckStatus.CLEARED, ended=True, pasted=rec.pasted, edited=edited)
 
-        corrections = tuple(extract_fn(rec.pasted, edited))
-        if corrections:
+        # If the edited text stayed identical to the previous buffered checkpoint, the user
+        # finished typing -> commit the confirmed correction once and end tracking.
+        if rec.pending_corrections and edited == rec.pending_edited:
             self._active = None
             return PasteCheckResult(
-                status="captured",
-                corrections=corrections,
+                status=PasteCheckStatus.CAPTURED,
+                corrections=rec.pending_corrections,
                 ended=True,
                 pasted=rec.pasted,
                 edited=edited,
             )
 
+        corrections = tuple(extract_fn(rec.pasted, edited))
+        if corrections:
+            if final:
+                self._active = None
+                return PasteCheckResult(
+                    status=PasteCheckStatus.CAPTURED,
+                    corrections=corrections,
+                    ended=True,
+                    pasted=rec.pasted,
+                    edited=edited,
+                )
+            # Buffer until confirmed stable at the next checkpoint, cleared on send, or finalized on next Fn.
+            rec.pending_edited = edited
+            rec.pending_corrections = corrections
+            return PasteCheckResult(
+                status=PasteCheckStatus.PENDING_EDIT,
+                ended=False,
+                pasted=rec.pasted,
+                edited=edited,
+            )
+
+        # Edited text currently produces no sound-similar correction (e.g. user deleted a word mid-edit).
+        rec.pending_edited = None
+        rec.pending_corrections = ()
         if final:
             self._active = None
             return PasteCheckResult(
-                status="pending_edit",
+                status=PasteCheckStatus.PENDING_EDIT,
                 ended=True,
                 pasted=rec.pasted,
                 edited=edited,
             )
 
         return PasteCheckResult(
-            status="pending_edit",
+            status=PasteCheckStatus.PENDING_EDIT,
             ended=False,
             pasted=rec.pasted,
             edited=edited,

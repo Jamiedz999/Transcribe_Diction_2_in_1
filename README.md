@@ -120,8 +120,10 @@ Transcribe_Diction_2_in_1/
 │   ├── app.py                    # 菜单栏语音输入主程序
 │   ├── audio_prep.py             # 纯 NumPy 抗混叠连续/整段重采样与远场轻声响度温和归一化
 │   ├── ax_context.py             # macOS 辅助功能光标上下文采集与密码框隐私硬拦截
+│   ├── edit_tracker.py           # 粘贴后多时间点轻扫追踪与防重复计数状态机
 │   ├── output_mute.py            # CoreAudio 录音自动静音外放守卫与退出信号恢复
 │   ├── postprocess.py            # 语音输入设置持久化与可选大模型后处理流水线
+│   ├── recent_memory.py          # 纯内存、按「软件 + 窗口标题」严格隔离的短期对话记忆
 │   ├── recorder.py               # 原始录音与系统回声消除混合录音
 │   ├── screen_ocr.py             # 可选单窗口 Apple Vision「看屏取词」、隐私拦截与双轨提炼
 │   ├── streaming.py              # 流式实时语音识别会话与悬浮窗文案控制

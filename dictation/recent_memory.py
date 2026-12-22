@@ -33,6 +33,16 @@ class SessionKey:
 
 
 @dataclass(frozen=True)
+class MemoryContext:
+    """Foreground app/window identity and security state bundled for memory & hit-tracking guards."""
+
+    bundle_id: str = ""
+    app_name: str = ""
+    window_title: str = ""
+    is_secure: bool = False
+
+
+@dataclass(frozen=True)
 class MemoryEntry:
     """Single finalized dictation utterance retained in volatile memory."""
 

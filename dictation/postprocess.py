@@ -218,6 +218,7 @@ def postprocess_utterance(
     selected_text: str | None = None,
     screen_text: str | None = None,
     cursor_context: object | None = None,
+    is_secure_input: bool = False,
     config_path: Path | None = None,
     env: Mapping[str, str] | None = None,
     client_factory: Callable[[LLMConfig], OpenAICompatibleClient] | None = None,
@@ -285,14 +286,18 @@ def postprocess_utterance(
                 app_name=app_name or "",
                 window_title=raw_window_title or "",
                 is_secure_field=is_secure_field,
+                is_secure_input=is_secure_input,
             )
         )
         if callable(sensitive_check)
-        else is_secure_field
+        else (is_secure_field or is_secure_input)
     )
 
-    if is_secure_field:
-        active_logger.info("密码框安全保护：本次云端润色不附带光标、屏幕上下文、短期对话记忆或纠错参考")
+    if is_secure_field or is_secure_input or is_sensitive_context:
+        if is_secure_field or is_secure_input:
+            active_logger.info("密码框/安全输入保护：本次云端润色不附带光标、屏幕上下文、短期对话记忆或纠错参考")
+        else:
+            active_logger.info("敏感应用/窗口安全保护：本次云端润色不附带光标、屏幕上下文、短期对话记忆或纠错参考")
         eff_window_title = None
         eff_before = None
         eff_after = None
@@ -317,15 +322,9 @@ def postprocess_utterance(
             if selected_text is not None
             else (getattr(cursor_context, "selected_text", None) if cursor_context is not None else None)
         )
-        if is_sensitive_context:
-            active_logger.info("敏感应用/窗口安全保护：本次云端润色不附带短期对话记忆或屏幕上下文")
-            eff_screen = None
-            eff_history = ()
-            eff_hints = ()
-        else:
-            eff_screen = screen_text
-            eff_history = recent_history
-            eff_hints = correction_hints
+        eff_screen = screen_text
+        eff_history = recent_history
+        eff_hints = correction_hints
 
     t0 = time.monotonic()
     try:

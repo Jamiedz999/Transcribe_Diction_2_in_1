@@ -272,10 +272,14 @@ class TestRecentHistoryPromptAndPostprocess(unittest.TestCase):
             self.assertNotIn("绝不能泄露的历史句子", seen_prompts[-1])
             self.assertNotIn("<recent_history>", seen_prompts[-1])
 
-            # 3. Sensitive app (e.g. 1Password): recent_history & screen_text MUST be stripped.
+            # 3. Sensitive app (e.g. 1Password): ALL context (history, cursor, window, screen, hints) MUST be stripped.
             postprocess_utterance(
                 "先全码然后再注射",
                 recent_history=["绝不能发给密码管理器的历史"],
+                correction_hints=[("全码", "全麻")],
+                before_cursor="1password-secret-before",
+                after_cursor="1password-secret-after",
+                selected_text="1password-secret-sel",
                 screen_text="1Password secret vault",
                 llm_enabled=True,
                 app_name="1Password",
@@ -285,8 +289,35 @@ class TestRecentHistoryPromptAndPostprocess(unittest.TestCase):
                 env={},
                 client_factory=make_client,
             )
-            self.assertNotIn("绝不能发给密码管理器的历史", seen_prompts[-1])
-            self.assertNotIn("1Password secret vault", seen_prompts[-1])
+            for forbidden in (
+                "绝不能发给密码管理器的历史",
+                "1Password secret vault",
+                "1password-secret-before",
+                "1password-secret-after",
+                "1password-secret-sel",
+                "Personal Vault",
+                "<recent_history>",
+                "<correction_hints>",
+                "<before_cursor>",
+            ):
+                self.assertNotIn(forbidden, seen_prompts[-1])
+
+            # 4. System-wide Secure Event Input (is_secure_input=True) strips all context even in normal apps.
+            postprocess_utterance(
+                "先全码然后再注射",
+                recent_history=["安全输入模式历史"],
+                before_cursor="secure-input-before",
+                llm_enabled=True,
+                app_name="WeChat",
+                bundle_id="com.tencent.xinWeChat",
+                window_title="普通群",
+                is_secure_input=True,
+                config_path=cfg_file,
+                env={},
+                client_factory=make_client,
+            )
+            self.assertNotIn("安全输入模式历史", seen_prompts[-1])
+            self.assertNotIn("secure-input-before", seen_prompts[-1])
             self.assertNotIn("<recent_history>", seen_prompts[-1])
 
     def test_standalone_flat_install_layout_imports_recent_memory_cleanly(self) -> None:

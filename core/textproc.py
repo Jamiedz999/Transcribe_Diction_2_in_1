@@ -33,11 +33,12 @@ _SECONDS_PER_DAY = 86_400.0
 _HAS_CJK_RE = re.compile(rf"[{_CJK}]")
 _ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
 _TECH_SYMBOL_RE = re.compile(r"[.\-_/+&#]")
+_TECH_CONNECTOR_BETWEEN_ALNUM_RE = re.compile(r"[A-Za-z0-9][.\-_][A-Za-z0-9]")
+_HOTWORDS_FILE_LOCK = threading.RLock()
 
-# 常见高频英文基础词：不走“1 次快速入热词”，也严禁自动转正为本地硬替换规则（避免误伤正常英文句子）。
-_HIGH_RISK_COMMON_EN_WORDS = frozenset(
+# 纯功能词/虚词与极短常见词：既不走 1 次热词直通、也不自动加入热词表或硬替换规则。
+_EN_STOPWORDS_BLOCK_HOTWORD = frozenset(
     {
-        # Pronouns, determiners, auxiliaries, conjunctions, prepositions
         "the", "and", "for", "are", "but", "not", "you", "all", "can", "had", "her", "was",
         "one", "our", "out", "day", "get", "has", "him", "his", "how", "man", "new", "now",
         "old", "see", "two", "way", "who", "boy", "did", "its", "let", "put", "say", "she",
@@ -53,6 +54,13 @@ _HIGH_RISK_COMMON_EN_WORDS = frozenset(
         "another", "each", "every", "either", "neither", "both", "same", "then", "than",
         "here", "well", "back", "down", "even", "still", "again", "already", "always",
         "never", "often", "sometimes", "maybe", "really", "actually", "almost", "enough",
+    }
+)
+
+# 常见高频英文基础词：不走“1 次快速入热词”，也严禁自动转正为本地硬替换规则（避免误伤正常英文句子）；
+# 但非虚词的常规词（如 pull/push/test/error/string）若被反复纠错 >=2 次，仍允许正常转正热词。
+_HIGH_RISK_COMMON_EN_WORDS = _EN_STOPWORDS_BLOCK_HOTWORD | frozenset(
+    {
         # High-frequency everyday verbs, nouns, adjectives
         "make", "made", "take", "took", "give", "gave", "come", "came", "know", "knew",
         "need", "want", "like", "look", "find", "keep", "call", "turn", "move", "play",
@@ -1225,27 +1233,28 @@ def add_hotword_to_file(path: Path, term: str, auto_section: str = AUTO_SECTION)
     if not cleaned:
         return False
     path = Path(path)
-    text = path.read_text(encoding="utf-8") if path.exists() else ""
-    if has_hotword(cleaned, parse_hotwords(text.splitlines())):
-        return False
-    before_lines, auto_lines, after_lines, has_auto = split_hotwords_sections(
-        text, auto_section=auto_section
-    )
-    if not has_auto:
-        prefix = text.rstrip("\n")
-        updated = f"{prefix}\n\n{auto_section}\n{cleaned}\n" if prefix else f"{auto_section}\n{cleaned}\n"
-    else:
-        new_auto = list(auto_lines)
-        if after_lines:
-            # Insert before trailing blank lines separating the next user section.
-            insert_at = len(new_auto)
-            while insert_at > 0 and not new_auto[insert_at - 1].strip():
-                insert_at -= 1
-            new_auto.insert(insert_at, cleaned)
+    with _HOTWORDS_FILE_LOCK:
+        text = path.read_text(encoding="utf-8") if path.exists() else ""
+        if has_hotword(cleaned, parse_hotwords(text.splitlines())):
+            return False
+        before_lines, auto_lines, after_lines, has_auto = split_hotwords_sections(
+            text, auto_section=auto_section
+        )
+        if not has_auto:
+            prefix = text.rstrip("\n")
+            updated = f"{prefix}\n\n{auto_section}\n{cleaned}\n" if prefix else f"{auto_section}\n{cleaned}\n"
         else:
-            new_auto.append(cleaned)
-        updated = "\n".join(before_lines + new_auto + after_lines) + "\n"
-    _write_text_atomic(path, updated)
+            new_auto = list(auto_lines)
+            if after_lines:
+                # Insert before trailing blank lines separating the next user section.
+                insert_at = len(new_auto)
+                while insert_at > 0 and not new_auto[insert_at - 1].strip():
+                    insert_at -= 1
+                new_auto.insert(insert_at, cleaned)
+            else:
+                new_auto.append(cleaned)
+            updated = "\n".join(before_lines + new_auto + after_lines) + "\n"
+        _write_text_atomic(path, updated)
     return True
 
 
@@ -1374,7 +1383,15 @@ def extract_corrections(pasted: str, edited: str) -> list[tuple[str, str]]:
         wrong = pasted[a[i1][1] : a[i2 - 1][2]].strip()
         right = edited[b[j1][1] : b[j2 - 1][2]].strip()
         if _content(wrong) == _content(right):
-            continue  # 只是标点/空格变化
+            # Preserve intentional technical compound formatting like "built in" -> "built-in" or "node js" -> "Node.js",
+            # while still ignoring ordinary punctuation or whitespace edits.
+            is_tech_compound = (
+                wrong != right
+                and bool(_TECH_CONNECTOR_BETWEEN_ALNUM_RE.search(right))
+                and not _INTERNAL_DIRTY_PUNCT_RE.search(right)
+            )
+            if not is_tech_compound:
+                continue  # 只是标点/空格变化
         out.append((wrong, right))
     return out
 
@@ -1495,6 +1512,7 @@ class Learner:
         now_str: str,
         *,
         increment_hit: bool = False,
+        source: str | None = None,
     ) -> None:
         key = term.casefold()
         auto_map = self.data.setdefault("auto_hotwords", {})
@@ -1505,26 +1523,35 @@ class Learner:
                 "added_at": now_str,
                 "last_hit_at": now_str,
                 "hits": 0,
+                "source": source or "auto",
             }
             auto_map[key] = entry
         else:
             entry["term"] = term
             entry.setdefault("added_at", now_str)
             entry["last_hit_at"] = now_str
+            if source is not None:
+                entry["source"] = source
+            else:
+                entry.setdefault("source", "auto")
         if increment_hit:
             entry["hits"] = int(entry.get("hits", 0)) + 1
         archived = self.data.get("archived_hotwords")
         if isinstance(archived, dict):
             archived.pop(key, None)
 
-    def record_auto_hotword_added(self, term: str) -> None:
-        """Record or refresh metadata when a hotword is added to the auto-learned section."""
+    def record_auto_hotword_added(self, term: str, *, source: str = "auto") -> None:
+        """Record or refresh metadata when a hotword is added to the auto-learned section.
+
+        Pass ``source="manual_hotkey"`` for explicit ``Fn+Shift`` user additions so 30-day
+        auto-pruning never deletes words the user manually saved.
+        """
         cleaned = sanitize_hotword(term)
         if not cleaned:
             return
         with self._lock:
             now_str = _format_timestamp(self._now_fn())
-            self._touch_auto_hotword_locked(cleaned, now_str, increment_hit=False)
+            self._touch_auto_hotword_locked(cleaned, now_str, increment_hit=False, source=source)
             self._save()
 
     def observe(self, wrong: str, right: str) -> bool:
@@ -1555,23 +1582,23 @@ class Learner:
             target["last_seen"] = now
 
             hotword_threshold = 1 if is_fast_track_hotword(clean_right) else self.promote_at
-            is_blocked_common_hotword = (
+            is_blocked_stopword_hotword = (
                 clean_right.isascii()
                 and not _HAS_CJK_RE.search(clean_right)
-                and clean_right.casefold() in _HIGH_RISK_COMMON_EN_WORDS
+                and clean_right.casefold() in _EN_STOPWORDS_BLOCK_HOTWORD
             )
             promoted_hotword = False
             if target_key in self.data.get("auto_hotwords", {}):
                 self._touch_auto_hotword_locked(clean_right, now, increment_hit=False)
             if (
-                not is_blocked_common_hotword
+                not is_blocked_stopword_hotword
                 and target["count"] >= hotword_threshold
                 and not target.get("promoted")
             ):
                 target["promoted"] = True
                 promoted_hotword = bool(self.on_promote_hotword(clean_right))
                 if promoted_hotword:
-                    self._touch_auto_hotword_locked(clean_right, now, increment_hit=False)
+                    self._touch_auto_hotword_locked(clean_right, now, increment_hit=False, source="auto")
 
             promoted_replacement = False
             replacement_blocked = False
@@ -1698,35 +1725,37 @@ class Learner:
     ) -> list[str]:
         """Prune stale (>max_idle_days unhit) and dirty/duplicate auto-learned hotwords.
 
-        Manual sections outside ``auto_section`` are preserved byte-for-byte.
+        Manual sections outside ``auto_section`` and explicit ``Fn+Shift`` user additions
+        (``source="manual_hotkey"``) are preserved untouched.
         """
         target_file = Path(hotwords_file) if hotwords_file is not None else self.hotwords_file
         if target_file is None or not target_file.exists():
             return []
-        try:
-            raw_text = target_file.read_text(encoding="utf-8")
-        except OSError:
-            return []
-
-        before_lines, auto_lines, after_lines, has_auto = split_hotwords_sections(
-            raw_text, auto_section=self.auto_section
-        )
-        if not has_auto:
-            return []
-
-        manual_terms = parse_hotwords(before_lines + after_lines)
-        manual_keys = {t.casefold() for t in manual_terms}
 
         now_ts = float(self._now_fn())
         now_str = _format_timestamp(now_ts)
         idle_limit_sec = max(0.0, float(max_idle_days)) * _SECONDS_PER_DAY
-
-        kept_auto_lines: list[str] = []
-        seen_auto_keys: set[str] = set()
         pruned_terms: list[str] = []
-        data_dirty = False
 
-        with self._lock:
+        with _HOTWORDS_FILE_LOCK, self._lock:
+            try:
+                raw_text = target_file.read_text(encoding="utf-8")
+            except OSError:
+                return []
+
+            before_lines, auto_lines, after_lines, has_auto = split_hotwords_sections(
+                raw_text, auto_section=self.auto_section
+            )
+            if not has_auto:
+                return []
+
+            manual_terms = parse_hotwords(before_lines + after_lines)
+            manual_keys = {t.casefold() for t in manual_terms}
+
+            kept_auto_lines: list[str] = []
+            seen_auto_keys: set[str] = set()
+            data_dirty = False
+
             auto_map = self.data.setdefault("auto_hotwords", {})
             archived_map = self.data.setdefault("archived_hotwords", {})
             targets_map = self.data.setdefault("targets", {})
@@ -1755,8 +1784,15 @@ class Learner:
                         "added_at": now_str,
                         "last_hit_at": now_str,
                         "hits": 0,
+                        "source": "auto",
                     }
                     data_dirty = True
+                    seen_auto_keys.add(key)
+                    kept_auto_lines.append(cleaned)
+                    continue
+
+                # Explicit Fn+Shift user additions are never auto-pruned.
+                if meta.get("source") == "manual_hotkey":
                     seen_auto_keys.add(key)
                     kept_auto_lines.append(cleaned)
                     continue
@@ -1779,19 +1815,19 @@ class Learner:
                     target_entry = targets_map.get(key)
                     if isinstance(target_entry, dict):
                         target_entry["promoted"] = False
+                        target_entry["count"] = 0
                     data_dirty = True
                     continue
 
                 seen_auto_keys.add(key)
                 kept_auto_lines.append(cleaned)
 
+            trailing_nl = "\n" if raw_text.endswith("\n") else ""
+            updated_text = "\n".join(before_lines + kept_auto_lines + after_lines) + trailing_nl
+            if updated_text != raw_text:
+                _write_text_atomic(target_file, updated_text)
             if data_dirty:
                 self._save()
-
-        trailing_nl = "\n" if raw_text.endswith("\n") else ""
-        updated_text = "\n".join(before_lines + kept_auto_lines + after_lines) + trailing_nl
-        if updated_text != raw_text:
-            _write_text_atomic(target_file, updated_text)
 
         if pruned_terms:
             log.info(

@@ -19,6 +19,7 @@ from core.textproc import (
     cap_asr_hotwords,
     clean_fillers,
     default_config_dir,
+    extract_corrections,
     format_hotwords,
     is_fast_track_hotword,
     is_safe_hard_replacement,
@@ -231,6 +232,24 @@ class TestLearnerPromotion(unittest.TestCase):
             self.assertIn(("can", "cannot"), hints)
             self.assertIn(("bit", "built-in"), hints)
 
+            # Common non-stopword dev words (e.g. "string") do NOT fast-track at 1x,
+            # but CAN still become hotwords after 2 corrections (never hard-replaced if wrong is risky).
+            self.assertFalse(learner.observe("str", "string"))
+            self.assertTrue(learner.observe("str", "string"))
+            self.assertIn("string", parse_hotwords(hotwords.read_text(encoding="utf-8").splitlines()))
+            self.assertFalse(replacements.exists())
+
+    def test_extract_corrections_preserves_technical_compound_edits_like_built_in(self) -> None:
+        import importlib.util as _iu
+        if _iu.find_spec("pypinyin") is None:
+            self.skipTest("pypinyin required")
+        self.assertEqual(
+            extract_corrections("这个 built in 功能很好用", "这个 built-in 功能很好用"),
+            [("built in", "built-in")],
+        )
+        # Ordinary punctuation edits are still ignored.
+        self.assertEqual(extract_corrections("你好，世界", "你好！世界"), [])
+
     def test_exact_pair_twice_promotes_both_hotword_and_replacement(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             learner, _, hotwords, replacements = self._make_learner(Path(tmp))
@@ -372,6 +391,15 @@ class TestSoftHintsAutoHotwordPruningAndAsrCap(unittest.TestCase):
             self.assertEqual(pruned_day0, [])
             self.assertEqual(load_auto_hotwords_file(hotwords), ["cursor", "StaleAutoTerm", "ActiveAutoTerm"])
 
+            # Also add an explicit Fn+Shift manual hotkey term into auto section -> MUST NOT be auto-pruned!
+            self.assertTrue(add_hotword_to_file(hotwords, "UserPinnedTerm"))
+            learner.record_auto_hotword_added("UserPinnedTerm", source="manual_hotkey")
+
+            # Add an auto-learned Chinese term -> verify after 30-day prune it requires 2 fresh fixes to re-promote!
+            learner.observe("全码", "全麻")
+            learner.observe("全码", "全麻")
+            self.assertIn("全麻", load_auto_hotwords_file(hotwords))
+
             # Day 15: ActiveAutoTerm is hit in real dictation; cursor is re-learned.
             now[0] += 15 * 86400
             hits = learner.record_hotword_hits("今天用了 ActiveAutoTerm 跑实验，还提到 MyManualTerm")
@@ -381,23 +409,26 @@ class TestSoftHintsAutoHotwordPruningAndAsrCap(unittest.TestCase):
 
             learner.observe("可瑟", "cursor")
 
-            # Day 31: StaleAutoTerm has been unhit for 31 days (>30) -> pruned!
-            # ActiveAutoTerm and cursor were hit/re-learned 16 days ago -> retained!
+            # Day 31: StaleAutoTerm and 全麻 have been unhit for 31 days (>30) -> pruned!
+            # ActiveAutoTerm, cursor, and Fn+Shift UserPinnedTerm -> retained!
             now[0] += 16 * 86400
             pruned_day31 = learner.prune_stale_auto_hotwords(max_idle_days=30)
-            self.assertEqual(pruned_day31, ["StaleAutoTerm"])
+            self.assertEqual(pruned_day31, ["StaleAutoTerm", "全麻"])
 
             content = hotwords.read_text(encoding="utf-8")
             # Manual section & comments MUST be preserved byte-for-byte!
             self.assertTrue(content.startswith(manual_header))
-            self.assertEqual(load_auto_hotwords_file(hotwords), ["cursor", "ActiveAutoTerm"])
+            self.assertEqual(load_auto_hotwords_file(hotwords), ["cursor", "ActiveAutoTerm", "UserPinnedTerm"])
             self.assertIn("MyManualTerm", parse_hotwords(content.splitlines()))
             self.assertIn("手动老词", parse_hotwords(content.splitlines()))
             self.assertIn("staleautoterm", learner.data["archived_hotwords"])
 
-            # Pruned term can be re-learned cleanly in the future.
+            # Pruned English fast-track term re-promotes in 1 fix; pruned Chinese term requires 2 fresh fixes!
             self.assertTrue(learner.observe("思呆欧", "StaleAutoTerm"))
             self.assertIn("StaleAutoTerm", load_auto_hotwords_file(hotwords))
+            self.assertFalse(learner.observe("权码", "全麻"))
+            self.assertTrue(learner.observe("权码", "全麻"))
+            self.assertIn("全麻", load_auto_hotwords_file(hotwords))
 
     def test_default_hotwords_template_slimmed_and_asr_hotword_cap_enforced(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
