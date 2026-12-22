@@ -59,6 +59,7 @@ load_hotwords_file = _textproc.load_hotwords_file
 load_replacements_file = _textproc.load_replacements_file
 merge_hotwords = _textproc.merge_hotwords
 
+DEFAULT_BATCH_MAX_CHARS = _llm_proofread.DEFAULT_BATCH_MAX_CHARS
 LLMConfig = _llm_proofread.LLMConfig
 OpenAICompatibleClient = _llm_proofread.OpenAICompatibleClient
 PlainTextDocument = _llm_proofread.PlainTextDocument
@@ -97,6 +98,7 @@ TIMING = re.compile(r"^\d\d:\d\d:\d\d,\d{3} --> \d\d:\d\d:\d\d,\d{3}$")
 VTT_TIMING = re.compile(r"^(?:\d{2}:)?\d{2}:\d{2}\.\d{3} --> (?:\d{2}:)?\d{2}:\d{2}\.\d{3}")
 MOSS_SPEAKER = re.compile(r"^(S\d+:\s*)")
 YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_URL_ID_SUFFIX_RE = re.compile(r"\s+\[[A-Za-z0-9_-]{11}\]$")
 DEFAULT_URL_AUDIO_FORMAT = "bestaudio/best"
 DEFAULT_URL_FILENAME_TEMPLATE = "%(title).120B [%(id)s].%(ext)s"
 
@@ -160,10 +162,11 @@ def _find_existing_url_transcript_stem(
             if stem.endswith(marker) and (entry / "subtitle.srt").is_file():
                 matches.append(stem)
     else:
+        expected_ext = ".txt" if timestamps else ".md"
         for entry in out.iterdir():
-            if not entry.is_file() or entry.suffix != ".txt":
+            if not entry.is_file() or entry.suffix != expected_ext:
                 continue
-            if entry.name.endswith(".reviewed.txt"):
+            if entry.name.endswith(f".reviewed{expected_ext}"):
                 continue
             stem = entry.stem
             if not stem.endswith(marker):
@@ -351,6 +354,49 @@ def _replace_preserving_speaker(text: str, rules: list[tuple[str, str]], preserv
     return apply_replacements(text, rules)
 
 
+def _markdown_title_from_stem(stem: str) -> str:
+    """Derive a clean single-line Markdown H1 title from an output file stem."""
+    cleaned = _URL_ID_SUFFIX_RE.sub("", stem).strip()
+    title = " ".join((cleaned or stem).splitlines()).strip()
+    return title or stem
+
+
+def _format_markdown_transcript(title: str, body: str) -> str:
+    cleaned_body = body.strip()
+    if not cleaned_body:
+        return f"# {title}\n"
+    return f"# {title}\n\n{cleaned_body}\n"
+
+
+def _split_markdown_heading_and_body(raw: str, fallback_title: str) -> tuple[str, str]:
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    if lines and lines[0].startswith("# "):
+        heading = lines[0][2:].strip() or fallback_title
+        rest = lines[1:]
+        if rest and not rest[0].strip():
+            rest = rest[1:]
+        return heading, "\n".join(rest)
+    return fallback_title, normalized
+
+
+def _apply_replacements_to_md(
+    path: Path,
+    rules: list[tuple[str, str]],
+    *,
+    fallback_title: str,
+) -> None:
+    if not rules:
+        return
+
+    def _transform(raw: str) -> str:
+        heading, body = _split_markdown_heading_and_body(raw, fallback_title)
+        updated_body = apply_replacements(body, rules)
+        return _format_markdown_transcript(heading, updated_body)
+
+    _rewrite_file(path, _transform)
+
+
 def _apply_replacements_to_txt(path: Path, rules: list[tuple[str, str]], preserve_speaker: bool = False) -> None:
     if not rules:
         return
@@ -455,7 +501,8 @@ class _PolishOptions:
     mode: str
     hotwords: list[str]
     llm_config: LLMConfig | None
-    batch_size: int
+    batch_size: int | None
+    max_chars: int | None
     overlap: int
     workers: int | None
 
@@ -472,7 +519,8 @@ def review_with_codex(
     work_dir: Path,
     hotwords: list[str] | None = None,
     *,
-    batch_size: int = 40,
+    batch_size: int | None = None,
+    max_chars: int | None = None,
     overlap: int = 3,
     max_workers: int = 1,
     checkpoint_path: Path | None = None,
@@ -513,6 +561,7 @@ def review_with_codex(
             items,
             _run_batch,
             batch_size=batch_size,
+            max_chars=max_chars,
             overlap=overlap,
             max_workers=max_workers,
             checkpoint_path=checkpoint_path,
@@ -540,7 +589,8 @@ def review_with_claude(
     work_dir: Path,
     hotwords: list[str] | None = None,
     *,
-    batch_size: int = 40,
+    batch_size: int | None = None,
+    max_chars: int | None = None,
     overlap: int = 3,
     max_workers: int = 1,
     checkpoint_path: Path | None = None,
@@ -584,6 +634,7 @@ def review_with_claude(
         items,
         _run_batch,
         batch_size=batch_size,
+        max_chars=max_chars,
         overlap=overlap,
         max_workers=max_workers,
         checkpoint_path=checkpoint_path,
@@ -611,6 +662,7 @@ def _review_items(
                 client,
                 hotwords=options.hotwords,
                 batch_size=options.batch_size,
+                max_chars=options.max_chars,
                 overlap=options.overlap,
                 max_workers=options.workers if options.workers is not None else 4,
                 checkpoint_path=checkpoint_path,
@@ -623,6 +675,7 @@ def _review_items(
             work_dir,
             hotwords=options.hotwords,
             batch_size=options.batch_size,
+            max_chars=options.max_chars,
             overlap=options.overlap,
             max_workers=options.workers if options.workers is not None else 1,
             checkpoint_path=checkpoint_path,
@@ -634,6 +687,7 @@ def _review_items(
         work_dir,
         hotwords=options.hotwords,
         batch_size=options.batch_size,
+        max_chars=options.max_chars,
         overlap=options.overlap,
         max_workers=options.workers if options.workers is not None else 1,
         checkpoint_path=checkpoint_path,
@@ -690,18 +744,19 @@ def write_reviewed(
     print(f"已使用 {mode} 完成转录校订：{txt}（修改 {edits} 条）")
 
 
-def write_reviewed_plain_text(
+def write_reviewed_markdown(
     doc: PlainTextDocument,
     texts: list[str],
     base: Path,
     *,
+    title: str,
     mode: str = "codex",
 ) -> None:
-    txt = base.with_name(base.name + ".txt")
-    txt_body = doc.render(texts)
+    md = base.with_name(base.name + ".md")
+    md_body = _format_markdown_transcript(title, doc.render(texts))
     edits = sum(1 for item, new in zip(doc.items, texts) if item.text != new)
-    txt.write_text(txt_body, encoding="utf-8")
-    print(f"已使用 {mode} 完成转录校订：{txt}（修改 {edits} 处）")
+    md.write_text(md_body, encoding="utf-8")
+    print(f"已使用 {mode} 完成转录校订：{md}（修改 {edits} 处）")
 
 
 _VAD_UNAVAILABLE_EXIT_CODE = 75
@@ -900,7 +955,8 @@ def _write_server_outputs(
 
     if not timestamps:
         text = str(payload.get("text") or "").rstrip()
-        (out / f"{stem}.txt").write_text(text + "\n", encoding="utf-8")
+        title = _markdown_title_from_stem(stem)
+        (out / f"{stem}.md").write_text(_format_markdown_transcript(title, text), encoding="utf-8")
         return
 
     if isinstance(formats.get("json"), str):
@@ -1002,12 +1058,12 @@ def main(argv: list[str] | None = None) -> int:
     ts_group.add_argument(
         "--timestamps",
         action="store_true",
-        help="同时生成带时间轴的字幕与结构化文件（SRT / VTT / TSV / JSON）；默认只生成纯文字稿 TXT",
+        help="同时生成带时间轴的字幕与结构化文件（SRT / VTT / TSV / JSON / TXT）；默认只生成单个干净的 Markdown 文件（.md）",
     )
     ts_group.add_argument(
         "--no-timestamps",
         action="store_true",
-        help="兼容旧参数：默认即只生成纯文字稿 TXT",
+        help="兼容旧参数：默认即只生成单个干净的 Markdown 文件（.md）",
     )
     parser.add_argument("--no-vad", action="store_true", help="关闭 Silero VAD 人声切分与跨段上下文，改用默认切分对比")
     parser.add_argument("--local", action="store_true", help="强制本地独立加载模型运行，跳过正在运行的语音输入共享服务")
@@ -1027,11 +1083,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--api-model", help="API 校订模型名称（也可用 LLM_MODEL / llm.json）")
     parser.add_argument("--api-timeout", type=float, help="单次 API 请求超时秒数（默认 60）")
     parser.add_argument("--polish-workers", type=int, help="校订并发数（api 默认 4，codex 默认 1）")
-    parser.add_argument("--polish-batch-size", type=int, default=40, help="每批校订条数（默认 40）")
+    parser.add_argument(
+        "--polish-max-chars",
+        type=int,
+        default=None,
+        help=f"每批校订字符数预算（默认 {DEFAULT_BATCH_MAX_CHARS}；若显式传入 --polish-batch-size 且未指定本参数则按条数分批）",
+    )
+    parser.add_argument(
+        "--polish-batch-size",
+        type=int,
+        default=None,
+        help="可选：每批校订固定条数上限（兼容旧参数；不传时默认按字符数预算动态分批）",
+    )
     parser.add_argument("--polish-overlap", type=int, default=3, help="跨批附带的只读前文条数（默认 3）")
     parser.add_argument("--force", action="store_true", help="覆盖已有原始转录")
     args = parser.parse_args(argv)
-    if args.polish_batch_size <= 0:
+    if args.polish_max_chars is not None and args.polish_max_chars <= 0:
+        parser.error("--polish-max-chars 必须大于 0")
+    if args.polish_batch_size is not None and args.polish_batch_size <= 0:
         parser.error("--polish-batch-size 必须大于 0")
     if args.polish_overlap < 0:
         parser.error("--polish-overlap 不能为负数")
@@ -1099,6 +1168,7 @@ def main(argv: list[str] | None = None) -> int:
             hotwords=hotword_terms,
             llm_config=llm_config,
             batch_size=args.polish_batch_size,
+            max_chars=args.polish_max_chars,
             overlap=args.polish_overlap,
             workers=args.polish_workers,
         )
@@ -1194,9 +1264,16 @@ def main(argv: list[str] | None = None) -> int:
                 continue
 
             base = out / stem
+            raw_md = out / f"{stem}.md"
             raw_txt = out / f"{stem}.txt"
             raw_srt = out / f"{stem}.srt"
-            if args.force or not raw_txt.exists() or (with_timestamps and not raw_srt.exists()):
+            default_title = _markdown_title_from_stem(stem)
+            needs_transcribe = (
+                args.force or not raw_txt.exists() or not raw_srt.exists()
+                if with_timestamps
+                else args.force or not raw_md.exists()
+            )
+            if needs_transcribe:
                 assert source is not None
                 qwen_options = _QwenRunOptions(
                     model_name=requested_model,
@@ -1268,7 +1345,10 @@ def main(argv: list[str] | None = None) -> int:
                             )
                             payload = json.loads((tmp_out / f"{stem}.json").read_text(encoding="utf-8"))
                             raw_text = str(payload["text"]).rstrip()
-                            raw_txt.write_text(raw_text + "\n", encoding="utf-8")
+                            raw_md.write_text(
+                                _format_markdown_transcript(default_title, raw_text),
+                                encoding="utf-8",
+                            )
 
                 if with_timestamps:
                     _apply_replacements_to_txt(raw_txt, replacement_rules)
@@ -1276,22 +1356,36 @@ def main(argv: list[str] | None = None) -> int:
                     _apply_replacements_to_vtt(out / f"{stem}.vtt", replacement_rules)
                     _apply_replacements_to_tsv(out / f"{stem}.tsv", replacement_rules)
                 else:
-                    _apply_replacements_to_txt(raw_txt, replacement_rules)
+                    _apply_replacements_to_md(raw_md, replacement_rules, fallback_title=default_title)
             else:
-                print(f"沿用已有原始转录：{raw_txt}")
+                reused_path = raw_txt if with_timestamps else raw_md
+                print(f"沿用已有原始转录：{reused_path}")
             if polish_options is not None:
                 checkpoint = base.with_name(base.name + ".polish-cache.json")
                 if not with_timestamps:
-                    doc = split_plain_text(raw_txt.read_text(encoding="utf-8"))
-                    texts = _review_items_or_fallback(
-                        doc.items,
-                        polish_options,
-                        work_dir=out,
-                        checkpoint_path=checkpoint,
+                    heading, body = _split_markdown_heading_and_body(
+                        raw_md.read_text(encoding="utf-8"),
+                        default_title,
                     )
-                    if texts is not None:
-                        texts = [apply_replacements(t, replacement_rules) for t in texts]
-                        write_reviewed_plain_text(doc, texts, base, mode=polish_options.mode)
+                    doc = split_plain_text(body)
+                    if doc.items:
+                        texts = _review_items_or_fallback(
+                            doc.items,
+                            polish_options,
+                            work_dir=out,
+                            checkpoint_path=checkpoint,
+                        )
+                        if texts is not None:
+                            texts = [apply_replacements(t, replacement_rules) for t in texts]
+                            write_reviewed_markdown(
+                                doc,
+                                texts,
+                                base,
+                                title=heading,
+                                mode=polish_options.mode,
+                            )
+                            _unlink_if_exists(checkpoint)
+                    else:
                         _unlink_if_exists(checkpoint)
                 else:
                     cues = read_srt(raw_srt)
