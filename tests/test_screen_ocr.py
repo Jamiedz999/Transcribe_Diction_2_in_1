@@ -28,6 +28,8 @@ from dictation.screen_ocr import (
     DEFAULT_MAX_SCREEN_TEXT_CHARS,
     DEFAULT_MAX_ZH_HOTWORDS,
     DEFAULT_OCR_LANGUAGES,
+    SCREEN_OCR_MENU_TITLE,
+    SCREEN_OCR_MENU_TITLE_NO_PERM,
     VN_RECOGNITION_LEVEL_ACCURATE,
     MacOSScreenOcrBackend,
     OcrLine,
@@ -38,6 +40,7 @@ from dictation.screen_ocr import (
     check_sensitive_screen_target,
     distill_screen_context,
     extract_dynamic_hotwords,
+    format_screen_ocr_menu_title,
     has_screen_capture_permission,
     is_sensitive_screen_target,
     merge_static_and_dynamic_hotwords,
@@ -164,6 +167,12 @@ class TestPermissionAndSensitiveTargetGuard(unittest.TestCase):
         q_err = _FakeQuartzPermission(preflight=True, request=True, fail=True)
         self.assertFalse(has_screen_capture_permission(quartz_module=q_err))
         self.assertFalse(request_screen_capture_permission(quartz_module=q_err))
+
+        # Menu title surfaces missing Screen Recording permission when enabled.
+        self.assertEqual(format_screen_ocr_menu_title(True, True), SCREEN_OCR_MENU_TITLE)
+        self.assertEqual(format_screen_ocr_menu_title(True, False), SCREEN_OCR_MENU_TITLE_NO_PERM)
+        self.assertEqual(format_screen_ocr_menu_title(False, False), SCREEN_OCR_MENU_TITLE)
+        self.assertEqual(format_screen_ocr_menu_title(False, True), SCREEN_OCR_MENU_TITLE)
 
 
 class TestFrontmostWindowSelection(unittest.TestCase):
@@ -1074,11 +1083,15 @@ class TestFlatInstallAndAppWiring(unittest.TestCase):
                         self.state = 0
                     def setState_(self, s):
                         self.state = int(s)
+                    def setTitle_(self, t):
+                        self.title = str(t)
 
                 class _FakeHUD:
                     def __init__(self):
                         self.flashes = []
-                    def show(self, *a, **kw):
+                        self.shows = []
+                    def show(self, mode, text):
+                        self.shows.append((mode, text))
                         return 1
                     def hide(self):
                         pass
@@ -1203,18 +1216,87 @@ class TestFlatInstallAndAppWiring(unittest.TestCase):
                 d = app_mod.Dictation()
                 app_mod.DICT = d
 
-                # 1. Default OFF: starting recording does NOT invoke screen OCR.
-                assert d.settings["screen_ocr"] is False, d.settings
+                # 1. Default settings: pure whole-utterance mode (streaming OFF) + screen_ocr ON.
+                assert d.settings["streaming_dictation"] is False, d.settings
+                assert d.settings["screen_ocr"] is True, d.settings
+
+                # Without Screen Recording permission: starts OCR job smoothly (degrades with no_permission),
+                # does NOT start 1.2s streaming session, HUD shows "录音中", and never spams permission dialog!
+                d.start_recording()
+                assert d.stream_session is None, "default mode must be pure whole-utterance (no streaming)"
+                assert ("rec", "录音中") in fake_hud.shows, fake_hud.shows
+                assert len(ocr_starts) == 1
+                assert perm_state["requests"] == 0
+                d.stop_recording()
+
+                # Menu refresh clearly shows missing Screen Recording permission while screen_ocr is default ON.
+                controller = app_mod.MenuController.alloc().init()
+                item = _FakeMenuItem("看屏取词", "toggleScreenOcr:", "")
+                controller.screen_ocr_item = item
+                controller._refresh_screen_ocr_menu()
+                assert item.state == 1
+                assert "屏幕录制" in item.title, item.title
+
+                # Unauthorized dictation job still pastes cleanly and shows one-time non-blocking HUD guidance.
+                pasted_texts = []
+                app_mod.input_target = lambda: (True, "WeChat")
+                app_mod.can_post_paste_event = lambda: True
+                app_mod.paste_text = pasted_texts.append
+                app_mod.copy_text = lambda _t: None
+                fake_mlx = types.ModuleType("mlx_qwen3_asr")
+                fake_mlx.transcribe = lambda *a, **kw: types.SimpleNamespace(text="ok")
+                sys.modules["mlx_qwen3_asr"] = fake_mlx
+
+                class _FakeGuardResult:
+                    intercepted = False
+                    intercept_reason = None
+                    raw_text = "测试无权限降级粘贴"
+
+                orig_guard = d.vad_guard.transcribe_with_guards
+                d.vad_guard.transcribe_with_guards = lambda audio, sr, **kw: _FakeGuardResult()
+                orig_post = app_mod.postprocess_utterance
+                app_mod.postprocess_utterance = lambda raw_text, **kw: app_mod._postprocess.PostprocessResult(
+                    raw_text=raw_text, cleaned_text=raw_text, final_text=raw_text, used_llm=False
+                )
+                no_perm_job = app_mod._ASRJob(
+                    audio=np.zeros(16000, dtype=np.float32),
+                    sr=16000,
+                    app_name="WeChat",
+                    llm_enabled=False,
+                    screen_ocr_job=_fake_start_ocr(is_secure_field=False),
+                )
+                out_noperm = d._run_dictation_job(object(), no_perm_job)
+                assert out_noperm.final_text == "测试无权限降级粘贴"
+                assert d._pending_screen_ocr_perm_hint is True
+                d.pending = 1
+                d.on_result(out_noperm.final_text, out_noperm.cleaned_text)
+                assert pasted_texts == ["测试无权限降级粘贴"]
+                assert len(fake_hud.flashes) == 1 and "屏幕录制" in fake_hud.flashes[0][0], fake_hud.flashes
+
+                # Second unauthorized dictation does NOT nag with repeated HUD flashes.
+                d._run_dictation_job(object(), no_perm_job)
+                d.pending = 1
+                d.on_result("第二句粘贴", "第二句粘贴")
+                assert pasted_texts == ["测试无权限降级粘贴", "第二句粘贴"]
+                assert len(fake_hud.flashes) == 1, fake_hud.flashes
+                d.vad_guard.transcribe_with_guards = orig_guard
+                app_mod.postprocess_utterance = orig_post
+
+                # 2. Toggling OFF disables Screen OCR; toggling back ON without permission requests ONCE & flashes guidance.
+                controller.toggleScreenOcr_(item)
+                assert d.settings["screen_ocr"] is False
+                assert item.state == 0
+                assert item.title == "看屏取词"
+                ocr_starts.clear()
                 d.start_recording()
                 assert ocr_starts == [], ocr_starts
                 d.stop_recording()
 
-                # 2. Toggling ON without Screen Recording permission requests permission ONCE & flashes guidance.
-                controller = app_mod.MenuController.alloc().init()
-                item = _FakeMenuItem("看屏取词", "toggleScreenOcr:", "")
+                fake_hud.flashes.clear()
                 controller.toggleScreenOcr_(item)
                 assert d.settings["screen_ocr"] is True
                 assert item.state == 1
+                assert "屏幕录制" in item.title
                 assert perm_state["requests"] == 1
                 assert any("屏幕录制" in msg for msg, _, _ in fake_hud.flashes), fake_hud.flashes
                 disk = json.loads(app_mod.SETTINGS_FILE.read_text(encoding="utf-8"))
@@ -1226,8 +1308,19 @@ class TestFlatInstallAndAppWiring(unittest.TestCase):
                 assert perm_state["requests"] == 1
                 d.stop_recording()
 
-                # 4. Grant permission: Fn start triggers screen OCR & feeds dynamic hotwords to streaming context_provider!
+                # 4. Grant permission: menu title clears warning; default whole-utterance starts OCR without streaming;
+                #    opt-in streaming still receives dynamic hotwords via context_provider!
                 perm_state["granted"] = True
+                controller._refresh_screen_ocr_menu()
+                assert item.title == "看屏取词"
+                ocr_starts.clear()
+                d.start_recording()
+                assert len(ocr_starts) == 1
+                assert d._screen_ocr_job is not None
+                assert d.stream_session is None
+                d.stop_recording()
+
+                d.settings["streaming_dictation"] = True
                 ocr_starts.clear()
                 d.start_recording()
                 assert len(ocr_starts) == 1
@@ -1237,6 +1330,7 @@ class TestFlatInstallAndAppWiring(unittest.TestCase):
                 stream_ctx = d.stream_session._context_provider()
                 assert "StaticTerm" in stream_ctx and "ProjectOrion" in stream_ctx and "林致远" in stream_ctx, stream_ctx
                 d.stop_recording()
+                d.settings["streaming_dictation"] = False
 
                 # 5. Password field skips screen OCR (passes is_secure_field=True).
                 secure_state["secure"] = True
@@ -1250,21 +1344,17 @@ class TestFlatInstallAndAppWiring(unittest.TestCase):
                 # 6. _run_dictation_job merges dynamic hotwords into vad_guard & forwards screen_text to postprocess!
                 captured_vad = {{}}
                 captured_post = {{}}
-                class _FakeGuardResult:
+                class _FakeGuardResult2:
                     intercepted = False
                     intercept_reason = None
                     raw_text = "请把 ProjectOrion 接入 ClickHouse"
-                d.vad_guard.transcribe_with_guards = lambda audio, sr, **kw: (captured_vad.update(kw) or _FakeGuardResult())
+                d.vad_guard.transcribe_with_guards = lambda audio, sr, **kw: (captured_vad.update(kw) or _FakeGuardResult2())
                 def _fake_post(raw_text, **kw):
                     captured_post.update(kw)
                     return app_mod._postprocess.PostprocessResult(
                         raw_text=raw_text, cleaned_text=raw_text, final_text=raw_text, used_llm=False
                     )
                 app_mod.postprocess_utterance = _fake_post
-                # Provide dummy mlx_qwen3_asr so _run_dictation_job's local import succeeds cleanly.
-                fake_mlx = types.ModuleType("mlx_qwen3_asr")
-                fake_mlx.transcribe = lambda *a, **kw: types.SimpleNamespace(text="ok")
-                sys.modules["mlx_qwen3_asr"] = fake_mlx
 
                 job = app_mod._ASRJob(
                     audio=np.zeros(16000, dtype=np.float32),
@@ -1280,10 +1370,12 @@ class TestFlatInstallAndAppWiring(unittest.TestCase):
                 assert captured_post["hotwords"] == ["StaticTerm", "ProjectOrion", "ClickHouse", "林致远"], captured_post
                 assert "BOTTOM: 林致远用 ClickHouse" in captured_post["screen_text"], captured_post
 
-                # 7. Verify exact menu item title ("看屏取词") & selector exist in app.py source.
+                # 7. Verify exact menu item title ("看屏取词") & selector exist in app.py source,
+                #    and NO cloud polish style switcher was added to the menu.
                 app_src = (repo_root / "dictation" / "app.py").read_text(encoding="utf-8")
                 assert '"看屏取词", "toggleScreenOcr:"' in app_src
                 assert "看屏取词（实验）" not in app_src
+                assert "润色风格" not in app_src
                 print("SCREEN_OCR_APP_WIRING_OK")
                 """
             )

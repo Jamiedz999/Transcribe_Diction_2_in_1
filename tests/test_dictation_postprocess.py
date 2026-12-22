@@ -34,7 +34,8 @@ class TestDictationSettings(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             settings_file = Path(tmp) / "settings.json"
 
-            # Missing file falls back to safe offline defaults (streaming + auto_mute_output enabled by default).
+            # Missing file falls back to safe offline defaults (whole-utterance mode,
+            # auto_mute_output enabled, and screen_ocr enabled by default).
             initial = load_settings(settings_file)
             self.assertEqual(
                 initial,
@@ -42,14 +43,14 @@ class TestDictationSettings(unittest.TestCase):
                     "echo_cancel": False,
                     "auto_mute_output": True,
                     "llm_polish": False,
-                    "streaming_dictation": True,
-                    "screen_ocr": False,
+                    "streaming_dictation": False,
+                    "screen_ocr": True,
                 },
             )
             self.assertFalse(DEFAULT_SETTINGS["llm_polish"])
-            self.assertTrue(DEFAULT_SETTINGS["streaming_dictation"])
+            self.assertFalse(DEFAULT_SETTINGS["streaming_dictation"])
             self.assertTrue(DEFAULT_SETTINGS["auto_mute_output"])
-            self.assertFalse(DEFAULT_SETTINGS["screen_ocr"])
+            self.assertTrue(DEFAULT_SETTINGS["screen_ocr"])
 
             # Existing legacy settings file with only echo_cancel=True keeps echo_cancel
             # and disables auto_mute_output deterministically so existing users aren't unexpectedly muted.
@@ -61,8 +62,8 @@ class TestDictationSettings(unittest.TestCase):
                     "echo_cancel": True,
                     "auto_mute_output": False,
                     "llm_polish": False,
-                    "streaming_dictation": True,
-                    "screen_ocr": False,
+                    "streaming_dictation": False,
+                    "screen_ocr": True,
                 },
             )
 
@@ -75,25 +76,25 @@ class TestDictationSettings(unittest.TestCase):
                     "echo_cancel": True,
                     "auto_mute_output": False,
                     "llm_polish": True,
-                    "streaming_dictation": True,
-                    "screen_ocr": False,
+                    "streaming_dictation": False,
+                    "screen_ocr": True,
                 },
             )
 
-            # Toggling streaming_dictation off persists across restarts (battery-saving mode).
-            self.assertFalse(toggle_setting(settings_file, legacy, "streaming_dictation"))
+            # Toggling streaming_dictation on persists across restarts when user opts in.
+            self.assertTrue(toggle_setting(settings_file, legacy, "streaming_dictation"))
             self.assertEqual(
                 load_settings(settings_file),
                 {
                     "echo_cancel": True,
                     "auto_mute_output": False,
                     "llm_polish": True,
-                    "streaming_dictation": False,
-                    "screen_ocr": False,
+                    "streaming_dictation": True,
+                    "screen_ocr": True,
                 },
             )
 
-            # Toggling llm_polish off again returns to purely offline mode while keeping streaming_dictation off.
+            # Toggling llm_polish off again returns to purely offline mode while keeping streaming_dictation on.
             self.assertFalse(toggle_setting(settings_file, legacy, "llm_polish"))
             self.assertEqual(
                 load_settings(settings_file),
@@ -101,16 +102,16 @@ class TestDictationSettings(unittest.TestCase):
                     "echo_cancel": True,
                     "auto_mute_output": False,
                     "llm_polish": False,
-                    "streaming_dictation": False,
-                    "screen_ocr": False,
+                    "streaming_dictation": True,
+                    "screen_ocr": True,
                 },
             )
 
-            # Toggling screen_ocr on and off persists across restarts.
-            self.assertTrue(toggle_setting(settings_file, legacy, "screen_ocr"))
-            self.assertTrue(load_settings(settings_file)["screen_ocr"])
+            # Toggling screen_ocr off and back on persists across restarts.
             self.assertFalse(toggle_setting(settings_file, legacy, "screen_ocr"))
             self.assertFalse(load_settings(settings_file)["screen_ocr"])
+            self.assertTrue(toggle_setting(settings_file, legacy, "screen_ocr"))
+            self.assertTrue(load_settings(settings_file)["screen_ocr"])
 
     def test_auto_mute_output_defaults_on_and_enforces_mutual_exclusion_with_echo_cancel(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -171,8 +172,8 @@ class TestDictationSettings(unittest.TestCase):
                         "echo_cancel": False,
                         "auto_mute_output": True,
                         "llm_polish": False,
-                        "streaming_dictation": True,
-                        "screen_ocr": False,
+                        "streaming_dictation": False,
+                        "screen_ocr": True,
                     },
                 )
 

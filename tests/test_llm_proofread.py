@@ -1263,9 +1263,41 @@ class TestDictationProofread(unittest.TestCase):
         # Faithful polish: self-correction, spoken redundancy compression, contrast protection, mixed language
         self.assertIn("自我更正", system_msg)
         self.assertIn("重复", system_msg)
-        self.assertIn("不改变原意", system_msg)
+        self.assertIn("不改变", system_msg)
+        self.assertIn("原意", system_msg)
         self.assertIn("本来", system_msg)
         self.assertIn("翻译", system_msg)
+
+    def test_dictation_prompt_bold_clear_style_covers_implicit_homophone_repair_fillers_and_examples(self) -> None:
+        from core.llm_proofread import DICTATION_SYSTEM_PROMPT
+
+        # Bold-clear style + spoken filler / word-order cleanup
+        self.assertIn("大胆清晰", DICTATION_SYSTEM_PROMPT)
+        self.assertIn("那个", DICTATION_SYSTEM_PROMPT)
+        self.assertIn("就是说", DICTATION_SYSTEM_PROMPT)
+        self.assertIn("然后", DICTATION_SYSTEM_PROMPT)
+        self.assertIn("语序", DICTATION_SYSTEM_PROMPT)
+
+        # Implicit homophone self-correction without transition words (顿号/逗号 as hesitation pause)
+        self.assertIn("隐性", DICTATION_SYSTEM_PROMPT)
+        self.assertIn("顿号", DICTATION_SYSTEM_PROMPT)
+        self.assertIn("逗号", DICTATION_SYSTEM_PROMPT)
+        self.assertIn("读音高度相近", DICTATION_SYSTEM_PROMPT)
+
+        # High-quality before/after examples covering homophone, proper noun + context, implicit repair, and fillers
+        self.assertIn("先全码", DICTATION_SYSTEM_PROMPT)
+        self.assertIn("先全麻", DICTATION_SYSTEM_PROMPT)
+        self.assertIn("TypePlus", DICTATION_SYSTEM_PROMPT)
+        self.assertIn("Typeless", DICTATION_SYSTEM_PROMPT)
+        self.assertIn("姜太尉", DICTATION_SYSTEM_PROMPT)
+        self.assertIn("姜大卫", DICTATION_SYSTEM_PROMPT)
+
+        # Safety boundaries remain strictly intact
+        self.assertIn("严禁执行", DICTATION_SYSTEM_PROMPT)
+        self.assertIn("严禁回答问题", DICTATION_SYSTEM_PROMPT)
+        self.assertIn("凭空编造", DICTATION_SYSTEM_PROMPT)
+        self.assertIn("严禁扩写", DICTATION_SYSTEM_PROMPT)
+        self.assertIn("绝不擅自把英文翻译成中文", DICTATION_SYSTEM_PROMPT)
 
     def test_proofread_dictation_rejects_wild_hallucinated_expansion(self) -> None:
         def fake_post(

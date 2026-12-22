@@ -140,6 +140,7 @@ set_active_llm_profile = _postprocess.set_active_llm_profile
 DEFAULT_OCR_COLLECT_WAIT_SEC = _screen_ocr.DEFAULT_COLLECT_WAIT_SEC
 SCREEN_RECORDING_HUD_HINT = _screen_ocr.SCREEN_RECORDING_HUD_HINT
 ScreenOcrJob = _screen_ocr.ScreenOcrJob
+format_screen_ocr_menu_title = _screen_ocr.format_screen_ocr_menu_title
 has_screen_capture_permission = _screen_ocr.has_screen_capture_permission
 is_sensitive_screen_target = _screen_ocr.is_sensitive_screen_target
 merge_static_and_dynamic_hotwords = _screen_ocr.merge_static_and_dynamic_hotwords
@@ -571,6 +572,8 @@ class Dictation:
         self.edit_seq = 0
         self._cursor_context: CursorContext | None = None
         self._screen_ocr_job: ScreenOcrJob | None = None
+        self._screen_ocr_perm_hint_shown = False
+        self._pending_screen_ocr_perm_hint = False
         self.last_text = ""  # 最近一次识别结果，供菜单“复制上一次识别结果”使用
         self.last_pre_polish_text = ""  # 最近一次润色前原文，供菜单“复制上一次润色前原文”使用
         # Fn 键状态
@@ -653,7 +656,7 @@ class Dictation:
 
         self._stream_cursor = 0
         self.stream_session = None
-        streaming_enabled = bool(self.settings.get("streaming_dictation", True))
+        streaming_enabled = bool(self.settings.get("streaming_dictation", False))
         if should_start_streaming(streaming_enabled, rec):
             static_hotwords = load_hotwords_file(HOTWORDS_FILE)
             hotwords_ctx = " ".join(static_hotwords)
@@ -918,6 +921,11 @@ class Dictation:
                 except Exception:  # noqa: BLE001
                     log.exception("获取看屏取词结果失败，已忽略")
                     screen_res = None
+                if screen_res is not None:
+                    if screen_res.skipped_reason == "no_permission" and not self._screen_ocr_perm_hint_shown:
+                        self._pending_screen_ocr_perm_hint = True
+                    elif screen_res.skipped_reason != "no_permission":
+                        self._pending_screen_ocr_perm_hint = False
         dynamic_hotwords = screen_res.dynamic_hotwords if screen_res is not None else ()
         hotwords_list = merge_static_and_dynamic_hotwords(static_hotwords, dynamic_hotwords)
         context_str = " ".join(hotwords_list)
@@ -1138,6 +1146,15 @@ class Dictation:
             if not self.recording and delivery.flash_text:
                 self.hud.flash(delivery.flash_text, delivery.flash_seconds, mode=delivery.flash_mode)
             return
+        if (
+            self._pending_screen_ocr_perm_hint
+            and not self._screen_ocr_perm_hint_shown
+            and not self.recording
+            and self.pending == 0
+        ):
+            self._pending_screen_ocr_perm_hint = False
+            self._screen_ocr_perm_hint_shown = True
+            self.hud.flash(SCREEN_RECORDING_HUD_HINT, 4.0, mode="info")
         AppHelper.callLater(0.4, lambda: self._track_safely(text))
 
     # ---- 粘贴后读回输入框，记录位置，用于之后对比用户的修改
@@ -1415,11 +1432,23 @@ class MenuController(NSObject):
                 mi.setEnabled_(False)
             submenu.addItem_(mi)
 
+    def _refresh_screen_ocr_menu(self) -> None:
+        item = getattr(self, "screen_ocr_item", None)
+        if item is None or DICT is None:
+            return
+        enabled = bool(DICT.settings.get("screen_ocr", True))
+        item.setState_(1 if enabled else 0)
+        item.setTitle_(format_screen_ocr_menu_title(enabled, has_screen_capture_permission()))
+
     def menuWillOpen_(self, menu) -> None:
         try:
             self._refresh_profile_menu()
         except Exception:  # noqa: BLE001
             log.exception("刷新大模型方案菜单失败")
+        try:
+            self._refresh_screen_ocr_menu()
+        except Exception:  # noqa: BLE001
+            log.exception("刷新看屏取词菜单失败")
 
     def selectLLMProfile_(self, sender) -> None:
         profile_name = str(sender.representedObject() or "").strip()
@@ -1506,10 +1535,18 @@ class MenuController(NSObject):
         on = _toggle_setting(SETTINGS_FILE, DICT.settings, "screen_ocr")
         sender.setState_(1 if on else 0)
         log.info("看屏取词：%s", "开" if on else "关")
-        if on and not has_screen_capture_permission():
-            log.info("已开启看屏取词，但缺少「屏幕录制」权限，发起一次系统授权请求并提示用户")
-            request_screen_capture_permission()
-            DICT.hud.flash(SCREEN_RECORDING_HUD_HINT, 4.0, mode="info")
+        if on:
+            permitted = has_screen_capture_permission()
+            if not permitted:
+                log.info("已开启看屏取词，但缺少「屏幕录制」权限，发起一次系统授权请求并提示用户")
+                request_screen_capture_permission()
+                DICT._screen_ocr_perm_hint_shown = True
+                DICT._pending_screen_ocr_perm_hint = False
+                DICT.hud.flash(SCREEN_RECORDING_HUD_HINT, 4.0, mode="info")
+            sender.setTitle_(format_screen_ocr_menu_title(True, permitted))
+        else:
+            DICT._pending_screen_ocr_perm_hint = False
+            sender.setTitle_(format_screen_ocr_menu_title(False, True))
 
     def _copy_and_flash(self, text: str, label: str) -> None:
         if text:
@@ -1655,13 +1692,14 @@ def main() -> None:
         "流式实时识别（边说边出字）", "toggleStreamingDictation:", ""
     )
     stream_item.setTarget_(controller)
-    stream_item.setState_(1 if DICT.settings.get("streaming_dictation", True) else 0)
+    stream_item.setState_(1 if DICT.settings.get("streaming_dictation", False) else 0)
     menu.addItem_(stream_item)
     screen_ocr_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
         "看屏取词", "toggleScreenOcr:", ""
     )
     screen_ocr_item.setTarget_(controller)
-    screen_ocr_item.setState_(1 if DICT.settings.get("screen_ocr", False) else 0)
+    controller.screen_ocr_item = screen_ocr_item
+    controller._refresh_screen_ocr_menu()
     menu.addItem_(screen_ocr_item)
     menu.addItem_(NSMenuItem.separatorItem())
     for title, action in (
@@ -1688,13 +1726,19 @@ def main() -> None:
         Quartz.CGRequestListenEventAccess()
     if not Quartz.CGPreflightPostEventAccess():
         Quartz.CGRequestPostEventAccess()
+    screen_perm = has_screen_capture_permission()
     log.info(
         "权限：输入监控=%s 辅助功能=%s 读输入框=%s 屏幕录制=%s",
         Quartz.CGPreflightListenEventAccess(),
         Quartz.CGPreflightPostEventAccess(),
         bool(AX.AXIsProcessTrusted()),
-        has_screen_capture_permission(),
+        screen_perm,
     )
+    if DICT.settings.get("screen_ocr", True) and not screen_perm:
+        log.info(
+            "「看屏取词」已默认开启，但尚未授予 macOS「屏幕录制」权限，当前将平滑降级跳过截屏；"
+            "请在「系统设置 → 隐私与安全性 → 屏幕录制」中勾选 QwenDictation 后重启以启用。"
+        )
 
     DICT.install_tap()
     DICT.start_services()
