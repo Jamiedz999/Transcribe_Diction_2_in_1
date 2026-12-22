@@ -42,8 +42,8 @@ DEFAULT_SETTINGS: dict[str, bool] = {
     "echo_cancel": False,
     "auto_mute_output": True,
     "llm_polish": False,
-    "streaming_dictation": True,
-    "screen_ocr": False,
+    "streaming_dictation": False,
+    "screen_ocr": True,
 }
 MUTUALLY_EXCLUSIVE_SETTINGS: dict[str, tuple[str, ...]] = {
     "auto_mute_output": ("echo_cancel",),

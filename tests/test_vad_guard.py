@@ -1271,5 +1271,186 @@ class TestGuardedTranscriptionPipeline(unittest.TestCase):
             self.assertIn("UNIFIED_AUDIO_PIPELINE_OK", proc.stdout)
 
 
+class TestLongUtteranceVadChunkingRelay(unittest.TestCase):
+    def test_utterances_within_35s_run_as_single_whole_utterance_even_with_edge_padding(self) -> None:
+        sr = 16000
+        # 36.0s clip: 0.8s lead silence + 34.4s voiced speech (<= 35s) + 0.8s tail silence.
+        # Even though 34.4s + 0.45s*2 edge padding = 35.3s, unpadded speech span is <= 35s -> SINGLE batch call!
+        clip = np.zeros(int(36.0 * sr), dtype=np.float32)
+        clip[int(0.8 * sr) : int(35.2 * sr)] = _make_voiced_speech(34.4, f0_hz=170.0, sr=sr, rms=0.10)
+
+        guard = DictationVadGuard(vad_factory=lambda: _EnergyFakeVad(rms_threshold=0.02))
+        calls: list[tuple[float, str]] = []
+
+        def batch_fn(audio, audio_sr, ctx):
+            calls.append((len(audio) / float(audio_sr), ctx))
+            return "这是一段三十四秒左右的完整单次整段识别结果。"
+
+        res = guard.transcribe_with_guards(
+            clip,
+            sr,
+            batch_transcribe=batch_fn,
+            hotwords=["Typeless"],
+            context_str="Typeless",
+            streaming_session=None,
+        )
+        self.assertFalse(res.intercepted)
+        self.assertEqual(res.long_utterance_chunks, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], "Typeless")
+        self.assertEqual(res.raw_text, "这是一段三十四秒左右的完整单次整段识别结果。")
+
+    def test_over_35s_utterance_splits_at_vad_pauses_into_20_to_35s_chunks_with_rolling_context(self) -> None:
+        sr = 16000
+        # 52.0s recording:
+        # [0.0, 1.0) silence, [1.0, 24.0) speech1 (23s), [24.0, 25.2) natural pause (1.2s),
+        # [25.2, 50.2) speech2 (25s), [50.2, 52.0) silence.
+        clip = np.zeros(int(52.0 * sr), dtype=np.float32)
+        clip[int(1.0 * sr) : int(24.0 * sr)] = _make_voiced_speech(23.0, f0_hz=165.0, sr=sr, rms=0.10)
+        clip[int(25.2 * sr) : int(50.2 * sr)] = _make_voiced_speech(25.0, f0_hz=175.0, sr=sr, rms=0.10)
+
+        guard = DictationVadGuard(vad_factory=lambda: _EnergyFakeVad(rms_threshold=0.02))
+        chunk_calls: list[tuple[float, str]] = []
+        outputs = ["第一段讲完了核心架构设计。", "第二段继续补充部署细节。"]
+
+        def batch_fn(audio, audio_sr, ctx):
+            idx = len(chunk_calls)
+            chunk_calls.append((len(audio) / float(audio_sr), ctx))
+            return outputs[idx] if idx < len(outputs) else ""
+
+        with self.assertLogs("qwen-dictation", level="INFO") as cm:
+            res = guard.transcribe_with_guards(
+                clip,
+                sr,
+                batch_transcribe=batch_fn,
+                hotwords=["Qwen3-ASR", "Typeless"],
+                context_str="Qwen3-ASR Typeless",
+                streaming_session=None,
+            )
+
+        self.assertFalse(res.intercepted)
+        self.assertEqual(res.long_utterance_chunks, 2)
+        self.assertEqual(len(chunk_calls), 2)
+        # Both chunks must lie cleanly inside 20~35s!
+        for dur_sec, _ in chunk_calls:
+            self.assertGreaterEqual(dur_sec, 20.0)
+            self.assertLessEqual(dur_sec, 35.0)
+        # Chunk 1 gets hotwords only; Chunk 2 gets hotwords + trailing rolling context from Chunk 1.
+        self.assertEqual(chunk_calls[0][1], "Qwen3-ASR Typeless")
+        self.assertIn("Qwen3-ASR Typeless", chunk_calls[1][1])
+        self.assertIn("第一段讲完了核心架构设计。", chunk_calls[1][1])
+        self.assertEqual(res.raw_text, "第一段讲完了核心架构设计。第二段继续补充部署细节。")
+        self.assertTrue(any("超长语音保护" in line for line in cm.output), cm.output)
+
+    def test_over_35s_continuous_speech_without_long_pause_splits_at_lowest_prob_dip(self) -> None:
+        sr = 16000
+        # 46.0s continuous speech without a >=400ms silence gap, with a brief low-prob dip at 26.0s.
+        clip = _make_voiced_speech(46.0, f0_hz=170.0, sr=sr, rms=0.10)
+
+        class _DipVad:
+            def predict_probabilities(self, waveform, *, sample_rate=16000):
+                n_frames = (len(waveform) + 511) // 512
+                probs = [0.92] * n_frames
+                dip_frame = int(round(26.0 * sample_rate / 512))
+                if 0 <= dip_frame < n_frames:
+                    probs[dip_frame] = 0.42  # still >= neg_threshold (0.35), so single continuous span
+                return probs
+
+        guard = DictationVadGuard(vad_factory=lambda: _DipVad())
+        chunk_durs: list[float] = []
+        chunk_ctxs: list[str] = []
+
+        def batch_fn(audio, audio_sr, ctx):
+            chunk_durs.append(len(audio) / float(audio_sr))
+            chunk_ctxs.append(ctx)
+            return f"Part{len(chunk_durs)}."
+
+        res = guard.transcribe_with_guards(
+            clip,
+            sr,
+            batch_transcribe=batch_fn,
+            context_str="FastAPI",
+            streaming_session=None,
+        )
+        self.assertFalse(res.intercepted)
+        self.assertEqual(res.long_utterance_chunks, 2)
+        self.assertEqual(len(chunk_durs), 2)
+        self.assertAlmostEqual(chunk_durs[0], 26.0, delta=0.5)
+        self.assertAlmostEqual(chunk_durs[1], 20.0, delta=0.5)
+        self.assertAlmostEqual(sum(chunk_durs), 46.0, delta=0.2)
+        self.assertEqual(chunk_ctxs[0], "FastAPI")
+        self.assertIn("Part1.", chunk_ctxs[1])
+        self.assertEqual(res.raw_text, "Part1. Part2.")
+
+    def test_over_35s_degraded_vad_falls_back_to_balanced_20_to_35s_slices_with_rolling_context(self) -> None:
+        sr = 16000
+        clip = _make_voiced_speech(50.0, f0_hz=160.0, sr=sr, rms=0.10)
+
+        def broken_factory():
+            raise VadUnavailableError("no silero onnx")
+
+        guard = DictationVadGuard(vad_factory=broken_factory)
+        chunk_durs: list[float] = []
+        chunk_ctxs: list[str] = []
+
+        def batch_fn(audio, audio_sr, ctx):
+            chunk_durs.append(len(audio) / float(audio_sr))
+            chunk_ctxs.append(ctx)
+            return "前半段内容。" if len(chunk_durs) == 1 else "后半段内容。"
+
+        with self.assertLogs("qwen-dictation", level="INFO") as cm:
+            res = guard.transcribe_with_guards(
+                clip,
+                sr,
+                batch_transcribe=batch_fn,
+                context_str="PyTorch",
+                streaming_session=None,
+            )
+        self.assertFalse(res.intercepted)
+        self.assertTrue(res.vad_analysis.degraded)
+        self.assertEqual(res.long_utterance_chunks, 2)
+        self.assertAlmostEqual(chunk_durs[0], 25.0, delta=0.5)
+        self.assertAlmostEqual(chunk_durs[1], 25.0, delta=0.5)
+        self.assertIn("前半段内容。", chunk_ctxs[1])
+        self.assertEqual(res.raw_text, "前半段内容。后半段内容。")
+        self.assertTrue(any("VAD 降级回退为均衡切分" in line for line in cm.output), cm.output)
+        self.assertFalse(any("按 Silero VAD 停顿切分为" in line for line in cm.output), cm.output)
+
+    def test_over_35s_hotword_dump_retry_keeps_chunking_with_empty_base_context(self) -> None:
+        sr = 16000
+        clip = np.zeros(int(50.0 * sr), dtype=np.float32)
+        clip[int(0.5 * sr) : int(23.5 * sr)] = _make_voiced_speech(23.0, f0_hz=170.0, sr=sr, rms=0.10)
+        clip[int(24.8 * sr) : int(49.5 * sr)] = _make_voiced_speech(24.7, f0_hz=175.0, sr=sr, rms=0.10)
+
+        guard = DictationVadGuard(vad_factory=lambda: _EnergyFakeVad(rms_threshold=0.02))
+        hotwords = ["Alpha", "Beta", "Gamma", "Delta"]
+        seen_calls: list[tuple[float, str]] = []
+
+        def batch_fn(audio, audio_sr, ctx):
+            seen_calls.append((len(audio) / float(audio_sr), ctx))
+            if "Alpha" in ctx:
+                return "Alpha Beta" if len(seen_calls) == 1 else "Gamma Delta"
+            return "真实第一段。" if len(seen_calls) == 3 else "真实第二段。"
+
+        res = guard.transcribe_with_guards(
+            clip,
+            sr,
+            batch_transcribe=batch_fn,
+            hotwords=hotwords,
+            context_str=" ".join(hotwords),
+            streaming_session=None,
+        )
+        self.assertFalse(res.intercepted)
+        self.assertTrue(res.hotword_dump_retried)
+        self.assertEqual(res.long_utterance_chunks, 2)
+        # 2 initial chunks + 2 unbiased retry chunks (all <= 35s!)
+        self.assertEqual(len(seen_calls), 4)
+        for dur_sec, _ in seen_calls:
+            self.assertLessEqual(dur_sec, 35.0)
+        self.assertEqual(seen_calls[2][1], "")
+        self.assertEqual(seen_calls[3][1], "真实第一段。")
+        self.assertEqual(res.raw_text, "真实第一段。真实第二段。")
+
+
 if __name__ == "__main__":
     unittest.main()

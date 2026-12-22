@@ -677,15 +677,16 @@ class TestOutputMuteInstallAndAppWiring(unittest.TestCase):
                 backend = FakeBackend(muted=False)
                 d.output_mute = OutputMuteGuard(backend=backend, logger=app_mod.log)
 
-                # 1. Default settings: auto_mute_output=True, echo_cancel=False, streaming_dictation=True.
+                # 1. Default settings: auto_mute_output=True, echo_cancel=False, streaming_dictation=False.
                 assert d.settings["auto_mute_output"] is True, d.settings
                 assert d.settings["echo_cancel"] is False, d.settings
+                assert d.settings["streaming_dictation"] is False, d.settings
 
-                # Start recording -> mutes BEFORE raw_start, uses RawRecorder, starts streaming session!
+                # Start recording in default whole-utterance mode -> mutes BEFORE raw_start, uses RawRecorder, no streaming!
                 d.start_recording()
                 assert backend.muted is True
                 assert d.recording is True
-                assert d.stream_session is not None, "streaming must stay enabled with auto_mute_output=True"
+                assert d.stream_session is None, "default mode must be pure whole-utterance (streaming off)"
                 assert events == ["set_mute:True", "raw_start"], events
 
                 # Stop recording -> stops recorder FIRST, then restores unmuted even on short clip!
@@ -693,6 +694,16 @@ class TestOutputMuteInstallAndAppWiring(unittest.TestCase):
                 assert backend.muted is False
                 assert d.recording is False
                 assert events == ["set_mute:True", "raw_start", "raw_stop", "set_mute:False"], events
+
+                # Opt-in streaming_dictation=True still works seamlessly alongside auto_mute_output=True!
+                events.clear()
+                d.settings["streaming_dictation"] = True
+                d.start_recording()
+                assert backend.muted is True
+                assert d.stream_session is not None, "opt-in streaming must stay enabled with auto_mute_output=True"
+                d.stop_recording()
+                assert backend.muted is False
+                d.settings["streaming_dictation"] = False
 
                 # 2. Already muted before recording -> stays muted after stop!
                 events.clear()

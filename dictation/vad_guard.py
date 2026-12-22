@@ -87,6 +87,15 @@ class VadGuardConfig:
     hotword_dump_max_between_chars: int = 3
     hotword_dump_min_coverage: float = 0.55
 
+    # Long-utterance (>35s) Silero VAD 20-35s chunking + rolling context relay
+    long_utterance_max_sec: float = 35.0
+    long_utterance_target_min_sec: float = 20.0
+    long_utterance_target_max_sec: float = 35.0
+    long_utterance_speech_pad_ms: int = 150
+    long_utterance_max_internal_silence_sec: float = 2.0
+    long_utterance_rolling_context_chars: int = 120
+    long_utterance_rolling_context_sentences: int = 2
+
 
 @dataclass(frozen=True)
 class BoostResult:
@@ -157,6 +166,7 @@ class VadAnalysisResult:
     periodicity: VocalPeriodicityResult | None = None
     degraded: bool = False
     degraded_reason: str | None = None
+    frame_probs: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -173,6 +183,7 @@ class GuardedTranscriptionResult:
     vad_analysis: VadAnalysisResult
     hotword_dump: HotwordDumpResult | None = None
     hallucination_check: HallucinationCheckResult | None = None
+    long_utterance_chunks: int = 1
 
 
 def _compute_active_rms(arr: np.ndarray, sample_rate: int) -> float:
@@ -739,6 +750,166 @@ def _apply_normalizer(
     )
 
 
+def _join_chunk_texts(parts: Sequence[str]) -> str:
+    """Join multi-chunk ASR texts cleanly without inserting spurious spaces between CJK chars."""
+    out = ""
+    for raw in parts:
+        piece = (raw or "").strip()
+        if not piece:
+            continue
+        if not out:
+            out = piece
+            continue
+        prev_ch = out[-1]
+        next_ch = piece[0]
+        need_space = (
+            prev_ch.isascii()
+            and next_ch.isascii()
+            and (prev_ch.isalnum() or prev_ch in ",.;:!?)]}")
+            and (next_ch.isalnum() or next_ch in "([{\"'")
+        )
+        out = f"{out} {piece}" if need_space else f"{out}{piece}"
+    return out
+
+
+def _compute_utterance_span_sec(
+    vad_res: VadAnalysisResult,
+    batch_audio_len: int,
+    sample_rate: int,
+) -> float:
+    """Return effective speech-to-speech span duration in seconds (unpadded when VAD spans exist)."""
+    if vad_res.raw_spans:
+        return max(
+            0.0,
+            (int(vad_res.raw_spans[-1].end_sample) - int(vad_res.raw_spans[0].start_sample)) / float(SAMPLE_RATE),
+        )
+    return float(batch_audio_len) / float(sample_rate) if sample_rate > 0 else 0.0
+
+
+def _balanced_window_slices(
+    total_samples: int,
+    *,
+    sample_rate: int,
+    min_sec: float,
+    max_sec: float,
+) -> list[tuple[int, int]]:
+    """Fallback balanced 20-35s window slicing when VAD spans are unavailable (degraded/F0 rescue)."""
+    if total_samples <= 0:
+        return []
+    min_s = max(1, int(round(min_sec * sample_rate)))
+    max_s = max(min_s, int(round(max_sec * sample_rate)))
+    mid_s = max(min_s, (min_s + max_s) // 2)
+    slices: list[tuple[int, int]] = []
+    cur = 0
+    while cur < total_samples:
+        rem = total_samples - cur
+        if rem <= max_s:
+            slices.append((cur, total_samples))
+            break
+        if rem <= 2 * max_s and rem >= 2 * min_s:
+            cut = cur + rem // 2
+        else:
+            cut = cur + mid_s
+        if cut <= cur:
+            cut = min(total_samples, cur + max(1, max_s))
+        slices.append((cur, cut))
+        cur = cut
+    return slices
+
+
+def _plan_long_utterance_slices(
+    vad_res: VadAnalysisResult,
+    batch_audio_len: int,
+    sample_rate: int,
+    config: VadGuardConfig,
+) -> tuple[list[tuple[int, int]], bool]:
+    """Return ``(slices, used_vad_pauses)`` inside `batch_audio`; single slice when utterance <= 35s."""
+    if batch_audio_len <= 0 or sample_rate <= 0:
+        return [], False
+
+    span_sec = _compute_utterance_span_sec(vad_res, batch_audio_len, sample_rate)
+    if span_sec <= config.long_utterance_max_sec:
+        return [(0, int(batch_audio_len))], False
+
+    if vad_res.raw_spans and _vad_transcribe is not None:
+        trim_end_16k = max(0, int(round(vad_res.trim_end_sec * SAMPLE_RATE)))
+        total_16k = max(
+            trim_end_16k,
+            int(round(vad_res.original_duration_sec * SAMPLE_RATE)),
+            int(vad_res.raw_spans[-1].end_sample),
+        )
+        group_cfg = _vad_transcribe.VadConfig(
+            threshold=config.vad_threshold,
+            neg_threshold=config.vad_neg_threshold,
+            min_speech_ms=config.vad_min_speech_ms,
+            min_silence_ms=config.vad_min_silence_ms,
+            speech_pad_ms=config.long_utterance_speech_pad_ms,
+            target_min_sec=config.long_utterance_target_min_sec,
+            target_max_sec=config.long_utterance_target_max_sec,
+            max_internal_silence_sec=config.long_utterance_max_internal_silence_sec,
+            rolling_context_chars=config.long_utterance_rolling_context_chars,
+            rolling_context_sentences=config.long_utterance_rolling_context_sentences,
+        )
+        if vad_res.frame_probs:
+            spans_for_group = _vad_transcribe.extract_speech_spans(
+                vad_res.frame_probs,
+                total_samples=total_16k,
+                sample_rate=SAMPLE_RATE,
+                config=group_cfg,
+            )
+        else:
+            spans_for_group = list(vad_res.raw_spans)
+        if spans_for_group:
+            grouped = _vad_transcribe.group_speech_segments(
+                spans_for_group,
+                total_samples=total_16k,
+                sample_rate=SAMPLE_RATE,
+                frame_probs=vad_res.frame_probs if vad_res.frame_probs else None,
+                config=group_cfg,
+            )
+            slices: list[tuple[int, int]] = []
+            for seg in grouped:
+                rel_start_sec = max(0.0, seg.start_sec - vad_res.trim_start_sec)
+                rel_end_sec = max(rel_start_sec, seg.end_sec - vad_res.trim_start_sec)
+                s_idx = max(0, min(batch_audio_len, int(round(rel_start_sec * sample_rate))))
+                e_idx = max(s_idx, min(batch_audio_len, int(round(rel_end_sec * sample_rate))))
+                if e_idx > s_idx:
+                    slices.append((s_idx, e_idx))
+            if slices:
+                return slices, True
+
+    return (
+        _balanced_window_slices(
+            int(batch_audio_len),
+            sample_rate=sample_rate,
+            min_sec=config.long_utterance_target_min_sec,
+            max_sec=config.long_utterance_target_max_sec,
+        ),
+        False,
+    )
+
+
+def _build_chunk_rolling_context(
+    base_context: str,
+    previous_text: str,
+    config: VadGuardConfig,
+) -> str:
+    """Combine base hotwords context with bounded trailing text from previous chunk(s)."""
+    if _vad_transcribe is not None:
+        return _vad_transcribe.build_rolling_context(
+            base_context,
+            previous_text,
+            max_chars=config.long_utterance_rolling_context_chars,
+            max_sentences=config.long_utterance_rolling_context_sentences,
+        )
+    hotwords = (base_context or "").strip()
+    prev = " ".join((previous_text or "").split())
+    trailing = prev[-config.long_utterance_rolling_context_chars :] if prev else ""
+    if hotwords and trailing:
+        return f"{hotwords}\n{trailing}"
+    return hotwords or trailing
+
+
 class DictationVadGuard:
     """Cached local Silero VAD gate + soft-speech rescue + physical hallucination & hotword guards."""
 
@@ -812,7 +983,7 @@ class DictationVadGuard:
             degraded_reason=reason,
         )
 
-    def _extract_raw_spans(self, vad: Any, audio_16k: np.ndarray) -> list[Any]:
+    def _extract_raw_spans_with_probs(self, vad: Any, audio_16k: np.ndarray) -> tuple[list[Any], list[float]]:
         if _vad_transcribe is None:
             raise RuntimeError("未找到 vad_transcribe 模块")
         probs = vad.predict_probabilities(audio_16k, sample_rate=SAMPLE_RATE)
@@ -823,12 +994,13 @@ class DictationVadGuard:
             min_silence_ms=self.config.vad_min_silence_ms,
             speech_pad_ms=0,
         )
-        return _vad_transcribe.extract_speech_spans(
+        spans = _vad_transcribe.extract_speech_spans(
             probs,
             total_samples=int(audio_16k.shape[0]),
             sample_rate=SAMPLE_RATE,
             config=vad_cfg,
         )
+        return spans, list(probs)
 
     def analyze_audio(self, audio: Any, sample_rate: int) -> VadAnalysisResult:
         """Run Silero VAD gate, soft-speech boost re-check, and 450ms-padded head/tail trim."""
@@ -866,8 +1038,9 @@ class DictationVadGuard:
         f0_boost_applied = False
         f0_boost_gain = 0.0
 
+        frame_probs: list[float] = []
         try:
-            raw_spans = self._extract_raw_spans(vad, audio_16k)
+            raw_spans, frame_probs = self._extract_raw_spans_with_probs(vad, audio_16k)
             if not raw_spans and orig_dur >= self.config.min_boost_recheck_sec:
                 boosted = _apply_normalizer(
                     orig_audio,
@@ -877,9 +1050,10 @@ class DictationVadGuard:
                 )
                 if boosted.applied:
                     boosted_16k = boosted.audio if sr == SAMPLE_RATE else _resample_16k(boosted.audio, sr)
-                    recheck_spans = self._extract_raw_spans(vad, boosted_16k)
+                    recheck_spans, recheck_probs = self._extract_raw_spans_with_probs(vad, boosted_16k)
                     if recheck_spans:
                         raw_spans = recheck_spans
+                        frame_probs = recheck_probs
                         work_orig = boosted.audio
                         work_16k = boosted_16k
                         boost_rescued = True
@@ -1026,6 +1200,7 @@ class DictationVadGuard:
             normalized_in_vad=boost_rescued,
             degraded=False,
             degraded_reason=None,
+            frame_probs=tuple(frame_probs),
         )
 
     def _prepare_batch_audio(self, vad_res: VadAnalysisResult) -> np.ndarray:
@@ -1075,17 +1250,58 @@ class DictationVadGuard:
                 used_batch_fallback=False,
                 hotword_dump_retried=False,
                 vad_analysis=vad_res,
+                long_utterance_chunks=0,
             )
 
         trimmed_sr = vad_res.trimmed_sr
         trimmed_dur = float(vad_res.trimmed_audio.size) / float(trimmed_sr) if trimmed_sr else 0.0
         batch_audio_cache: np.ndarray | None = None
+        last_chunk_count = 1
 
         def _get_batch_audio() -> np.ndarray:
             nonlocal batch_audio_cache
             if batch_audio_cache is None:
                 batch_audio_cache = self._prepare_batch_audio(vad_res)
             return batch_audio_cache
+
+        def _run_batch_utterance(base_context: str) -> str:
+            nonlocal last_chunk_count
+            batch_audio = _get_batch_audio()
+            chunk_slices, used_vad_pauses = _plan_long_utterance_slices(
+                vad_res,
+                int(batch_audio.size),
+                trimmed_sr,
+                self.config,
+            )
+            if not chunk_slices:
+                last_chunk_count = 0
+                return ""
+            if len(chunk_slices) == 1 and chunk_slices[0] == (0, int(batch_audio.size)):
+                last_chunk_count = 1
+                return (batch_transcribe(batch_audio, trimmed_sr, base_context) or "").strip()
+
+            last_chunk_count = len(chunk_slices)
+            span_desc = _compute_utterance_span_sec(vad_res, int(batch_audio.size), trimmed_sr)
+            split_mode = "按 Silero VAD 停顿切分为" if used_vad_pauses else "VAD 降级回退为均衡切分"
+            self._logger.info(
+                "超长语音保护：有效片段 %.2fs > %.0fs，%s %d 个大段并带跨段上下文接力识别",
+                span_desc,
+                self.config.long_utterance_max_sec,
+                split_mode,
+                len(chunk_slices),
+            )
+            pieces: list[str] = []
+            prev_text = ""
+            for s_idx, e_idx in chunk_slices:
+                chunk_audio = batch_audio[s_idx:e_idx]
+                if chunk_audio.size == 0:
+                    continue
+                chunk_ctx = _build_chunk_rolling_context(base_context, prev_text, self.config)
+                piece = (batch_transcribe(chunk_audio, trimmed_sr, chunk_ctx) or "").strip()
+                if piece:
+                    pieces.append(piece)
+                    prev_text = _join_chunk_texts(pieces)
+            return _join_chunk_texts(pieces)
 
         used_streaming = False
         used_batch_fallback = False
@@ -1095,14 +1311,14 @@ class DictationVadGuard:
                 streaming_session.abort()
                 used_batch_fallback = True
             t0 = time.monotonic()
-            raw_text = (batch_transcribe(_get_batch_audio(), trimmed_sr, context_str) or "").strip()
+            raw_text = _run_batch_utterance(context_str)
             rescue_label = "基频检验救回" if vad_res.f0_rescued else "轻声救回"
             self._logger.info("%s整段识别 %.2fs 音频用时 %.2fs", rescue_label, trimmed_dur, time.monotonic() - t0)
         elif streaming_session is not None:
             fin = streaming_session.finalize_on_worker(
                 model_obj,
                 streaming_tail_16k,
-                batch_transcribe=lambda _m: (batch_transcribe(_get_batch_audio(), trimmed_sr, context_str) or "").strip(),
+                batch_transcribe=lambda _m: _run_batch_utterance(context_str),
                 audio_duration_sec=trimmed_dur,
             )
             raw_text = (fin.raw_text or "").strip()
@@ -1111,12 +1327,12 @@ class DictationVadGuard:
             if used_streaming and not raw_text and not vad_res.degraded:
                 self._logger.info("流式识别结果为空但 VAD 检测到有效人声，自动改用整段识别兜底")
                 t0 = time.monotonic()
-                raw_text = (batch_transcribe(_get_batch_audio(), trimmed_sr, context_str) or "").strip()
+                raw_text = _run_batch_utterance(context_str)
                 used_batch_fallback = True
                 self._logger.info("整段兜底识别 %.2fs 音频用时 %.2fs", trimmed_dur, time.monotonic() - t0)
         else:
             t0 = time.monotonic()
-            raw_text = (batch_transcribe(_get_batch_audio(), trimmed_sr, context_str) or "").strip()
+            raw_text = _run_batch_utterance(context_str)
             self._logger.info("识别 %.2fs 音频用时 %.2fs", trimmed_dur, time.monotonic() - t0)
 
         # Gate 3: Hotword sequential dump circuit breaker -> single unbiased batch retry (context="")
@@ -1131,7 +1347,7 @@ class DictationVadGuard:
                     raw_text,
                 )
                 t_retry = time.monotonic()
-                retry_raw = (batch_transcribe(_get_batch_audio(), trimmed_sr, "") or "").strip()
+                retry_raw = _run_batch_utterance("")
                 hotword_dump_retried = True
                 self._logger.info(
                     "热词熔断无偏置重试完成（用时 %.2fs）：%s",
@@ -1164,6 +1380,7 @@ class DictationVadGuard:
                     vad_analysis=vad_res,
                     hotword_dump=dump_res,
                     hallucination_check=hall_res,
+                    long_utterance_chunks=0,
                 )
 
         return GuardedTranscriptionResult(
@@ -1177,4 +1394,5 @@ class DictationVadGuard:
             vad_analysis=vad_res,
             hotword_dump=dump_res,
             hallucination_check=hall_res,
+            long_utterance_chunks=last_chunk_count,
         )
