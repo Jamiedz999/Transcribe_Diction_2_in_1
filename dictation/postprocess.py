@@ -23,6 +23,14 @@ try:
 except ImportError:
     import textproc as _textproc  # type: ignore[no-redef]
 
+try:
+    import dictation.recent_memory as _recent_memory
+except ImportError:
+    try:
+        import recent_memory as _recent_memory  # type: ignore[no-redef]
+    except ImportError:
+        _recent_memory = None  # type: ignore[assignment]
+
 LLMConfig = _llm.LLMConfig
 LLMProfileInfo = _llm.LLMProfileInfo
 LLMProfilesState = _llm.LLMProfilesState
@@ -199,8 +207,11 @@ def postprocess_utterance(
     *,
     hotwords: Sequence[str] = (),
     replacements: Sequence[tuple[str, str]] = (),
+    correction_hints: Sequence[tuple[str, str]] = (),
+    recent_history: Sequence[str] = (),
     llm_enabled: bool = False,
     app_name: str | None = None,
+    bundle_id: str | None = None,
     window_title: str | None = None,
     before_cursor: str | None = None,
     after_cursor: str | None = None,
@@ -257,19 +268,40 @@ def postprocess_utterance(
         )
 
     is_secure_field = bool(getattr(cursor_context, "is_secure_field", False)) if cursor_context is not None else False
+    raw_window_title = (
+        window_title
+        if window_title is not None
+        else (getattr(cursor_context, "window_title", None) if cursor_context is not None else None)
+    )
+    sensitive_check = (
+        getattr(_recent_memory, "is_sensitive_memory_context", None)
+        if _recent_memory is not None
+        else None
+    )
+    is_sensitive_context = (
+        bool(
+            sensitive_check(
+                bundle_id=bundle_id or "",
+                app_name=app_name or "",
+                window_title=raw_window_title or "",
+                is_secure_field=is_secure_field,
+            )
+        )
+        if callable(sensitive_check)
+        else is_secure_field
+    )
+
     if is_secure_field:
-        active_logger.info("密码框安全保护：本次云端润色不附带光标或屏幕上下文")
+        active_logger.info("密码框安全保护：本次云端润色不附带光标、屏幕上下文、短期对话记忆或纠错参考")
         eff_window_title = None
         eff_before = None
         eff_after = None
         eff_selected = None
         eff_screen = None
+        eff_history: Sequence[str] = ()
+        eff_hints: Sequence[tuple[str, str]] = ()
     else:
-        eff_window_title = (
-            window_title
-            if window_title is not None
-            else (getattr(cursor_context, "window_title", None) if cursor_context is not None else None)
-        )
+        eff_window_title = raw_window_title
         eff_before = (
             before_cursor
             if before_cursor is not None
@@ -285,7 +317,15 @@ def postprocess_utterance(
             if selected_text is not None
             else (getattr(cursor_context, "selected_text", None) if cursor_context is not None else None)
         )
-        eff_screen = screen_text
+        if is_sensitive_context:
+            active_logger.info("敏感应用/窗口安全保护：本次云端润色不附带短期对话记忆或屏幕上下文")
+            eff_screen = None
+            eff_history = ()
+            eff_hints = ()
+        else:
+            eff_screen = screen_text
+            eff_history = recent_history
+            eff_hints = correction_hints
 
     t0 = time.monotonic()
     try:
@@ -299,6 +339,8 @@ def postprocess_utterance(
             cleaned,
             client,
             hotwords=hotwords,
+            correction_hints=eff_hints,
+            recent_history=eff_history,
             app_name=app_name,
             window_title=eff_window_title,
             before_cursor=eff_before,
