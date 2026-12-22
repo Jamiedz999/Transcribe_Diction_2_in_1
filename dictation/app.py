@@ -138,7 +138,9 @@ postprocess_utterance = _postprocess.postprocess_utterance
 set_active_llm_profile = _postprocess.set_active_llm_profile
 
 DEFAULT_OCR_COLLECT_WAIT_SEC = _screen_ocr.DEFAULT_COLLECT_WAIT_SEC
+SCREEN_OCR_AUTH_MENU_TITLE = _screen_ocr.SCREEN_OCR_AUTH_MENU_TITLE
 SCREEN_RECORDING_HUD_HINT = _screen_ocr.SCREEN_RECORDING_HUD_HINT
+SCREEN_RECORDING_SETTINGS_URL = _screen_ocr.SCREEN_RECORDING_SETTINGS_URL
 ScreenOcrJob = _screen_ocr.ScreenOcrJob
 format_screen_ocr_menu_title = _screen_ocr.format_screen_ocr_menu_title
 has_screen_capture_permission = _screen_ocr.has_screen_capture_permission
@@ -572,8 +574,7 @@ class Dictation:
         self.edit_seq = 0
         self._cursor_context: CursorContext | None = None
         self._screen_ocr_job: ScreenOcrJob | None = None
-        self._screen_ocr_perm_hint_shown = False
-        self._pending_screen_ocr_perm_hint = False
+        self._screen_ocr_perm_hint_shown = False  # 仅在 AppKit 主线程读写
         self.last_text = ""  # 最近一次识别结果，供菜单“复制上一次识别结果”使用
         self.last_pre_polish_text = ""  # 最近一次润色前原文，供菜单“复制上一次润色前原文”使用
         # Fn 键状态
@@ -847,10 +848,11 @@ class Dictation:
             priority=PRIORITY_DICTATION,
         )
 
-        def _on_done(done_fut) -> None:
+        def _on_done(done_fut, _job=job) -> None:
             text = ""
             pre_polish = ""
             empty_hint = "没有识别到内容"
+            screen_ocr_no_perm = False
             try:
                 outcome = done_fut.result()
                 if outcome is not None:
@@ -858,10 +860,16 @@ class Dictation:
                     pre_polish = outcome.cleaned_text or outcome.raw_text
                     if not text and getattr(outcome, "skipped_reason", None) in INTERCEPT_SKIP_REASONS:
                         empty_hint = NO_SPEECH_HUD_HINT
+                if (
+                    _job.screen_ocr_job is not None
+                    and not (_job.cursor_context is not None and _job.cursor_context.is_secure_field)
+                ):
+                    peeked = _job.screen_ocr_job.peek()
+                    screen_ocr_no_perm = bool(peeked is not None and peeked.skipped_reason == "no_permission")
             except Exception:  # noqa: BLE001
                 log.exception("识别失败")
                 empty_hint = "识别失败"
-            AppHelper.callAfter(self.on_result, text, pre_polish, empty_hint)
+            AppHelper.callAfter(self.on_result, text, pre_polish, empty_hint, screen_ocr_no_perm)
 
         fut.add_done_callback(_on_done)
 
@@ -921,11 +929,6 @@ class Dictation:
                 except Exception:  # noqa: BLE001
                     log.exception("获取看屏取词结果失败，已忽略")
                     screen_res = None
-                if screen_res is not None:
-                    if screen_res.skipped_reason == "no_permission" and not self._screen_ocr_perm_hint_shown:
-                        self._pending_screen_ocr_perm_hint = True
-                    elif screen_res.skipped_reason != "no_permission":
-                        self._pending_screen_ocr_perm_hint = False
         dynamic_hotwords = screen_res.dynamic_hotwords if screen_res is not None else ()
         hotwords_list = merge_static_and_dynamic_hotwords(static_hotwords, dynamic_hotwords)
         context_str = " ".join(hotwords_list)
@@ -1117,11 +1120,16 @@ class Dictation:
         except Exception:  # noqa: BLE001
             log.exception("关闭大模型校对连接出错")
 
+    def mark_screen_ocr_perm_hint_shown(self) -> None:
+        """在主线程标记本轮运行已提示过「屏幕录制」权限引导。"""
+        self._screen_ocr_perm_hint_shown = True
+
     def on_result(
         self,
         text: str,
         raw_before_polish: str = "",
         empty_hint: str = "没有识别到内容",
+        screen_ocr_no_permission: bool = False,
     ) -> None:
         self.pending -= 1
         if not self.recording and self.pending == 0:
@@ -1147,13 +1155,13 @@ class Dictation:
                 self.hud.flash(delivery.flash_text, delivery.flash_seconds, mode=delivery.flash_mode)
             return
         if (
-            self._pending_screen_ocr_perm_hint
+            screen_ocr_no_permission
+            and self.settings.get("screen_ocr", True)
             and not self._screen_ocr_perm_hint_shown
             and not self.recording
             and self.pending == 0
         ):
-            self._pending_screen_ocr_perm_hint = False
-            self._screen_ocr_perm_hint_shown = True
+            self.mark_screen_ocr_perm_hint_shown()
             self.hud.flash(SCREEN_RECORDING_HUD_HINT, 4.0, mode="info")
         AppHelper.callLater(0.4, lambda: self._track_safely(text))
 
@@ -1407,6 +1415,19 @@ def copy_selection(callback) -> None:
     AppHelper.callLater(0.25, finish)
 
 
+def open_screen_recording_settings() -> None:
+    """打开 macOS「系统设置 → 隐私与安全性 → 屏幕录制」页面（异常静默忽略）。"""
+    try:
+        subprocess.Popen(
+            ["/usr/bin/open", SCREEN_RECORDING_SETTINGS_URL],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        log.exception("无法打开系统屏幕录制权限设置页")
+
+
 class MenuController(NSObject):
     def _refresh_profile_menu(self) -> None:
         menu_item = getattr(self, "profile_menu_item", None)
@@ -1434,11 +1455,16 @@ class MenuController(NSObject):
 
     def _refresh_screen_ocr_menu(self) -> None:
         item = getattr(self, "screen_ocr_item", None)
-        if item is None or DICT is None:
+        auth_item = getattr(self, "screen_ocr_auth_item", None)
+        if DICT is None:
             return
         enabled = bool(DICT.settings.get("screen_ocr", True))
-        item.setState_(1 if enabled else 0)
-        item.setTitle_(format_screen_ocr_menu_title(enabled, has_screen_capture_permission()))
+        permitted = has_screen_capture_permission()
+        if item is not None:
+            item.setState_(1 if enabled else 0)
+            item.setTitle_(format_screen_ocr_menu_title(enabled, permitted))
+        if auth_item is not None:
+            auth_item.setHidden_(not (enabled and not permitted))
 
     def menuWillOpen_(self, menu) -> None:
         try:
@@ -1540,13 +1566,23 @@ class MenuController(NSObject):
             if not permitted:
                 log.info("已开启看屏取词，但缺少「屏幕录制」权限，发起一次系统授权请求并提示用户")
                 request_screen_capture_permission()
-                DICT._screen_ocr_perm_hint_shown = True
-                DICT._pending_screen_ocr_perm_hint = False
+                DICT.mark_screen_ocr_perm_hint_shown()
                 DICT.hud.flash(SCREEN_RECORDING_HUD_HINT, 4.0, mode="info")
             sender.setTitle_(format_screen_ocr_menu_title(True, permitted))
         else:
-            DICT._pending_screen_ocr_perm_hint = False
             sender.setTitle_(format_screen_ocr_menu_title(False, True))
+        self._refresh_screen_ocr_menu()
+
+    def requestScreenOcrPermission_(self, sender) -> None:
+        log.info("用户从菜单触发「屏幕录制」权限授权引导")
+        granted = request_screen_capture_permission()
+        DICT.mark_screen_ocr_perm_hint_shown()
+        if not granted:
+            open_screen_recording_settings()
+            DICT.hud.flash("请在系统设置勾选 QwenDictation 后重启语音输入", 4.5, mode="info")
+        else:
+            DICT.hud.flash("「屏幕录制」权限已就绪", 2.2, mode="ok")
+        self._refresh_screen_ocr_menu()
 
     def _copy_and_flash(self, text: str, label: str) -> None:
         if text:
@@ -1699,8 +1735,14 @@ def main() -> None:
     )
     screen_ocr_item.setTarget_(controller)
     controller.screen_ocr_item = screen_ocr_item
-    controller._refresh_screen_ocr_menu()
     menu.addItem_(screen_ocr_item)
+    screen_ocr_auth_item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+        SCREEN_OCR_AUTH_MENU_TITLE, "requestScreenOcrPermission:", ""
+    )
+    screen_ocr_auth_item.setTarget_(controller)
+    controller.screen_ocr_auth_item = screen_ocr_auth_item
+    controller._refresh_screen_ocr_menu()
+    menu.addItem_(screen_ocr_auth_item)
     menu.addItem_(NSMenuItem.separatorItem())
     for title, action in (
         ("复制上一次识别结果", "copyLast:"),

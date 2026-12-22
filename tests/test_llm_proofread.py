@@ -1271,8 +1271,10 @@ class TestDictationProofread(unittest.TestCase):
     def test_dictation_prompt_bold_clear_style_covers_implicit_homophone_repair_fillers_and_examples(self) -> None:
         from core.llm_proofread import DICTATION_SYSTEM_PROMPT
 
-        # Bold-clear style + spoken filler / word-order cleanup
+        # Bold-clear style + GLOSSARY canonical terms + spoken filler / word-order cleanup
+        self.assertIn("忠实润色", DICTATION_SYSTEM_PROMPT)
         self.assertIn("大胆清晰", DICTATION_SYSTEM_PROMPT)
+        self.assertIn("口语重复冗余", DICTATION_SYSTEM_PROMPT)
         self.assertIn("那个", DICTATION_SYSTEM_PROMPT)
         self.assertIn("就是说", DICTATION_SYSTEM_PROMPT)
         self.assertIn("然后", DICTATION_SYSTEM_PROMPT)

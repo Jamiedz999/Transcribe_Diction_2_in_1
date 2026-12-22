@@ -1081,10 +1081,13 @@ class TestFlatInstallAndAppWiring(unittest.TestCase):
                         self.title = title
                         self.action = action
                         self.state = 0
+                        self.hidden = False
                     def setState_(self, s):
                         self.state = int(s)
                     def setTitle_(self, t):
                         self.title = str(t)
+                    def setHidden_(self, h):
+                        self.hidden = bool(h)
 
                 class _FakeHUD:
                     def __init__(self):
@@ -1229,13 +1232,16 @@ class TestFlatInstallAndAppWiring(unittest.TestCase):
                 assert perm_state["requests"] == 0
                 d.stop_recording()
 
-                # Menu refresh clearly shows missing Screen Recording permission while screen_ocr is default ON.
+                # Menu refresh clearly shows missing Screen Recording permission AND reveals auth action item.
                 controller = app_mod.MenuController.alloc().init()
                 item = _FakeMenuItem("看屏取词", "toggleScreenOcr:", "")
+                auth_item = _FakeMenuItem(app_mod.SCREEN_OCR_AUTH_MENU_TITLE, "requestScreenOcrPermission:", "")
                 controller.screen_ocr_item = item
+                controller.screen_ocr_auth_item = auth_item
                 controller._refresh_screen_ocr_menu()
                 assert item.state == 1
                 assert "屏幕录制" in item.title, item.title
+                assert auth_item.hidden is False
 
                 # Unauthorized dictation job still pastes cleanly and shows one-time non-blocking HUD guidance.
                 pasted_texts = []
@@ -1267,26 +1273,51 @@ class TestFlatInstallAndAppWiring(unittest.TestCase):
                 )
                 out_noperm = d._run_dictation_job(object(), no_perm_job)
                 assert out_noperm.final_text == "测试无权限降级粘贴"
-                assert d._pending_screen_ocr_perm_hint is True
+                peeked_noperm = no_perm_job.screen_ocr_job.peek()
+                assert peeked_noperm is not None and peeked_noperm.skipped_reason == "no_permission"
+
+                # Race guard 1: if user toggled screen_ocr OFF while job was in flight, on_result must NOT flash hint.
+                d.settings["screen_ocr"] = False
                 d.pending = 1
-                d.on_result(out_noperm.final_text, out_noperm.cleaned_text)
-                assert pasted_texts == ["测试无权限降级粘贴"]
+                d.on_result("关闭后不闪提示", "关闭后不闪提示", screen_ocr_no_permission=True)
+                assert fake_hud.flashes == [], fake_hud.flashes
+                d.settings["screen_ocr"] = True
+
+                # Race guard 2: queued password-field job (screen_ocr_no_permission=False) must NOT flash stale hint.
+                d.pending = 2
+                d.on_result("首句排队中", "首句排队中", screen_ocr_no_permission=True)
+                assert fake_hud.flashes == [], fake_hud.flashes
+                d.on_result("密码框粘贴", "密码框粘贴", screen_ocr_no_permission=False)
+                assert fake_hud.flashes == [], fake_hud.flashes
+
+                # Normal unauthorized paste flashes guidance ONCE (and does not nag on second paste).
+                d.pending = 1
+                d.on_result(out_noperm.final_text, out_noperm.cleaned_text, screen_ocr_no_permission=True)
+                assert "测试无权限降级粘贴" in pasted_texts
                 assert len(fake_hud.flashes) == 1 and "屏幕录制" in fake_hud.flashes[0][0], fake_hud.flashes
 
-                # Second unauthorized dictation does NOT nag with repeated HUD flashes.
-                d._run_dictation_job(object(), no_perm_job)
                 d.pending = 1
-                d.on_result("第二句粘贴", "第二句粘贴")
-                assert pasted_texts == ["测试无权限降级粘贴", "第二句粘贴"]
+                d.on_result("第二句粘贴", "第二句粘贴", screen_ocr_no_permission=True)
                 assert len(fake_hud.flashes) == 1, fake_hud.flashes
                 d.vad_guard.transcribe_with_guards = orig_guard
                 app_mod.postprocess_utterance = orig_post
 
-                # 2. Toggling OFF disables Screen OCR; toggling back ON without permission requests ONCE & flashes guidance.
+                # Clicking the dedicated auth menu item requests permission & opens Settings WITHOUT disabling screen_ocr!
+                opened_settings = []
+                app_mod.open_screen_recording_settings = lambda: opened_settings.append(True)
+                fake_hud.flashes.clear()
+                controller.requestScreenOcrPermission_(auth_item)
+                assert d.settings["screen_ocr"] is True
+                assert perm_state["requests"] == 1
+                assert opened_settings == [True]
+                assert any("QwenDictation" in msg for msg, _, _ in fake_hud.flashes), fake_hud.flashes
+
+                # 2. Toggling OFF disables Screen OCR & hides auth item; toggling back ON without permission requests & flashes.
                 controller.toggleScreenOcr_(item)
                 assert d.settings["screen_ocr"] is False
                 assert item.state == 0
                 assert item.title == "看屏取词"
+                assert auth_item.hidden is True
                 ocr_starts.clear()
                 d.start_recording()
                 assert ocr_starts == [], ocr_starts
@@ -1297,7 +1328,8 @@ class TestFlatInstallAndAppWiring(unittest.TestCase):
                 assert d.settings["screen_ocr"] is True
                 assert item.state == 1
                 assert "屏幕录制" in item.title
-                assert perm_state["requests"] == 1
+                assert auth_item.hidden is False
+                assert perm_state["requests"] == 2
                 assert any("屏幕录制" in msg for msg, _, _ in fake_hud.flashes), fake_hud.flashes
                 disk = json.loads(app_mod.SETTINGS_FILE.read_text(encoding="utf-8"))
                 assert disk["screen_ocr"] is True
@@ -1305,14 +1337,15 @@ class TestFlatInstallAndAppWiring(unittest.TestCase):
                 # 3. Fn start while still lacking permission does NOT spam request_screen_capture_permission.
                 d.start_recording()
                 assert len(ocr_starts) == 1
-                assert perm_state["requests"] == 1
+                assert perm_state["requests"] == 2
                 d.stop_recording()
 
-                # 4. Grant permission: menu title clears warning; default whole-utterance starts OCR without streaming;
+                # 4. Grant permission: menu title clears warning & hides auth item; default whole-utterance runs without streaming;
                 #    opt-in streaming still receives dynamic hotwords via context_provider!
                 perm_state["granted"] = True
                 controller._refresh_screen_ocr_menu()
                 assert item.title == "看屏取词"
+                assert auth_item.hidden is True
                 ocr_starts.clear()
                 d.start_recording()
                 assert len(ocr_starts) == 1

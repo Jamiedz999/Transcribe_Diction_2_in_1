@@ -772,34 +772,18 @@ def _join_chunk_texts(parts: Sequence[str]) -> str:
     return out
 
 
-def _pad_spans_for_grouping(
-    spans: Sequence[Any],
-    *,
-    min_sample: int,
-    max_sample: int,
+def _compute_utterance_span_sec(
+    vad_res: VadAnalysisResult,
+    batch_audio_len: int,
     sample_rate: int,
-    speech_pad_ms: int,
-) -> list[Any]:
-    """Pad raw unpadded speech spans slightly for chunking while resolving overlaps at midpoints."""
-    if not spans or _vad_transcribe is None:
-        return []
-    pad_samples = max(0, int(round(sample_rate * speech_pad_ms / 1000.0)))
-    raw_bounds = [(int(s.start_sample), int(s.end_sample)) for s in spans]
-    padded = [
-        [max(min_sample, start - pad_samples), min(max_sample, end + pad_samples)]
-        for start, end in raw_bounds
-    ]
-    for i in range(len(padded) - 1):
-        if padded[i][1] > padded[i + 1][0]:
-            mid = (raw_bounds[i][1] + raw_bounds[i + 1][0]) // 2
-            mid = max(min_sample, min(max_sample, mid))
-            padded[i][1] = mid
-            padded[i + 1][0] = mid
-    return [
-        _vad_transcribe.SpeechSegment(start_sample=s, end_sample=e, sample_rate=sample_rate)
-        for s, e in padded
-        if e > s
-    ]
+) -> float:
+    """Return effective speech-to-speech span duration in seconds (unpadded when VAD spans exist)."""
+    if vad_res.raw_spans:
+        return max(
+            0.0,
+            (int(vad_res.raw_spans[-1].end_sample) - int(vad_res.raw_spans[0].start_sample)) / float(SAMPLE_RATE),
+        )
+    return float(batch_audio_len) / float(sample_rate) if sample_rate > 0 else 0.0
 
 
 def _balanced_window_slices(
@@ -838,52 +822,46 @@ def _plan_long_utterance_slices(
     batch_audio_len: int,
     sample_rate: int,
     config: VadGuardConfig,
-) -> list[tuple[int, int]]:
-    """Return [(start, end)] slices inside `batch_audio`; single slice when utterance <= 35s."""
+) -> tuple[list[tuple[int, int]], bool]:
+    """Return ``(slices, used_vad_pauses)`` inside `batch_audio`; single slice when utterance <= 35s."""
     if batch_audio_len <= 0 or sample_rate <= 0:
-        return []
+        return [], False
 
-    if vad_res.raw_spans:
-        span_sec = max(
-            0.0,
-            (int(vad_res.raw_spans[-1].end_sample) - int(vad_res.raw_spans[0].start_sample)) / float(SAMPLE_RATE),
-        )
-    else:
-        span_sec = float(batch_audio_len) / float(sample_rate)
-
+    span_sec = _compute_utterance_span_sec(vad_res, batch_audio_len, sample_rate)
     if span_sec <= config.long_utterance_max_sec:
-        return [(0, int(batch_audio_len))]
+        return [(0, int(batch_audio_len))], False
 
     if vad_res.raw_spans and _vad_transcribe is not None:
-        trim_start_16k = max(0, int(round(vad_res.trim_start_sec * SAMPLE_RATE)))
-        trim_end_16k = max(trim_start_16k, int(round(vad_res.trim_end_sec * SAMPLE_RATE)))
+        trim_end_16k = max(0, int(round(vad_res.trim_end_sec * SAMPLE_RATE)))
         total_16k = max(
             trim_end_16k,
             int(round(vad_res.original_duration_sec * SAMPLE_RATE)),
             int(vad_res.raw_spans[-1].end_sample),
         )
-        padded_spans = _pad_spans_for_grouping(
-            vad_res.raw_spans,
-            min_sample=trim_start_16k,
-            max_sample=trim_end_16k,
-            sample_rate=SAMPLE_RATE,
+        group_cfg = _vad_transcribe.VadConfig(
+            threshold=config.vad_threshold,
+            neg_threshold=config.vad_neg_threshold,
+            min_speech_ms=config.vad_min_speech_ms,
+            min_silence_ms=config.vad_min_silence_ms,
             speech_pad_ms=config.long_utterance_speech_pad_ms,
+            target_min_sec=config.long_utterance_target_min_sec,
+            target_max_sec=config.long_utterance_target_max_sec,
+            max_internal_silence_sec=config.long_utterance_max_internal_silence_sec,
+            rolling_context_chars=config.long_utterance_rolling_context_chars,
+            rolling_context_sentences=config.long_utterance_rolling_context_sentences,
         )
-        if padded_spans:
-            group_cfg = _vad_transcribe.VadConfig(
-                threshold=config.vad_threshold,
-                neg_threshold=config.vad_neg_threshold,
-                min_speech_ms=config.vad_min_speech_ms,
-                min_silence_ms=config.vad_min_silence_ms,
-                speech_pad_ms=config.long_utterance_speech_pad_ms,
-                target_min_sec=config.long_utterance_target_min_sec,
-                target_max_sec=config.long_utterance_target_max_sec,
-                max_internal_silence_sec=config.long_utterance_max_internal_silence_sec,
-                rolling_context_chars=config.long_utterance_rolling_context_chars,
-                rolling_context_sentences=config.long_utterance_rolling_context_sentences,
+        if vad_res.frame_probs:
+            spans_for_group = _vad_transcribe.extract_speech_spans(
+                vad_res.frame_probs,
+                total_samples=total_16k,
+                sample_rate=SAMPLE_RATE,
+                config=group_cfg,
             )
+        else:
+            spans_for_group = list(vad_res.raw_spans)
+        if spans_for_group:
             grouped = _vad_transcribe.group_speech_segments(
-                padded_spans,
+                spans_for_group,
                 total_samples=total_16k,
                 sample_rate=SAMPLE_RATE,
                 frame_probs=vad_res.frame_probs if vad_res.frame_probs else None,
@@ -898,13 +876,16 @@ def _plan_long_utterance_slices(
                 if e_idx > s_idx:
                     slices.append((s_idx, e_idx))
             if slices:
-                return slices
+                return slices, True
 
-    return _balanced_window_slices(
-        int(batch_audio_len),
-        sample_rate=sample_rate,
-        min_sec=config.long_utterance_target_min_sec,
-        max_sec=config.long_utterance_target_max_sec,
+    return (
+        _balanced_window_slices(
+            int(batch_audio_len),
+            sample_rate=sample_rate,
+            min_sec=config.long_utterance_target_min_sec,
+            max_sec=config.long_utterance_target_max_sec,
+        ),
+        False,
     )
 
 
@@ -1020,10 +1001,6 @@ class DictationVadGuard:
             config=vad_cfg,
         )
         return spans, list(probs)
-
-    def _extract_raw_spans(self, vad: Any, audio_16k: np.ndarray) -> list[Any]:
-        spans, _ = self._extract_raw_spans_with_probs(vad, audio_16k)
-        return spans
 
     def analyze_audio(self, audio: Any, sample_rate: int) -> VadAnalysisResult:
         """Run Silero VAD gate, soft-speech boost re-check, and 450ms-padded head/tail trim."""
@@ -1290,7 +1267,7 @@ class DictationVadGuard:
         def _run_batch_utterance(base_context: str) -> str:
             nonlocal last_chunk_count
             batch_audio = _get_batch_audio()
-            chunk_slices = _plan_long_utterance_slices(
+            chunk_slices, used_vad_pauses = _plan_long_utterance_slices(
                 vad_res,
                 int(batch_audio.size),
                 trimmed_sr,
@@ -1304,15 +1281,13 @@ class DictationVadGuard:
                 return (batch_transcribe(batch_audio, trimmed_sr, base_context) or "").strip()
 
             last_chunk_count = len(chunk_slices)
-            span_desc = (
-                (int(vad_res.raw_spans[-1].end_sample) - int(vad_res.raw_spans[0].start_sample)) / float(SAMPLE_RATE)
-                if vad_res.raw_spans
-                else trimmed_dur
-            )
+            span_desc = _compute_utterance_span_sec(vad_res, int(batch_audio.size), trimmed_sr)
+            split_mode = "按 Silero VAD 停顿切分为" if used_vad_pauses else "VAD 降级回退为均衡切分"
             self._logger.info(
-                "超长语音保护：有效片段 %.2fs > %.0fs，按 Silero VAD 切分为 %d 个大段并带跨段上下文接力识别",
+                "超长语音保护：有效片段 %.2fs > %.0fs，%s %d 个大段并带跨段上下文接力识别",
                 span_desc,
                 self.config.long_utterance_max_sec,
+                split_mode,
                 len(chunk_slices),
             )
             pieces: list[str] = []

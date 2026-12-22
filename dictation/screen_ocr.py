@@ -31,9 +31,11 @@ DEFAULT_COLLECT_WAIT_SEC = 0.05
 VN_RECOGNITION_LEVEL_ACCURATE = 0
 VN_RECOGNITION_LEVEL_FAST = 1
 DEFAULT_OCR_LANGUAGES: tuple[str, ...] = ("zh-Hans", "zh-Hant", "en-US")
-SCREEN_RECORDING_HUD_HINT = "看屏取词需在「系统设置 → 隐私与安全性 → 屏幕录制」中授权"
+SCREEN_RECORDING_HUD_HINT = "看屏取词未授「屏幕录制」权限，已降级（可在菜单栏点击授权）"
+SCREEN_RECORDING_SETTINGS_URL = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
 SCREEN_OCR_MENU_TITLE = "看屏取词"
 SCREEN_OCR_MENU_TITLE_NO_PERM = "看屏取词（未授「屏幕录制」权限）"
+SCREEN_OCR_AUTH_MENU_TITLE = "↳ 授权「屏幕录制」权限…"
 
 
 def format_screen_ocr_menu_title(enabled: bool, has_permission: bool) -> str:

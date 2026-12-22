@@ -1398,13 +1398,14 @@ class TestLongUtteranceVadChunkingRelay(unittest.TestCase):
             chunk_ctxs.append(ctx)
             return "前半段内容。" if len(chunk_durs) == 1 else "后半段内容。"
 
-        res = guard.transcribe_with_guards(
-            clip,
-            sr,
-            batch_transcribe=batch_fn,
-            context_str="PyTorch",
-            streaming_session=None,
-        )
+        with self.assertLogs("qwen-dictation", level="INFO") as cm:
+            res = guard.transcribe_with_guards(
+                clip,
+                sr,
+                batch_transcribe=batch_fn,
+                context_str="PyTorch",
+                streaming_session=None,
+            )
         self.assertFalse(res.intercepted)
         self.assertTrue(res.vad_analysis.degraded)
         self.assertEqual(res.long_utterance_chunks, 2)
@@ -1412,6 +1413,8 @@ class TestLongUtteranceVadChunkingRelay(unittest.TestCase):
         self.assertAlmostEqual(chunk_durs[1], 25.0, delta=0.5)
         self.assertIn("前半段内容。", chunk_ctxs[1])
         self.assertEqual(res.raw_text, "前半段内容。后半段内容。")
+        self.assertTrue(any("VAD 降级回退为均衡切分" in line for line in cm.output), cm.output)
+        self.assertFalse(any("按 Silero VAD 停顿切分为" in line for line in cm.output), cm.output)
 
     def test_over_35s_hotword_dump_retry_keeps_chunking_with_empty_base_context(self) -> None:
         sr = 16000
