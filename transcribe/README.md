@@ -1,6 +1,6 @@
 # 音视频转写 CLI（`qwen-transcribe`）
 
-基于 `mlx-qwen3-asr` 的轻量本地转写入口，默认只输出单个干净的 Markdown 文件（`.md`），按需支持带时间轴的字幕与 JSON、说话人分离、MOSS 后端以及按字数动态分批 + 差量校订（Codex / Claude Code / OpenAI 兼容 API）。
+基于 `mlx-qwen3-asr` 的轻量本地转写入口，默认只输出单个干净的 Markdown 文件（`.md`），按需支持带时间轴的字幕与 JSON、说话人分离、MOSS 后端以及按字数动态分批 + 差量校订（默认 Antigravity `agy` / Codex / Claude Code / OpenAI 兼容 API）。
 
 ## 快速使用
 
@@ -64,15 +64,23 @@ qwen-transcribe ~/Downloads/recording.mp3 \
 
 该选项调用 `mlx-qwen3-asr` 的 pyannote 路径，需要另装 `mlx-qwen3-asr[diarize]` 并配置 Hugging Face 访问令牌；可运行 `mlx-qwen3-asr --doctor` 检查环境。
 
-## 转录校订（默认本机 Codex / 可选 Claude Code 或 API）
+## 转录校订（默认本机 Antigravity `agy` / 支持转写后弹窗选择 / 可选 Codex、Claude Code 或 API）
 
-默认自动尝试调用本机 `codex` 对转写结果执行转录校订（修正错字标点并对模糊片段做上下文推测还原，保留忠实原话与 `# <标题>`），成功后直接写回同一个最终版 `.md`（带 `--timestamps` 时同步更新 `.srt` / `.txt`）；若本机未安装或调用失败，则打印提示并优雅保留原始转写稿，不中断流程。也可通过 `--polish claude`、`--polish api` 或 `--no-polish` 切换：
+默认校订后端为本机 Antigravity CLI（`agy`，默认模型 `gemini-4-neon-medium`，支持 `--agy-model` 或环境变量 `QWEN_TRANSCRIBE_AGY_MODEL` 覆盖）。未显式传入 `--polish` / `--no-polish` 且处于本机 macOS 桌面交互环境时，每次转写落盘后会弹出 15 秒超时原生选项框（「Antigravity（默认）」「Codex」「保留原稿」），超时自动执行 Antigravity；若所选工具额度不足、未登录或运行失败，跳过无效重试并弹窗询问是否切换到另一可用后端（15 秒超时默认保留原稿）。显式传参或处于 SSH / CI / 非交互环境时自动跳过弹窗静默执行；任何失败或取消均完整保留原始转写稿：
 
 ```bash
-# 方式 1：默认本机 Codex 校订（保持 --sandbox read-only 与本机默认模型/思考强度）
+# 方式 1：默认模式（macOS 桌面环境弹窗选择，15 秒默认走 Antigravity；非交互环境直接走 agy）
 qwen-transcribe ~/Downloads/recording.mp3 --language Chinese
 
-# 方式 2：直连 OpenAI 兼容 API（支持 Gemini AI Studio / DeepSeek / OpenAI / 本地模型）
+# 显式指定 Antigravity (agy) 及自定义模型，跳过弹窗静默执行
+qwen-transcribe ~/Downloads/recording.mp3 --polish agy --agy-model gemini-4-neon-medium
+
+# 方式 2：显式使用本机 Codex 或 Claude Code，或关闭校订
+qwen-transcribe ~/Downloads/recording.mp3 --polish codex
+qwen-transcribe ~/Downloads/recording.mp3 --polish claude
+qwen-transcribe ~/Downloads/recording.mp3 --no-polish
+
+# 方式 3：直连 OpenAI 兼容 API（支持 Gemini AI Studio / DeepSeek / OpenAI / 本地模型）
 qwen-transcribe ~/Downloads/recording.mp3 \
   --language Chinese --polish api \
   --api-base-url "https://generativelanguage.googleapis.com/v1beta/openai" \
