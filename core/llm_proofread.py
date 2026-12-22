@@ -24,6 +24,7 @@ import urllib.request
 
 DEFAULT_TIMEOUT_SECONDS = 60.0
 DEFAULT_DICTATION_TIMEOUT_SECONDS = 5.0
+DEFAULT_BATCH_MAX_CHARS = 8000
 CHECKPOINT_VERSION = 1
 
 
@@ -83,25 +84,32 @@ def _normalize_cue_text(value: str) -> str:
 
 
 def checked_corrections(payload: object, items: Sequence[ProofreadItem]) -> list[str]:
-    """Validate proofreading JSON response while safely allowing multiline cue text."""
+    """Validate diff-based proofreading JSON response and merge with unmodified items."""
     if not isinstance(payload, dict) or not isinstance(payload.get("corrections"), list):
         raise ValueError("校订结果不是 corrections 数组")
     raw_items = payload["corrections"]
-    expected_ids = [item.id for item in items]
-    actual_ids = [entry.get("id") for entry in raw_items if isinstance(entry, dict)]
-    if len(raw_items) != len(items) or actual_ids != expected_ids:
-        raise ValueError("校订结果的编号或数量与原文不一致")
+    valid_ids = {item.id for item in items}
+    updates: dict[int, str] = {}
 
-    cleaned_texts: list[str] = []
     for entry in raw_items:
+        if not isinstance(entry, dict):
+            raise ValueError("校订结果含非对象条目")
+        entry_id = entry.get("id")
+        if isinstance(entry_id, bool) or not isinstance(entry_id, int):
+            raise ValueError("校订结果的 id 必须是整数")
+        if entry_id not in valid_ids:
+            raise ValueError(f"校订结果包含不在当前批次的编号：{entry_id}")
+        if entry_id in updates:
+            raise ValueError(f"校订结果包含重复编号：{entry_id}")
         value = entry.get("text")
         if not isinstance(value, str):
             raise ValueError("校订结果含非字符串文本")
         cleaned = _normalize_cue_text(value)
         if not cleaned:
             raise ValueError("校订结果含空文本")
-        cleaned_texts.append(cleaned)
-    return cleaned_texts
+        updates[entry_id] = cleaned
+
+    return [updates.get(item.id, item.text) for item in items]
 
 
 def default_llm_config_path() -> Path:
@@ -615,7 +623,8 @@ def load_dictation_llm_config(
 
 def _compute_fingerprint(
     items: Sequence[ProofreadItem],
-    batch_size: int,
+    batch_size: int | None,
+    max_chars: int | None,
     overlap: int,
     checkpoint_key: str | None,
 ) -> str:
@@ -623,6 +632,7 @@ def _compute_fingerprint(
     payload = {
         "v": CHECKPOINT_VERSION,
         "batch_size": batch_size,
+        "max_chars": max_chars,
         "overlap": overlap,
         "key": checkpoint_key or "",
         "items": [[item.id, item.text] for item in items],
@@ -675,7 +685,8 @@ def proofread_batches(
     items: Sequence[ProofreadItem],
     run_batch: Callable[[list[ProofreadItem], list[ProofreadItem]], list[str]],
     *,
-    batch_size: int = 40,
+    batch_size: int | None = None,
+    max_chars: int | None = None,
     overlap: int = 3,
     max_workers: int = 1,
     max_retries: int = 3,
@@ -687,8 +698,10 @@ def proofread_batches(
     validate_batch: Callable[[list[ProofreadItem], list[str]], None] | None = None,
 ) -> list[str]:
     """Run batch proofreading with read-only overlap, concurrency, retry, and incremental resume."""
-    if batch_size <= 0:
+    if batch_size is not None and batch_size <= 0:
         raise ValueError("batch_size 必须大于 0")
+    if max_chars is not None and max_chars <= 0:
+        raise ValueError("max_chars 必须大于 0")
     if overlap < 0:
         raise ValueError("overlap 不能为负数")
     if max_workers <= 0:
@@ -698,18 +711,39 @@ def proofread_batches(
     if not items:
         return []
 
+    effective_max_chars = DEFAULT_BATCH_MAX_CHARS if (batch_size is None and max_chars is None) else max_chars
     item_list = list(items)
     batches: list[tuple[int, list[ProofreadItem], list[ProofreadItem]]] = []
     expected_sizes: dict[int, int] = {}
-    for batch_idx, offset in enumerate(range(0, len(item_list), batch_size)):
-        batch = item_list[offset : offset + batch_size]
-        ctx_start = max(0, offset - overlap)
-        context = item_list[ctx_start:offset] if overlap > 0 and offset > 0 else []
+    offset = 0
+    total = len(item_list)
+    while offset < total:
+        start = offset
+        batch: list[ProofreadItem] = []
+        batch_chars = 0
+        while offset < total:
+            item = item_list[offset]
+            item_len = len(item.text)
+            if batch:
+                if batch_size is not None and len(batch) >= batch_size:
+                    break
+                if effective_max_chars is not None and batch_chars + item_len > effective_max_chars:
+                    break
+            batch.append(item)
+            batch_chars += item_len
+            offset += 1
+        ctx_start = max(0, start - overlap)
+        context = item_list[ctx_start:start] if overlap > 0 and start > 0 else []
+        batch_idx = len(batches)
         batches.append((batch_idx, batch, context))
         expected_sizes[batch_idx] = len(batch)
 
     ckpt = Path(checkpoint_path) if checkpoint_path is not None else None
-    fingerprint = _compute_fingerprint(item_list, batch_size, overlap, checkpoint_key) if ckpt is not None else ""
+    fingerprint = (
+        _compute_fingerprint(item_list, batch_size, effective_max_chars, overlap, checkpoint_key)
+        if ckpt is not None
+        else ""
+    )
     results: dict[int, list[str]] = _load_checkpoint(ckpt, fingerprint, expected_sizes) if ckpt is not None else {}
     pending = [entry for entry in batches if entry[0] not in results]
 
@@ -801,8 +835,9 @@ PROOFREAD_SYSTEM_PROMPT = (
     "严格保留原话、语言、条数、顺序以及多行字幕中原本的换行结构，不删除说话人的原话或口误，不要补出未听到的新事实，以便事后核实（fact-check）。"
     "当录音模糊导致原文出现语义不通、难以理解的片段（尤其是专业术语）时，请结合上下文合理推测说话人原本想表达的内容进行还原，"
     "凡属于推测还原的部分，必须在其后用括号显式注明「（推测）」（例如「某某术语（推测）」）；完全无法推断时保留原文。"
-    "只返回 JSON 对象 {\"corrections\": [{\"id\": <int>, \"text\": <str>}, ...]}，"
-    "每条 id 原样保留，不要输出任何额外说明。"
+    "采用差量输出以节省 token：只返回实际需要修改的条目，格式为 JSON 对象 {\"corrections\": [{\"id\": <int>, \"text\": \"<str>\"}, ...]}；"
+    "未修改的条目不要返回（程序会自动保留原文）；若本批无需修改任何条目，请直接返回 {\"corrections\": []}。"
+    "每条 id 必须属于当前待校对批次且不能重复，text 不能为空，不要输出任何额外说明。"
 )
 
 _TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
@@ -838,7 +873,7 @@ def build_proofread_prompt(
             + json.dumps([{"id": item.id, "text": item.text} for item in context_items], ensure_ascii=False)
         )
     parts.append(
-        "待校对条目（只返回这些 id 对应的 corrections JSON）：\n"
+        "待校对条目（只返回实际有修改的 id 对应的 corrections JSON；无修改则返回 {\"corrections\": []}）：\n"
         + json.dumps([{"id": item.id, "text": item.text} for item in batch], ensure_ascii=False)
     )
     return "\n".join(parts)
@@ -1261,7 +1296,8 @@ def proofread_with_api(
     client: OpenAICompatibleClient,
     *,
     hotwords: Sequence[str] | None = None,
-    batch_size: int = 40,
+    batch_size: int | None = None,
+    max_chars: int | None = None,
     overlap: int = 3,
     max_workers: int = 4,
     max_retries: int = 3,
@@ -1293,6 +1329,7 @@ def proofread_with_api(
         items,
         _run_batch,
         batch_size=batch_size,
+        max_chars=max_chars,
         overlap=overlap,
         max_workers=max_workers,
         max_retries=max_retries,

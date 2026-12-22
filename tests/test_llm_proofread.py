@@ -616,14 +616,59 @@ class TestCheckedCorrections(unittest.TestCase):
             ["第一行修正\n第二行修正", "单行字幕修正", "甲行\n乙行"],
         )
 
-    def test_rejects_empty_text_and_id_mismatches(self) -> None:
+    def test_diff_corrections_keeps_unmodified_items_and_allows_empty_list(self) -> None:
+        items = [
+            ProofreadItem(10, "第一句原文"),
+            ProofreadItem(11, "第二句有克劳德"),
+            ProofreadItem(12, "第三句\n保留原样"),
+        ]
+        # Empty corrections array keeps every item verbatim.
+        self.assertEqual(
+            checked_corrections({"corrections": []}, items),
+            ["第一句原文", "第二句有克劳德", "第三句\n保留原样"],
+        )
+        # Sparse partial update (even out of order) merges into batch order.
+        self.assertEqual(
+            checked_corrections(
+                {
+                    "corrections": [
+                        {"id": 11, "text": "第二句有Claude"},
+                    ]
+                },
+                items,
+            ),
+            ["第一句原文", "第二句有Claude", "第三句\n保留原样"],
+        )
+        self.assertEqual(
+            checked_corrections(
+                {
+                    "corrections": [
+                        {"id": 12, "text": "第三句\r\n修正行"},
+                        {"id": 10, "text": "第一句修正"},
+                    ]
+                },
+                items,
+            ),
+            ["第一句修正", "第二句有克劳德", "第三句\n修正行"],
+        )
+
+    def test_rejects_empty_text_unknown_id_duplicate_id_and_invalid_entries(self) -> None:
         items = [ProofreadItem(1, "原文A"), ProofreadItem(2, "原文B")]
         with self.assertRaises(ValueError):
-            checked_corrections({"corrections": [{"id": 1, "text": " \n "}, {"id": 2, "text": "好"}]}, items)
+            checked_corrections({"corrections": [{"id": 1, "text": " \n "}]}, items)
         with self.assertRaises(ValueError):
-            checked_corrections({"corrections": [{"id": 2, "text": "好"}, {"id": 1, "text": "好"}]}, items)
+            checked_corrections({"corrections": [{"id": 99, "text": "不在批次"}]}, items)
         with self.assertRaises(ValueError):
-            checked_corrections({"corrections": [{"id": 1, "text": "好"}]}, items)
+            checked_corrections(
+                {"corrections": [{"id": 1, "text": "好"}, {"id": 1, "text": "重复"}]},
+                items,
+            )
+        with self.assertRaises(ValueError):
+            checked_corrections({"corrections": [{"id": True, "text": "布尔id"}]}, items)
+        with self.assertRaises(ValueError):
+            checked_corrections({"corrections": ["not-a-dict"]}, items)
+        with self.assertRaises(ValueError):
+            checked_corrections({"corrections": [{"id": 1, "text": 123}]}, items)
 
 
 class TestProofreadBatches(unittest.TestCase):
@@ -795,6 +840,101 @@ class TestProofreadBatches(unittest.TestCase):
             self.assertEqual(seen, ["新原文一", "新原文二"])
             self.assertEqual(out, ["已校:新原文一", "已校:新原文二"])
 
+    def test_defaults_to_8000_char_budget_and_keeps_150_short_items_in_one_batch(self) -> None:
+        # 150 items * 20 chars = 3000 chars <= 8000 -> must trigger only 1 batch call.
+        items = [ProofreadItem(i, f"第{i:03d}句" + "字" * 15) for i in range(1, 151)]
+        seen_batches: list[list[int]] = []
+
+        def run_once(batch: list[ProofreadItem], ctx: list[ProofreadItem]) -> list[str]:
+            seen_batches.append([item.id for item in batch])
+            self.assertEqual(ctx, [])
+            return [item.text for item in batch]
+
+        out = proofread_batches(items, run_once)
+        self.assertEqual(len(seen_batches), 1)
+        self.assertEqual(len(seen_batches[0]), 150)
+        self.assertEqual(out, [item.text for item in items])
+
+    def test_packs_by_max_chars_keeps_oversized_item_intact_and_preserves_overlap(self) -> None:
+        items = [
+            ProofreadItem(1, "甲" * 10),
+            ProofreadItem(2, "乙" * 10),
+            ProofreadItem(3, "丙" * 35),  # exceeds max_chars=25 -> standalone, not truncated
+            ProofreadItem(4, "丁" * 12),
+            ProofreadItem(5, "戊" * 12),
+            ProofreadItem(6, "己" * 10),
+        ]
+        observed: list[tuple[list[int], list[int]]] = []
+
+        def run_batch(batch: list[ProofreadItem], ctx: list[ProofreadItem]) -> list[str]:
+            observed.append(([item.id for item in batch], [item.id for item in ctx]))
+            return [item.text for item in batch]
+
+        out = proofread_batches(items, run_batch, max_chars=25, overlap=2)
+        self.assertEqual(
+            observed,
+            [
+                ([1, 2], []),
+                ([3], [1, 2]),
+                ([4, 5], [2, 3]),
+                ([6], [4, 5]),
+            ],
+        )
+        self.assertEqual(out[2], "丙" * 35)
+
+    def test_checkpoint_fingerprint_includes_max_chars_and_resumes_correctly(self) -> None:
+        items = [
+            ProofreadItem(1, "一" * 15),
+            ProofreadItem(2, "二" * 15),
+            ProofreadItem(3, "三" * 15),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "char-budget.cache.json"
+            with self.assertRaises(TransientProofreadError):
+                proofread_batches(
+                    items,
+                    lambda batch, _ctx: (
+                        (_ for _ in ()).throw(TransientProofreadError("fail batch 2"))
+                        if batch[0].id == 3
+                        else [f"v1:{it.text}" for it in batch]
+                    ),
+                    max_chars=30,
+                    max_retries=1,
+                    checkpoint_path=ckpt,
+                )
+            self.assertTrue(ckpt.is_file())
+
+            # Changing max_chars invalidates the old checkpoint and re-runs all batches.
+            seen_different_budget: list[list[int]] = []
+            out_different = proofread_batches(
+                items,
+                lambda batch, _ctx: (
+                    seen_different_budget.append([it.id for it in batch])
+                    or [f"v2:{it.text}" for it in batch]
+                ),
+                max_chars=15,
+                checkpoint_path=ckpt,
+                cleanup_checkpoint=False,
+            )
+            self.assertEqual(seen_different_budget, [[1], [2], [3]])
+            self.assertEqual(out_different, [f"v2:{it.text}" for it in items])
+
+            # Same max_chars resumes from cache without calling run_batch again, then cleans up.
+            seen_resumed: list[list[int]] = []
+            out_resumed = proofread_batches(
+                items,
+                lambda batch, _ctx: (
+                    seen_resumed.append([it.id for it in batch])
+                    or [f"v3:{it.text}" for it in batch]
+                ),
+                max_chars=15,
+                checkpoint_path=ckpt,
+                cleanup_checkpoint=True,
+            )
+            self.assertEqual(seen_resumed, [])
+            self.assertEqual(out_resumed, out_different)
+            self.assertFalse(ckpt.exists())
+
 
 class TestOpenAICompatibleClientAndAPI(unittest.TestCase):
     def test_proofread_with_api_sends_openai_request_with_hotwords_and_overlap_and_parses_fenced_json(self) -> None:
@@ -846,6 +986,56 @@ class TestOpenAICompatibleClientAndAPI(unittest.TestCase):
         user_msg_1 = recorded_requests[1][2]["messages"][1]["content"]
         self.assertIn("仅供上下文对照", user_msg_1)
         self.assertIn("第一行\\n第二行用克劳德", user_msg_1)
+
+    def test_proofread_with_api_supports_diff_response_empty_corrections_and_retries_bad_id(self) -> None:
+        cfg = LLMConfig(
+            base_url="https://api.example.com/v1",
+            api_key="test-key",
+            model="gpt-test",
+            timeout=10.0,
+        )
+        attempts = 0
+        captured_system_prompts: list[str] = []
+
+        def fake_post(url: str, headers: dict[str, str], body: dict[str, object], timeout: float) -> dict[str, object]:
+            nonlocal attempts
+            attempts += 1
+            captured_system_prompts.append(str(body["messages"][0]["content"]))
+            if attempts == 1:
+                # Out-of-batch id must be rejected and retried.
+                return {"choices": [{"message": {"content": json.dumps({"corrections": [{"id": 999, "text": "错"}]})}}]}
+            # Valid diff response: only modifies item 2; items 1 and 3 are untouched.
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"corrections": [{"id": 2, "text": "用Claude写代码"}]},
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ]
+            }
+
+        client = OpenAICompatibleClient(cfg, http_post=fake_post)
+        items = [
+            ProofreadItem(1, "大家好"),
+            ProofreadItem(2, "用克劳德写代码"),
+            ProofreadItem(3, "谢谢收听"),
+        ]
+        out = proofread_with_api(
+            items,
+            client,
+            max_chars=8000,
+            max_retries=2,
+            retry_delay=0.0,
+            sleep_fn=lambda _: None,
+        )
+        self.assertEqual(attempts, 2)
+        self.assertEqual(out, ["大家好", "用Claude写代码", "谢谢收听"])
+        self.assertIn("只返回", captured_system_prompts[0])
+        self.assertIn('{"corrections": []}', captured_system_prompts[0])
 
     def test_classifies_http_errors_into_transient_and_permanent(self) -> None:
         cfg = LLMConfig(base_url="https://api.example.com/v1", api_key="k", model="m")

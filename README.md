@@ -2,7 +2,7 @@
 
 面向 Apple Silicon (macOS) 的本地语音工具集，基于 **Qwen3-ASR (MLX)**，在一个仓库里提供两个可**按需单独安装**的组件：
 
-1. **音视频转写 CLI（`qwen-transcribe`）**：把本地音频/视频转成纯文本、JSON、SRT/VTT 字幕，默认启用本地 CPU **Silero VAD** 人声切分与跨段上下文接力，支持 Forced Aligner 词级时间轴、可选说话人分离、可选 MOSS 8-bit 后端以及可选大模型校订（Codex 或 OpenAI 兼容 API 并发校订）。
+1. **音视频转写 CLI（`qwen-transcribe`）**：把本地音频/视频或网页链接默认转成单个干净的 Markdown 文件（`.md`，适合直接归档笔记或喂给大模型），按需输出 JSON、SRT/VTT 字幕；默认启用本地 CPU **Silero VAD** 人声切分与跨段上下文接力，支持 Forced Aligner 词级时间轴、可选说话人分离、可选 MOSS 8-bit 后端，以及按字数动态分批与差量校订（默认本机 Codex，也支持 Claude Code 或 OpenAI 兼容 API）。
 2. **系统级语音输入 App（`QwenDictation.app`）**：常驻 macOS 菜单栏，按 `Fn` 一键录音、再按结束并自动粘贴到当前光标处；支持流式实时出字、本地 Silero VAD 裁白与物理防幻觉拦截、抗混叠重采样与远场轻声温和响度拉升、录音时自动静音外放（与系统级回声消除+降噪互斥）、`Fn+Shift` 划词加热词、自动从修改中学习纠错，以及可选光标上下文与单窗口「看屏取词」增强。
 
 ---
@@ -58,16 +58,16 @@ cd Transcribe_Diction_2_in_1
 
 ### 2. 音视频转写（`qwen-transcribe`）
 
-默认使用 `moona3k/mlx-qwen3-asr-1.7b-8bit`（与语音输入共用同一 8-bit 轻量模型，可用 `--model` 覆盖），自动读取全局热词表（`~/.config/qwen-dictation/hotwords.txt`）与替换规则（`~/.config/qwen-dictation/replacements.txt`），输出到素材旁的 `transcripts/`（默认只生成纯文字稿 `TXT`；加上 `--timestamps` 时同时生成 `SRT / VTT / TSV / JSON`）：
+默认使用 `moona3k/mlx-qwen3-asr-1.7b-8bit`（与语音输入共用同一 8-bit 轻量模型，可用 `--model` 覆盖），自动读取全局热词表（`~/.config/qwen-dictation/hotwords.txt`）与替换规则（`~/.config/qwen-dictation/replacements.txt`），输出到素材旁的 `transcripts/`（默认只生成单个干净的 Markdown 文件 `<文件名>.md`，顶部自动写入 `# <标题>` 且无时间戳噪音；加上 `--timestamps` 时同时生成 `TXT / SRT / VTT / TSV / JSON`）：
 
 ```bash
-# 直接粘贴 YouTube 等网页链接（后台静默只拉取纯音轨，默认只生成纯文字稿 TXT 到 ~/Downloads/transcripts/，转写后自动删除临时音频）
+# 直接粘贴 YouTube 等网页链接（后台静默只拉取纯音轨，默认只生成单个 .md 到 ~/Downloads/transcripts/，转写后自动删除临时音频）
 qwen-transcribe "https://www.youtube.com/watch?v=..." --polish api
 
 # 如需同时保留纯音频、带时间轴字幕，或静默借用本机浏览器登录态应对限流/需登录视频
 qwen-transcribe "https://www.youtube.com/watch?v=..." --timestamps --keep-audio --cookies-from-browser chrome
 
-# 默认只生成纯文字稿 TXT（不跑时间轴对齐，速度更快，直接喂给大模型总结最清爽）
+# 默认只生成单个干净的 .md（不跑时间轴对齐，默认使用本机 Codex 按 8000 字动态分批 + 差量校订省 token）
 qwen-transcribe ~/Downloads/meeting.mp4 --language Chinese --context "术语1 术语2"
 
 # 需要字幕或按时间点定位时，加上 --timestamps 生成 TXT / SRT / VTT / TSV / JSON
@@ -82,15 +82,18 @@ qwen-transcribe ~/Downloads/meeting.mp4 --local
 # 如需忽略全局热词或跳过替换规则以保留原始模型文本
 qwen-transcribe ~/Downloads/recording.m4a --no-global-hotwords --no-replacements
 
-# 使用 OpenAI 兼容 API（如 Gemini / DeepSeek / OpenAI）并发校订纯文本，直接覆盖输出最终版 .txt
+# 使用 OpenAI 兼容 API（如 Gemini / DeepSeek / OpenAI）并发差量校订，直接写回最终版 .md
 qwen-transcribe ~/Downloads/meeting.mp4 --language Chinese --polish api \
   --api-base-url "https://generativelanguage.googleapis.com/v1beta/openai" \
   --api-key "$LLM_API_KEY" --api-model "gemini-2.5-flash-lite"
 
+# 按字符数预算调整每批大小（默认 8000 字；也兼容旧的 --polish-batch-size 按条数分批）
+qwen-transcribe ~/Downloads/meeting.mp4 --polish-max-chars 6000 --polish-overlap 3
+
 # 带时间轴校订（直接输出校订后的 .srt / .txt）
 qwen-transcribe ~/Downloads/recording.m4a --timestamps --polish api
 
-# 默认自动调用本机 Codex 校订并直接输出最终版本（未安装或失败时自动打印提示并保留原始转写稿）；也可切到 Claude Code 或关闭校订
+# 默认自动调用本机 Codex 校订（保持只读沙箱与本机默认模型/思考强度，未安装或失败时打印提示并保留原始转写稿）；也可切到 Claude Code 或关闭校订
 qwen-transcribe ~/Downloads/meeting.mp4 --language Chinese
 qwen-transcribe ~/Downloads/meeting.mp4 --polish claude
 qwen-transcribe ~/Downloads/meeting.mp4 --no-polish
